@@ -104,6 +104,7 @@ impl Theme {
         v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, self.accent);
         v.widgets.active.bg_stroke = egui::Stroke::new(1.0, self.accent);
         ctx.set_visuals(v);
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if self.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light }));
     }
 }
 

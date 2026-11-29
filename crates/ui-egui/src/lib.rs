@@ -29,6 +29,10 @@ pub use theme::{Theme, contrast};
 pub struct ChatApp {
     pub host: Host,
     pub dark: bool,
+    /// Follow `ctx.system_theme()` when the person's theme is "auto" and `--dark` wasn't forced.
+    pub follow_system: bool,
+    /// Reserve a themed top bar on macOS where the transparent titlebar overlays the window.
+    pub macos_titlebar: bool,
     /// The theme egui's own widgets were last given.
     applied: Option<&'static str>,
     /// Set when a key asked to quit.
@@ -56,6 +60,8 @@ impl ChatApp {
         Self {
             host,
             dark: false,
+            follow_system: false,
+            macos_titlebar: false,
             applied: None,
             quit: false,
             textures: std::collections::HashMap::new(),
@@ -77,6 +83,12 @@ impl ChatApp {
 
     /// Input and the provider, before drawing.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        if self.follow_system
+            && self.host.session.appearance().theme.is_none()
+            && let Some(sys) = ctx.system_theme()
+        {
+            self.dark = sys == egui::Theme::Dark;
+        }
         let id = self.host.session.appearance().palette(self.dark).id;
         if self.applied != Some(id) {
             self.theme().apply(ctx);
@@ -283,8 +295,26 @@ impl ChatApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let view = self.host.session.view();
         self.upload_pictures(ui.ctx(), &view);
+        let theme = self.theme();
+        if self.macos_titlebar {
+            egui::Panel::top("macos-titlebar").exact_size(28.0).frame(egui::Frame::new().fill(theme.sidebar).stroke(egui::Stroke::NONE)).show(
+                ui,
+                |ui| {
+                    let rect = ui.max_rect();
+                    let r = ui.interact(rect, ui.scope_id().with("drag"), egui::Sense::click_and_drag());
+                    if r.drag_started_by(egui::PointerButton::Primary) {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if r.double_clicked() {
+                        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    ui.painter().hline(rect.left()..=rect.right(), rect.bottom(), egui::Stroke::new(1.0, theme.rule));
+                },
+            );
+        }
         let mut actions = Actions::new();
-        draw(ui, &view, &self.theme(), &mut actions);
+        draw(ui, &view, &theme, &mut actions);
         if ui.ctx().will_discard() {
             return;
         }

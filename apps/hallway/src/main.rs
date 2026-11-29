@@ -178,13 +178,14 @@ fn run(args: Args) -> Result<(), String> {
     }
     let mut app = ChatApp::new(host);
     app.dark = args.dark;
+    app.follow_system = !args.dark;
+    app.macos_titlebar = cfg!(target_os = "macos");
     // The desktop's notifications, or why there are none (macOS and Windows need the installed app).
     app.set_notifier(hallway_notify::native());
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Hallway").with_inner_size([1280.0, 800.0]).with_min_inner_size([480.0, 360.0]),
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default().with_title("Hallway").with_inner_size([1280.0, 800.0]).with_min_inner_size([480.0, 360.0]);
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false);
+    let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, ..Default::default() };
     eframe::run_native(
         "Hallway",
         options,
