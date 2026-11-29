@@ -1,143 +1,140 @@
-# Hallway
+<p align="center">
+  <img src="docs/assets/logo.svg" alt="Hallway logo" width="112" height="112">
+</p>
 
-**Skip the maze. A fast, structured Rust client for Microsoft Teams.**
+<h1 align="center">Hallway</h1>
 
-Hallway brings keyboard-first, sidebar-and-threads order to Microsoft Teams through Microsoft Graph,
-so colleagues on the official clients see ordinary Teams messages. Pure Rust, with a desktop app
-(egui), a terminal app and a web build (the desktop's front-end in the browser, docs/web.md) that
-draw the same view.
+<p align="center">
+  <strong>Skip the maze. A fast, structured Rust client for Microsoft Teams.</strong>
+</p>
 
-**Agent-friendly by default.** Every action is a registered command. Everything on screen is
-inspectable as JSON. The running app has an authenticated control channel, and the CLI can serve
-MCP either headless or bridged to the running app.
+<p align="center">
+  Native desktop, terminal, and web — built in pure Rust on Microsoft Graph.
+</p>
 
-> Status: phases 1 to 3 of ROADMAP.md. It works with a real account through Microsoft Graph
-> (chats, channels, threads, reactions, pictures, files, search, presence and status, reminders,
-> meetings), and offline on synthetic personas for development and tests. New messages are
-> checked for, every few seconds in the conversation you have open and every minute or two
-> elsewhere, until live updates through a relay (phase 4). The apps keep a saved copy of the account
-> so they open at once and work offline (docs/graph.md, "The saved copy"). Signing in needs no setup: the app
-> has its own registration (docs/graph.md, including what an administrator has to consent to).
+<p align="center">
+  <img src="docs/assets/screenshots/hero-dark.png" alt="Hallway desktop app showing channels, unreads, inline mentions, and rich message cards" width="960">
+</p>
 
-## Try it
+---
 
-With synthetic personas, no account needed:
+Workplace chat shouldn't feel like fighting a browser tab. **Hallway** brings calm, keyboard-first order to Microsoft Teams without asking anyone else to switch: it connects strictly through official **Microsoft Graph** APIs, so teammates on the official Teams apps see ordinary messages, threads, reactions, and statuses.
+
+## Highlights
+
+### Calm, focus-first sidebar & 3-pane threads
+Everything you actually need stays within reach, and noise stays out of the way:
+- **Unreads** (`Ctrl+Shift+A`) and **Threads** (`Ctrl+Shift+T`) gather messages asking for attention — mentions first — so you can catch up without clicking through twenty channels.
+- **Starred** chats, custom **Sections**, normalized `#channel-slug` names, and a collapsed, quiet **Meetings** group that only interrupts when someone mentions you.
+- **Side-by-side Threads** keep channel replies organized in their own pane without losing your place in the main timeline.
+
+<p align="center">
+  <img src="docs/assets/screenshots/threads-dark.png" alt="Hallway three-pane view with sidebar, channel timeline, and open thread pane" width="900">
+</p>
+
+### Keyboard-first speed everywhere
+Every navigation step, message action, and search is built to stay on the keyboard (and works with the mouse whenever you prefer):
+- **Instant Quick Switcher (`Ctrl+K`)** — jump across people, channels, and meetings in a couple of keystrokes, or start a new DM directly from your organisation's directory.
+- **Structured Search (`Ctrl+F`)** — filter with `from:@name`, `in:#channel`, `before:` / `after:` / `on:`, `has:file|link|image|reaction`, and `"exact phrases"`.
+- **Slash Commands & Rich Markdown** — `/status`, `/brb`, `/away`, `/busy`, `/dnd`, `/remind`, `/meet`, `/upload`, `/search`, `:shortcode:` emoji autocomplete with skin-tone preferences, `@mention` and `#channel` autocomplete, and customizable shortcuts.
+
+<p align="center">
+  <img src="docs/assets/screenshots/quick-switcher-dark.png" alt="Hallway Ctrl+K quick switcher filtering people, channels, and meetings" width="900">
+</p>
+
+### Expressive statuses that sync natively with Teams
+Turn plain Teams availability into something genuinely useful — and readable at a glance:
+- **Emoji status badges** appear beside teammates in the sidebar, message timelines, DM headers, and profile cards (with full status text and expiry on hover).
+- **One-click Presets** (`🎧 Deep focus`, `📅 In a meeting`, `☕ Coffee break`, `🍲 Out for lunch`, `🏡 Working remotely`, `🌴 Vacationing`, plus your own custom presets synced via OneDrive) pair expressive statuses with Teams availability (`Do Not Disturb`, `Busy`, `Be Right Back`, `Away`, `Offline`) and automatic expiry.
+- **Quick shortcuts** — press `Ctrl+Shift+Y` or type `/status` to open the editor, `/status 🎧 Deep focus for 2h` to set inline, or `/status clear` to clear your status and return availability to automatic.
+
+<p align="center">
+  <img src="docs/assets/screenshots/status-editor-dark.png" alt="Hallway status editor modal with emoji picker, auto-clear expiry, Teams availability pairing, and presets" width="900">
+</p>
+
+### Desktop, Terminal & Web — one consistent experience
+- **Native Desktop (`hallway`)** — GPU-accelerated Rust UI (`egui` + `wgpu`) with inline images, document previews, link cards, desktop notifications, and instant startup from a private local cache.
+- **Terminal App (`hallway-tui`)** — the same sidebar, threads, reactions, search, and keybindings right in your terminal, with inline image rendering (`kitty`, `sixel`, or Unicode blocks) and full kitty keyboard protocol support.
+- **Web Build (`hallway-web`)** — the same desktop front-end compiled to WebAssembly (`docs/web.md`).
+- **14 Built-in Themes** — Light, Dark (follows system), Solarized, Catppuccin, Gruvbox, Nord, Dracula, Tokyo Night, and Rosé Pine.
+
+<p align="center">
+  <img src="docs/assets/screenshots/hero-light.png" alt="Hallway desktop app in Light theme" width="900">
+</p>
+
+---
+
+## Quick Start
+
+### 1. Try it right away (no account needed)
+Launch Hallway on a built-in synthetic organisation to explore the full UI offline:
 
 ```sh
-cargo run -p hallway-desktop -- --scenario busy-org            # the desktop app (--dark for dark colours)
-cargo run -p hallway-tui-app -- --scenario busy-org            # the terminal app
-cargo run -p hallway-tui-app -- --scenario busy-org --control  # …with the control channel (port 7990)
-cargo run -p hallway-cli -- send 7990 ui.render                # what it shows, as text
-cargo run -p hallway-cli -- run --scenario busy-org --cmd nav.nextUnread
-cargo run -p hallway-cli -- metrics                            # actions per task vs budgets
-cargo run -p hallway-cli -- shots && cargo run -p hallway-cli -- gallery
+cargo run -p hallway-desktop -- --scenario busy-org        # desktop app (--dark or --theme nord)
+cargo run -p hallway-tui-app -- --scenario busy-org        # terminal app
 ```
 
-With your work or school account (docs/graph.md says what your administrator may have to consent to):
+### 2. Connect your Microsoft Teams account
+Signing in uses Hallway's built-in multi-tenant public client registration and stores tokens strictly in your operating system keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
 
 ```sh
-cargo run -p hallway-cli -- login           # opens your browser; --device-code for a code instead
-cargo run -p hallway-desktop -- --graph
-cargo run -p hallway-tui-app -- --graph     # --images kitty|sixel|blocks|off to choose how pictures show
+cargo run -p hallway-cli -- login                          # opens browser (--device-code for a code)
+cargo run -p hallway-desktop -- --graph                    # desktop app on your real account
+cargo run -p hallway-tui-app -- --graph                    # terminal app (--images kitty|sixel|blocks|off)
 ```
 
-Slash commands in any message box: `/status`, `/away`, `/busy`, `/dnd`, `/offline`, `/active`,
-`/search`, `/open`, `/remind me to … in 20m|at 15:30|tomorrow`, `/upload path`, `/shrug`, `/me`,
-`/meet`, `/help`; `//` sends text that starts with `/`.
+> **Note on sync & permissions:** Hallway uses documented Microsoft Graph v1.0 endpoints only. New messages refresh every few seconds in the open conversation and every minute or two elsewhere (real-time push relay is planned on the [roadmap](ROADMAP.md)). See [docs/graph.md](docs/graph.md) for the exact permissions requested and what an organisation administrator may need to consent to.
 
-Emoji: type `:name:` (`:thumbsup:`, `:tada:`, the names many chat apps share) and it becomes the
-emoji when you type the closing colon; after `:` and two letters, matching emoji are suggested
-(Tab or Enter takes one, ↑/↓ choose, Esc hides them). Emoticons such as `:)`, `:D` and `<3` become
-emoji at the space after them; `composer.emoticons` `{"on": false}` keeps them as typed. Nothing
-changes inside code or links, and Backspace right after puts back what you typed. Colleagues on the
-official clients see ordinary emoji. A skin tone chosen in the picker (or `Ctrl+T` there, or
-`emoji.skinTone`) applies to hands and people everywhere, kept with your account; `:wave::skin-tone-4:`
-picks one for a single emoji. Reactions with your organisation's own emoji show by name and picture;
-Microsoft Graph accepts only standard emoji, so those can't be added from here.
+---
 
-**Unreads** and **Threads** lead the sidebar (`Ctrl+Shift+A`, `Ctrl+Shift+T`): each opens a
-reader in the main pane, so unread messages (by conversation, mentions first) and the threads
-you're in (new replies first) are read where they are, without opening each. `R` marks
-the current one read (in Teams too), `Shift+Esc` all of them, Enter opens it, Esc closes the reader.
+## Customization
 
-The sidebar keeps what you use: channels you opened or added (`Ctrl+Shift+L` browses every
-channel, page by page; `Alt+Enter` there adds one without opening it), starred conversations,
-your own sections, unread chats and up to 15 with a message (or opened by you) in the last two
-weeks, newest first; meeting chats sit apart under Meetings. A chat stays for good only when
-starred: opened, it shows with the recent ones and ages out with them. Every other chat is in
-the chat history (`Ctrl+Shift+K`, "All direct messages"): who, the last message and when,
-searchable by name. Every meeting's chat is likewise in the meetings history (`Ctrl+Shift+M`,
-"All meetings" under Meetings), searchable by its name or who was in it; both look further back
-when you go past the end. A team's main channel goes by the team's name (`#Leadership`), and a channel
-shows its team only when another in the sidebar has the same name; hover or the header gives the
-whole name. `Delete` in the sidebar takes a conversation out; a chat comes back with its next
-message. Conversations open with their newest messages and
-load earlier ones as you scroll up.
-
-Keys: `Ctrl+K` jump to a conversation (anything you can open, not only the sidebar); `Ctrl+F` search (`from:@name`, `in:#channel`,
-`before:`/`after:`/`on:2026-11-25`, `has:file|link|image|reaction`, "phrases"; Enter searches,
-Enter again opens the result); `Alt+↑/↓` previous or next conversation;
-`Alt+Shift+↑/↓` previous or next unread; `F6`/`Tab` next pane; `Esc` marks read; `Shift+Esc`
-marks everything read; in the timeline, `↑/↓` moves, `Enter` opens the thread, `+` adds a reaction (a picker, your recent emoji first; type to find one) and `u` marks the conversation unread from that message (in Teams too, for chats); the selected message, or the one under the mouse on the desktop, shows these as buttons too; `o` opens the
-selected message's file or link, `j` joins its meeting (or the meeting chat's); on a message that failed to send, `r` sends it again and `x` discards it (its text goes back to the
-draft); on your own message, `e` edits it and `Delete` deletes it (after asking), and `↑` in an empty
-message box edits your last one (Enter saves, Esc cancels).
-`Alt+Enter` starts a new line in a message; so does `Shift+Enter` where the terminal tells it
-apart from `Enter`. The terminal app turns on the kitty keyboard protocol when the terminal has it
-(kitty, Ghostty, foot, recent Alacritty and others), which is what makes `Shift+Enter` and `Shift+Esc`
-work there.
-
-Shortcuts can be changed: `keys.set` over the control channel or `set_shortcut` over MCP, or
-by hand in the settings file (`~/.config/hallway/config.toml` on Linux, the platform's
-config folder elsewhere):
+Configure shortcuts, themes, clock/date format, notifications, and channel naming in `~/.config/hallway/config.toml` (or your platform's standard config folder):
 
 ```toml
+[appearance]
+theme = "catppuccin-mocha"
+
+[time]
+hours = "12h"
+dates = "month-day"
+
 [[shortcuts]]
 command = "nav.quickSwitch"
 keys = ["Ctrl+P"]
-
-[[shortcuts]]
-command = "chat.retry"
-keys = ["Timeline: Ctrl+R"]   # a pane in front: only there (Sidebar, Timeline, Message box, …)
 ```
 
-Times follow the system's zone and locale until you choose otherwise, with the `time.set`
-command (over the control channel or MCP) or in the same file:
+---
 
-```toml
-[time]
-zone = "Europe/Berlin"   # or an offset, "+05:30"; leave out for the system's
-hours = "12h"            # or "24h"
-dates = "day-month"      # or "month-day"
-```
+## Key Shortcuts
 
-Notifications: every new message in a one-to-one chat, and messages that mention you in group
-chats and channels, on the Linux desktop, in the browser and in the terminal (docs/notifications.md).
-`notifications.set` or `[notifications]` in the settings file chooses.
+| Action | Shortcut |
+|---|---|
+| Quick switcher (jump to any chat, channel, or meeting) | `Ctrl+K` |
+| Search messages | `Ctrl+F` |
+| Set status | `Ctrl+Shift+Y` or `/status` |
+| Unreads / Threads reader | `Ctrl+Shift+A` / `Ctrl+Shift+T` |
+| Browse all channels / DMs / Meetings | `Ctrl+Shift+L` / `Ctrl+Shift+K` / `Ctrl+Shift+M` |
+| Previous / next conversation | `Alt+↑` / `Alt+↓` |
+| Previous / next unread | `Alt+Shift+↑` / `Alt+Shift+↓` |
+| Mark conversation / everything read | `Esc` / `Shift+Esc` |
+| Open thread / react / edit / delete (in timeline) | `Enter` / `+` / `e` / `Delete` |
 
-Colour themes: our own light and dark (following the system), or Solarized Light and Dark,
-Catppuccin Latte, Frappé, Macchiato and Mocha, Gruvbox Light and Dark, Nord, Dracula, Tokyo Night,
-Rosé Pine and Rosé Pine Dawn. Choose one with `--theme catppuccin-mocha`, the `appearance.set`
-command, or the settings file (`[appearance] theme = "nord"`). The terminal app uses your
-terminal's own colours unless you choose one.
+Run `hallway-cli commands` to see the complete command and shortcut catalog.
 
-`hallway-cli commands` lists every command with its keys; `keys.list` adds the defaults
-and any clashes. Typing in a message box (letters, Enter to send, Alt+Enter, Backspace, Esc, Up)
-is the box's own behaviour, not a shortcut.
+---
 
-## For agents
+## For Developers & AI Agents
 
-`.mcp.json` registers two MCP servers: `hallway` (headless) and `hallway-app`
-(the app running with `--control 7990`). See `docs/mcp.md`, `docs/control-protocol.md`,
-`docs/cli.md`, and `AGENTS.md` for the rules.
+Hallway is **automation- and agent-friendly by design**: every user action is a registered command, everything visible on screen is inspectable as JSON, running apps expose an authenticated loopback control channel (`--control`), and `hallway-cli mcp` serves an MCP server over stdio.
 
-## Layout
-
-See `docs/architecture.md`. In short: `model` → `provider` (the contract plug-ins speak) →
-`engine` (session, commands, view) → `automation` (control methods) → `tui`, `ui-egui`,
-`control` and `mcp` → `apps/`. Microsoft Graph sits beside them: `http` → `auth` → `graph`,
-with `net` doing the desktop's I/O.
+- [Architecture & layer boundaries](docs/architecture.md)
+- [Microsoft Graph integration & offline cache](docs/graph.md)
+- [CLI reference](docs/cli.md)
+- [MCP server & agent control protocol](docs/mcp.md) · [Control channel](docs/control-protocol.md)
+- [Web build](docs/web.md) · [Notifications](docs/notifications.md)
+- [Roadmap](ROADMAP.md) · [Daily workflow gaps](docs/design/ux-gaps.md)
 
 ## Licence
 
-MIT or Apache-2.0, at your option. Not affiliated with Microsoft; see `NOTICE`.
+MIT or Apache-2.0, at your option. Not affiliated with Microsoft; see [NOTICE](NOTICE).

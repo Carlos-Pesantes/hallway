@@ -52,6 +52,7 @@ pub fn shots_for(scenario: &Scenario) -> Vec<Shot> {
             steps: vec![step("focus.set", json!({"pane": "composer"})), step("composer.setText", json!({"text": "Great work :ta"}))],
             size: (120, 32),
         },
+        Shot { name: "status-editor", steps: vec![step("status.open", json!({})), step("status.usePreset", json!({"index": 0}))], size: (120, 32) },
     ];
     if let Some(reply) = scenario.messages.iter().find(|m| m.reply_to.is_some()) {
         shots.push(Shot {

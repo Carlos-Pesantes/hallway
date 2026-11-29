@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="hallway-logo-title">
+  <title id="hallway-logo-title">Hallway</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#192328"/>
+      <stop offset="100%" stop-color="#101518"/>
+    </linearGradient>
+    <linearGradient id="portal-outer" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2D7B82"/>
+      <stop offset="100%" stop-color="#143D42"/>
+    </linearGradient>
+    <linearGradient id="portal-mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6DDADA"/>
+      <stop offset="100%" stop-color="#289499"/>
+    </linearGradient>
+    <linearGradient id="portal-inner" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FCE09B"/>
+      <stop offset="100%" stop-color="#E5A942"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="#293840" stroke-width="3"/>
+  <path d="M56 198 L56 120 A72 72 0 0 1 200 120 L200 198" fill="none" stroke="url(#portal-outer)" stroke-width="16" stroke-linecap="butt"/>
+  <path d="M82 198 L82 128 A46 46 0 0 1 174 128 L174 198" fill="none" stroke="url(#portal-mid)" stroke-width="15" stroke-linecap="butt"/>
+  <path d="M107 198 L107 136 A21 21 0 0 1 149 136 L149 198 Z" fill="url(#portal-inner)"/>
+  <line x1="46" y1="199" x2="210" y2="199" stroke="#314950" stroke-width="4" stroke-linecap="round"/>
+</svg>
