@@ -108,10 +108,17 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
     let mut people: Vec<Person> = Vec::new();
     for hit in answer.value.into_iter().flat_map(|c| c.hits_containers).flat_map(|h| h.hits) {
         let r = hit.resource;
-        let conversation = r.chat_id.or_else(|| {
-            let c = r.channel_identity?;
-            Some(crate::provider::channel_id(&c.team_id?, &c.channel_id?).to_string())
-        });
+        let non_empty = |s: Option<String>| s.filter(|v| !v.trim().is_empty());
+        // Prefer `channelIdentity` when present (some channel search hits also carry an empty or
+        // thread-only `chatId`); fall back to non-empty `chatId` for direct/group/meeting chats.
+        let conversation = r
+            .channel_identity
+            .and_then(|c| {
+                let team = non_empty(c.team_id)?;
+                let channel = non_empty(c.channel_id)?;
+                Some(crate::provider::channel_id(&team, &channel).to_string())
+            })
+            .or_else(|| non_empty(r.chat_id));
         let (Some(conversation), Some(sent)) = (conversation, r.created_date_time) else { continue };
         let email = r.from.and_then(|f| f.email_address);
         let name = email.as_ref().and_then(|e| e.name.clone()).filter(|n| !n.trim().is_empty());

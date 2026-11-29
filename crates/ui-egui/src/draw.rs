@@ -1314,7 +1314,14 @@ fn reader(ui: &mut Ui, r: &hallway_engine::ReaderView, focused: bool, theme: &Th
                         ui.label(RichText::new("Loading…").size(SMALL).color(theme.muted));
                     }
                     let mut block_actions = Actions::new();
-                    let _ = rows(ui, &b.rows, &format!("reader-{i}"), false, true, theme, &mut block_actions);
+                    let _ = rows(
+                        ui,
+                        &b.rows,
+                        &format!("reader-{i}"),
+                        RowMode { focused: false, follow_cursor: false, threads: true },
+                        theme,
+                        &mut block_actions,
+                    );
                     for (id, mut params) in block_actions {
                         if id == "timeline.select" {
                             continue;
@@ -1421,12 +1428,23 @@ fn timeline(ui: &mut Ui, t: &TimelineView, composer_view: Option<&ComposerView>,
             });
         });
     }
-    let mut area = ScrollArea::vertical().id_salt(("timeline", t.conversation.as_str())).stick_to_bottom(true).auto_shrink([false, false]);
+    let selected_id = (focus == Focus::Timeline)
+        .then(|| t.rows.iter().find_map(|r| if let TimelineRow::Message(m) = r { m.selected.then(|| m.id.to_string()) } else { None }))
+        .flatten();
+    let has_selected = selected_id.is_some();
+    let mut area = ScrollArea::vertical().id_salt(("timeline", t.conversation.as_str())).stick_to_bottom(!has_selected).auto_shrink([false, false]);
     if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(jump_key)) {
         area = area.vertical_scroll_offset(y);
     }
     let mut content_top = 0.0f32;
     let mut above_delta = 0.0f32;
+    let follow_cursor = match selected_id {
+        Some(id) => cursor_moved(ui.ctx(), egui::Id::unique(("timeline-cursor", t.conversation.as_str())), (id, t.rows.len())),
+        None => {
+            ui.ctx().data_mut(|d| d.remove_temp::<(String, usize)>(egui::Id::unique(("timeline-cursor", t.conversation.as_str()))));
+            false
+        }
+    };
     let out = area.show(ui, |ui| {
         content_top = ui.cursor().top();
         if t.loading {
@@ -1444,7 +1462,8 @@ fn timeline(ui: &mut Ui, t: &TimelineView, composer_view: Option<&ComposerView>,
         if let Some(empty) = &t.empty {
             ui.label(RichText::new(empty).color(theme.muted));
         }
-        above_delta = rows(ui, &t.rows, t.conversation.as_str(), focus == Focus::Timeline, true, theme, actions);
+        above_delta =
+            rows(ui, &t.rows, t.conversation.as_str(), RowMode { focused: focus == Focus::Timeline, follow_cursor, threads: true }, theme, actions);
     });
     // Near the top, the page before loads; when messages or media arrive above, anchor the scroll
     // offset in the same frame so nothing flashes or jumps.
@@ -1508,9 +1527,16 @@ struct Heights {
     by_message: std::collections::HashMap<String, f32>,
 }
 
+#[derive(Clone, Copy)]
+struct RowMode {
+    focused: bool,
+    follow_cursor: bool,
+    threads: bool,
+}
+
 /// Lay out `rows`, returning the net height change of messages whose previous bottom sat above
 /// the visible clip rect (so a scrolled-up list can keep visible messages anchored).
-fn rows(ui: &mut Ui, rows: &[TimelineRow], list: &str, focused: bool, threads: bool, theme: &Theme, actions: &mut Actions) -> f32 {
+fn rows(ui: &mut Ui, rows: &[TimelineRow], list: &str, mode: RowMode, theme: &Theme, actions: &mut Actions) -> f32 {
     let id = egui::Id::unique(("row-heights", list));
     let width = ui.available_width().round();
     let mut heights: Heights = ui.ctx().data_mut(|d| d.get_temp(id)).filter(|h: &Heights| h.width == width).unwrap_or_default();
@@ -1533,7 +1559,7 @@ fn rows(ui: &mut Ui, rows: &[TimelineRow], list: &str, focused: bool, threads: b
                     ui.add_space(h);
                     continue;
                 }
-                message(ui, m, focused, threads, theme, actions);
+                message(ui, m, mode, theme, actions);
                 let h = ui.cursor().top() - top;
                 if let Some(old) = prev
                     && (top - above_delta) + old <= clip.top()
@@ -1597,7 +1623,7 @@ fn body(ui: &mut Ui, m: &MessageRow, theme: &Theme, actions: &mut Actions) {
     linked_text(ui, &m.body, BODY, &m.mentions, theme, actions);
 }
 
-fn message(ui: &mut Ui, m: &MessageRow, focused: bool, threads: bool, theme: &Theme, actions: &mut Actions) {
+fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &mut Actions) {
     let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
     let top = if m.continuation { 1 } else { 6 };
     // The row's click area is registered before its contents, so a reaction chip or the replies
@@ -1710,7 +1736,9 @@ fn message(ui: &mut Ui, m: &MessageRow, focused: bool, threads: bool, theme: &Th
                                 }
                             });
                         }
-                        if threads && let Some(t) = &m.thread {
+                        if mode.threads
+                            && let Some(t) = &m.thread
+                        {
                             let text = format!("{}  ·  {}  ·  {}", t.label, t.people.join(", "), t.last_reply);
                             let r = ui.add(egui::Button::new(RichText::new(text).size(SMALL).color(theme.accent)).frame(false));
                             if r.clicked() {
@@ -1733,10 +1761,10 @@ fn message(ui: &mut Ui, m: &MessageRow, focused: bool, threads: bool, theme: &Th
         summary.push_str(&format!(". {}", image.label()));
     }
     r.widget_info(|| WidgetInfo::selected(Role::ListItem, true, m.selected, &summary));
-    if m.selected && focused {
+    if m.selected && mode.focused {
         r.request_focus();
         keep_keys(ui, r.id);
-        if cursor_moved(ui.ctx(), egui::Id::unique("timeline-cursor"), m.id.as_str().to_string()) {
+        if mode.follow_cursor {
             r.scroll_to_me(Some(Align::Center));
         }
     }
@@ -1903,7 +1931,18 @@ fn thread_panel(ui: &mut Ui, t: &ThreadView, focused: bool, theme: &Theme, actio
         composer(ui, &t.composer, "thread", focused, theme, actions);
     });
     let jump_key = egui::Id::unique(("thread-jump", t.root.id.as_str()));
-    let mut area = ScrollArea::vertical().id_salt(("thread-scroll", t.root.id.as_str())).stick_to_bottom(true).auto_shrink([false, false]);
+    let selected_id = focused
+        .then(|| t.replies.iter().find_map(|r| if let TimelineRow::Message(m) = r { m.selected.then(|| m.id.to_string()) } else { None }))
+        .flatten();
+    let has_selected = selected_id.is_some();
+    let follow_cursor = match selected_id {
+        Some(id) => cursor_moved(ui.ctx(), egui::Id::unique(("thread-cursor", t.root.id.as_str())), (id, t.replies.len())),
+        None => {
+            ui.ctx().data_mut(|d| d.remove_temp::<(String, usize)>(egui::Id::unique(("thread-cursor", t.root.id.as_str()))));
+            false
+        }
+    };
+    let mut area = ScrollArea::vertical().id_salt(("thread-scroll", t.root.id.as_str())).stick_to_bottom(!has_selected).auto_shrink([false, false]);
     if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(jump_key)) {
         area = area.vertical_scroll_offset(y);
     }
@@ -1911,8 +1950,8 @@ fn thread_panel(ui: &mut Ui, t: &ThreadView, focused: bool, theme: &Theme, actio
     let mut above_delta = 0.0f32;
     let out = area.show(ui, |ui| {
         content_top = ui.cursor().top();
-        message(ui, &t.root, false, false, theme, actions);
-        above_delta = rows(ui, &t.replies, &format!("thread-{}", t.root.id), focused, false, theme, actions);
+        message(ui, &t.root, RowMode { focused: false, follow_cursor: false, threads: false }, theme, actions);
+        above_delta = rows(ui, &t.replies, &format!("thread-{}", t.root.id), RowMode { focused, follow_cursor, threads: false }, theme, actions);
     });
     let painted_y = (out.inner_rect.top() - content_top).max(0.0);
     let settled_y = out.state.clamped_offset().y;

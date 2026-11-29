@@ -754,8 +754,20 @@ impl Data {
             .or_else(|| msgs.iter().find(|m| m.id == hit.id))
     }
 
-    /// Ensure `conv` exists in `self.conversations` so opening a search hit from an older
-    /// conversation not yet in the initial list still opens a timeline and loads its messages.
+    /// Resolve a search hit's conversation id against known conversations: exact match first,
+    /// then a channel whose `<team>/<channel>` id ends with `/<id>` (when Microsoft Search omits
+    /// `teamId` and returns only the channel's `19:…@thread.tacv2` id).
+    pub(crate) fn resolve_conversation_id(&self, conv: &ConversationId) -> ConversationId {
+        if self.conversation(conv).is_some() {
+            return conv.clone();
+        }
+        let suffix = format!("/{}", conv.as_str());
+        self.conversations.iter().find(|c| c.is_channel() && c.id.as_str().ends_with(&suffix)).map_or_else(|| conv.clone(), |c| c.id.clone())
+    }
+
+    /// Ensure `conv` exists in `self.conversations` (and `self.index`) so opening a search hit
+    /// from an older conversation not yet in the initial list still opens a timeline and loads its
+    /// messages.
     pub(crate) fn ensure_conversation(&mut self, conv: &ConversationId, hint_author: &PersonId) {
         if self.conversation(conv).is_some() {
             return;
@@ -773,7 +785,7 @@ impl Data {
                 (hallway_model::ConversationKind::Direct, None, members)
             }
         };
-        self.conversations.push(Conversation {
+        self.upsert(Conversation {
             id: conv.clone(),
             kind,
             name,

@@ -960,6 +960,7 @@ fn a_file_shared_in_a_channel_goes_to_its_files_folder() {
 fn search_asks_microsoft_search_and_reads_its_hits_as_messages() {
     let answer = json!({"value": [{"hitsContainers": [{"hits": [{"hitId": "h1", "summary": "Firing moved to <c0>Thursday</c0><ddd/>please confirm",
         "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "AAMkSearchStubId", "createdDateTime": "2026-11-24T15:00:00Z",
+            "chatId": "",
             "channelIdentity": {"teamId": "t-1", "channelId": "ch-glaze"},
             "from": {"emailAddress": {"name": "Ama Serwaa", "address": "ama@contoso.example"}}}}]}]}]});
     let real_messages = json!({"value": [
@@ -1011,6 +1012,35 @@ fn search_asks_microsoft_search_and_reads_its_hits_as_messages() {
     let sv = r.view().search.unwrap();
     assert!(!sv.results.iter().any(|x| x.message.as_str() == "AAMkSearchStubId"), "Exchange-id stub deduplicated: {:?}", sv.results);
     assert!(sv.results.iter().any(|x| x.message.as_str() == "g-real-1"), "real loaded message kept: {:?}", sv.results);
+}
+
+#[test]
+fn accepting_a_search_hit_from_an_unlisted_older_chat_opens_its_timeline() {
+    let answer = json!({"value": [{"hitsContainers": [{"hits": [{"hitId": "h2", "summary": "Old <c0>invoice</c0> link",
+        "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "old-msg-1", "createdDateTime": "2026-09-01T10:00:00Z",
+            "chatId": "c-older-unlisted",
+            "from": {"emailAddress": {"name": "Ama Serwaa", "address": "ama@contoso.example"}}}}]}]}]});
+    let chat_msgs = json!({"value": [
+        {"id": "old-msg-1", "createdDateTime": "2026-09-01T10:00:00Z", "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}},
+            "body": {"contentType": "text", "content": "Old invoice link attached"}}
+    ]});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/search/query", 200, &answer.to_string()).on(
+        Method::Get,
+        "/chats/c-older-unlisted/messages",
+        200,
+        &chat_msgs.to_string(),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("search.open", json!({"query": "invoice"}));
+    let sv = r.view().search.unwrap();
+    let idx = sv.results.iter().position(|x| x.message.as_str() == "old-msg-1").expect("unlisted chat hit found");
+    r.run("search.accept", json!({"index": idx}));
+    let tl = r.view().timeline.expect("unlisted older chat opens a timeline, never 'No conversation is open'");
+    assert_eq!(tl.conversation.as_str(), "c-older-unlisted");
+    assert!(
+        tl.rows.iter().any(|row| matches!(row, hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "old-msg-1" && m.selected)),
+        "jumped to the loaded message"
+    );
 }
 
 #[test]

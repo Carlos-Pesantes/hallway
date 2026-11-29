@@ -2121,10 +2121,11 @@ fn run_search_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
     let Some(search) = s.state().ui.search.clone() else { return Err(CommandError("search is not open".into())) };
     let index = opt_i64(p, "index")?.map_or(search.selected, |i| usize::try_from(i).unwrap_or(usize::MAX));
     let results = crate::search::results(s.state());
-    let m = results.get(index).cloned().ok_or_else(|| CommandError(format!("no result {index}; there are {}", results.len())))?;
+    let mut m = results.get(index).cloned().ok_or_else(|| CommandError(format!("no result {index}; there are {}", results.len())))?;
     let state = s.state_mut();
     state.ui.search = None;
     state.ui.focus = Focus::Timeline;
+    m.conversation = state.data.resolve_conversation_id(&m.conversation);
     state.data.ensure_conversation(&m.conversation, &m.author);
     open(s, m.conversation.clone());
     let state = s.state_mut();
