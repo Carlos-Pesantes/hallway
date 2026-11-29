@@ -68,6 +68,12 @@ struct Resource {
     #[serde(default)]
     channel_identity: Option<ChannelIdentity>,
     #[serde(default)]
+    reply_to_id: Option<String>,
+    #[serde(default)]
+    web_link: Option<String>,
+    #[serde(default)]
+    body: Option<crate::wire::Body>,
+    #[serde(default)]
     from: Option<From>,
 }
 
@@ -109,8 +115,15 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
         let (Some(conversation), Some(sent)) = (conversation, r.created_date_time) else { continue };
         let email = r.from.and_then(|f| f.email_address);
         let name = email.as_ref().and_then(|e| e.name.clone()).filter(|n| !n.trim().is_empty());
-        let address = email.and_then(|e| e.address).unwrap_or_default().to_lowercase();
-        let author = PersonId::new(format!("mail:{address}"));
+        let address = email.and_then(|e| e.address).unwrap_or_default().trim().to_lowercase();
+        let key = if !address.is_empty() {
+            address
+        } else if let Some(n) = &name {
+            n.to_lowercase()
+        } else {
+            "unknown".into()
+        };
+        let author = PersonId::new(format!("mail:{key}"));
         if let Some(name) = name
             && !people.iter().any(|p| p.id == author)
         {
@@ -124,15 +137,27 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
                 photo: None,
             });
         }
-        // The summary marks matches with <c0>…</c0>; read as HTML, those tags vanish.
-        let (text, _) = body::read(hit.summary.as_deref().unwrap_or_default(), true);
+        // Prefer a full body when Graph includes it; otherwise clean Microsoft Search's summary
+        // snippet (`<c0>…</c0>` match tags vanish via HTML parsing, `<ddd/>` becomes an ellipsis).
+        let text = match r.body.as_ref().and_then(|b| b.content.as_deref()).filter(|c| !c.trim().is_empty()) {
+            Some(content) => {
+                let is_html = r.body.as_ref().and_then(|b| b.content_type.as_deref()).is_none_or(|t| !t.eq_ignore_ascii_case("text"));
+                body::read(content, is_html).0
+            }
+            None => {
+                let raw = hit.summary.as_deref().unwrap_or_default().replace("<ddd/>", " … ").replace("<ddd />", " … ");
+                body::read(&raw, true).0
+            }
+        };
+        let reply_to = r.reply_to_id.filter(|id| !id.trim().is_empty() && *id != r.id).map(MessageId::new);
+        let web_url = r.web_link.filter(|u| u.starts_with("https://"));
         messages.push(Message {
             id: MessageId::new(r.id),
             conversation: ConversationId::new(conversation),
             author,
             sent,
             body: text,
-            reply_to: None,
+            reply_to,
             quotes: None,
             mentions: Vec::new(),
             channel_mentions: Vec::new(),
@@ -141,7 +166,7 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
             attachments: Vec::new(),
             edited: false,
             deleted: false,
-            web_url: None,
+            web_url,
         });
     }
     (messages, people)

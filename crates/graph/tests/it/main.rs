@@ -958,10 +958,20 @@ fn a_file_shared_in_a_channel_goes_to_its_files_folder() {
 
 #[test]
 fn search_asks_microsoft_search_and_reads_its_hits_as_messages() {
-    let answer = json!({"value": [{"hitsContainers": [{"hits": [{"hitId": "h1", "summary": "Firing moved to <c0>Thursday</c0>",
-        "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "g3", "createdDateTime": "2026-11-24T15:00:00Z", "chatId": "c-group",
+    let answer = json!({"value": [{"hitsContainers": [{"hits": [{"hitId": "h1", "summary": "Firing moved to <c0>Thursday</c0><ddd/>please confirm",
+        "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "AAMkSearchStubId", "createdDateTime": "2026-11-24T15:00:00Z",
+            "channelIdentity": {"teamId": "t-1", "channelId": "ch-glaze"},
             "from": {"emailAddress": {"name": "Ama Serwaa", "address": "ama@contoso.example"}}}}]}]}]});
-    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/search/query", 200, &answer.to_string());
+    let real_messages = json!({"value": [
+        {"id": "g-real-1", "createdDateTime": "2026-11-24T15:00:00Z", "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}},
+            "body": {"contentType": "html", "content": "<p>Firing moved to <strong>Thursday</strong> afternoon, please confirm!</p>"}}
+    ]});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/search/query", 200, &answer.to_string()).instead(
+        Method::Get,
+        "/teams/t-1/channels/ch-glaze/messages",
+        200,
+        &real_messages.to_string(),
+    );
     let mut r = Run::new(transport, Some(tokens(60)));
     r.run("search.open", json!({"query": "thursday from:@Ama"}));
     let asked = r.requests_to("/search/query").pop().expect("searched");
@@ -969,9 +979,38 @@ fn search_asks_microsoft_search_and_reads_its_hits_as_messages() {
     assert_eq!(body["requests"][0]["entityTypes"][0], "chatMessage");
     assert_eq!(body["requests"][0]["query"]["queryString"], r#"thursday from:"ama""#);
     let sv = r.view().search.unwrap();
-    let hit = sv.results.iter().find(|x| x.message.as_str() == "g3").expect("the hit is listed");
+    let hit_idx = sv.results.iter().position(|x| x.message.as_str() == "AAMkSearchStubId").expect("the unloaded hit is listed");
+    let hit = &sv.results[hit_idx];
     assert_eq!(hit.author, "Ama Serwaa");
-    assert!(hit.text.contains("Thursday") && !hit.text.contains("c0"));
+    assert!(
+        hit.text.contains("Thursday") && hit.text.contains('…') && !hit.text.contains("c0") && !hit.text.contains("ddd"),
+        "clean snippet: {}",
+        hit.text
+    );
+
+    // Accepting the search hit opens the channel, replaces the search stub with the real
+    // message once loaded (despite the different Exchange id), and selects the real message.
+    r.run("search.accept", json!({"index": hit_idx}));
+    let tl = r.view().timeline.expect("conversation opened");
+    let msgs: Vec<_> = tl
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(msgs.len(), 1, "search stub replaced by real message, no duplicate: {msgs:?}");
+    assert_eq!(msgs[0].id.as_str(), "g-real-1");
+    assert!(msgs[0].selected, "cursor retargeted to real message");
+    assert!(msgs[0].body.contains("*Thursday* afternoon"), "real rich body shown: {}", msgs[0].body);
+
+    // Searching again now that the channel is loaded deduplicates the Exchange-id search hit
+    // against the real message rather than showing a duplicate stub.
+    r.run("search.open", json!({"query": "thursday from:@Ama"}));
+    let sv = r.view().search.unwrap();
+    assert!(!sv.results.iter().any(|x| x.message.as_str() == "AAMkSearchStubId"), "Exchange-id stub deduplicated: {:?}", sv.results);
+    assert!(sv.results.iter().any(|x| x.message.as_str() == "g-real-1"), "real loaded message kept: {:?}", sv.results);
 }
 
 #[test]

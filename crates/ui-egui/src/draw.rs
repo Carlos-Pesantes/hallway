@@ -1737,7 +1737,7 @@ fn message(ui: &mut Ui, m: &MessageRow, focused: bool, threads: bool, theme: &Th
         r.request_focus();
         keep_keys(ui, r.id);
         if cursor_moved(ui.ctx(), egui::Id::unique("timeline-cursor"), m.id.as_str().to_string()) {
-            r.scroll_to_me(None);
+            r.scroll_to_me(Some(Align::Center));
         }
     }
     if pointed(ui, &r) {

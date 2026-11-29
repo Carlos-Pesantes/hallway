@@ -43,7 +43,7 @@ pub(crate) fn results(state: &State) -> Vec<Message> {
                         || raw.starts_with(w.as_str())
                         || raw.split_whitespace().any(|p| p == w)
                 });
-            if inside && !out.iter().any(|o| o.id == m.id && o.conversation == m.conversation) {
+            if inside && !out.iter().any(|o| data.same_message(m, o)) {
                 out.push(m.clone());
             }
         }

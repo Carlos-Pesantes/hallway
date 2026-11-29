@@ -712,6 +712,82 @@ impl Data {
             }
         }
     }
+
+    /// Whether `m` is a search-summary stub returned by Microsoft Search (`mail:` author id)
+    /// rather than a full message loaded from the conversation endpoint.
+    pub(crate) fn is_search_stub(m: &Message) -> bool {
+        m.author.as_str().starts_with("mail:")
+    }
+
+    /// Whether a search-summary stub `stub` and a real loaded message `real` refer to the same
+    /// message (same id, or Microsoft Search's Exchange id for a message sent at the same moment
+    /// by the same person / with overlapping words).
+    pub(crate) fn same_message(&self, stub: &Message, real: &Message) -> bool {
+        if stub.conversation != real.conversation {
+            return false;
+        }
+        if stub.id == real.id {
+            return true;
+        }
+        if (stub.sent - real.sent).num_seconds().abs() > 5 {
+            return false;
+        }
+        let stub_author = self.person_name(&stub.author).to_lowercase();
+        let real_author = self.person_name(&real.author).to_lowercase();
+        if !stub_author.is_empty() && !stub_author.starts_with("mail:") && stub_author == real_author {
+            return true;
+        }
+        let real_plain = crate::markup::plain(&real.body).to_lowercase();
+        crate::markup::plain(&stub.body)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .any(|w| real_plain.contains(&w.to_lowercase()))
+    }
+
+    /// Find an already-loaded real message matching search hit `hit` (exact id first, then
+    /// timestamp + author/word fallback when Microsoft Search uses an Exchange item id).
+    pub(crate) fn find_matching_message(&self, hit: &Message) -> Option<&Message> {
+        let msgs = self.messages(&hit.conversation);
+        msgs.iter()
+            .find(|m| m.id == hit.id && !Self::is_search_stub(m))
+            .or_else(|| msgs.iter().find(|m| !Self::is_search_stub(m) && self.same_message(hit, m)))
+            .or_else(|| msgs.iter().find(|m| m.id == hit.id))
+    }
+
+    /// Ensure `conv` exists in `self.conversations` so opening a search hit from an older
+    /// conversation not yet in the initial list still opens a timeline and loads its messages.
+    pub(crate) fn ensure_conversation(&mut self, conv: &ConversationId, hint_author: &PersonId) {
+        if self.conversation(conv).is_some() {
+            return;
+        }
+        let (kind, name, members) = match conv.as_str().split_once('/') {
+            Some((team, _)) => (hallway_model::ConversationKind::Channel { team: hallway_model::TeamId::new(team) }, None, Vec::new()),
+            None => {
+                let mut members = Vec::new();
+                if let Some(me) = &self.me {
+                    members.push(me.clone());
+                }
+                if !hint_author.as_str().is_empty() && !members.contains(hint_author) {
+                    members.push(hint_author.clone());
+                }
+                (hallway_model::ConversationKind::Direct, None, members)
+            }
+        };
+        self.conversations.push(Conversation {
+            id: conv.clone(),
+            kind,
+            name,
+            primary: false,
+            members,
+            meeting: false,
+            meeting_url: None,
+            muted: false,
+            last_read: None,
+            last_read_at: None,
+            last_activity: None,
+            last_message: None,
+        });
+    }
 }
 
 /// The index of the first message after the read marker: after the marker message when the
@@ -891,37 +967,7 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
             state.data.pinned_asked.insert(conversation.clone());
             state.data.pinned.insert(conversation, messages);
         }
-        ProviderEvent::Messages { conversation, messages, complete } => {
-            let data = &mut state.data;
-            let oldest_root = messages.iter().filter(|m| m.reply_to.is_none()).min_by_key(|m| m.sent).map(|m| m.id.clone());
-            let older_page = data.loading_older.remove(&conversation);
-            match oldest_root {
-                Some(root) => {
-                    data.older_from.insert(conversation.clone(), root);
-                }
-                // A newest page with no messages: nothing to page back from.
-                None if !older_page => {
-                    data.older_from.remove(&conversation);
-                }
-                None => {}
-            }
-            if complete {
-                data.complete.insert(conversation.clone());
-            } else if !older_page {
-                data.complete.remove(&conversation);
-            }
-            crate::notify::arrived(state, &messages);
-            for m in messages {
-                state.data.insert(m);
-            }
-            state.data.loaded.insert(conversation.clone());
-            state.data.loading.remove(&conversation);
-            state.data.unreadable.remove(&conversation);
-            if state.ui.read_on_load.as_ref() == Some(&conversation) {
-                state.ui.read_on_load = None;
-                mark_read(state, &conversation);
-            }
-        }
+        ProviderEvent::Messages { conversation, messages, complete } => messages_loaded(state, conversation, messages, complete),
         ProviderEvent::MessagePosted { message, client_ref } => message_posted(state, message, client_ref.as_deref()),
         ProviderEvent::People { people } => {
             for p in people {
@@ -1155,4 +1201,71 @@ fn set_read_marker(state: &mut State, conv: &ConversationId, tell: bool) {
     if tell && state.data.has(Capability::MarkRead) {
         state.queue.push_back(ProviderRequest::MarkRead { conversation: conv.clone(), message: newest });
     }
+}
+
+/// Apply a page of loaded messages, replacing any matching search-summary stubs and updating
+/// paging/read state.
+fn messages_loaded(state: &mut State, conversation: ConversationId, messages: Vec<Message>, complete: bool) {
+    let data = &mut state.data;
+    let oldest_root = messages.iter().filter(|m| m.reply_to.is_none()).min_by_key(|m| m.sent).map(|m| m.id.clone());
+    let older_page = data.loading_older.remove(&conversation);
+    match oldest_root {
+        Some(root) => {
+            data.older_from.insert(conversation.clone(), root);
+        }
+        // A newest page with no messages: nothing to page back from.
+        None if !older_page => {
+            data.older_from.remove(&conversation);
+        }
+        None => {}
+    }
+    if complete {
+        data.complete.insert(conversation.clone());
+    } else if !older_page {
+        data.complete.remove(&conversation);
+    }
+    crate::notify::arrived(state, &messages);
+    let retarget = replace_search_stubs(state, &conversation, &messages);
+    for m in messages {
+        state.data.insert(m);
+    }
+    if let Some((real_id, reply_to)) = retarget {
+        state.ui.cursor = Some(real_id);
+        if let Some(root) = reply_to {
+            state.ui.thread = Some(root);
+            state.ui.focus = crate::Focus::Thread;
+        }
+    }
+    state.data.loaded.insert(conversation.clone());
+    state.data.loading.remove(&conversation);
+    state.data.unreadable.remove(&conversation);
+    if state.ui.read_on_load.as_ref() == Some(&conversation) {
+        state.ui.read_on_load = None;
+        mark_read(state, &conversation);
+    }
+}
+
+/// Replace any temporary search-summary stubs in `conversation` that match a newly arrived real
+/// message (even when Microsoft Search returned a different item id), returning the real target
+/// `(id, reply_to)` when the cursor was pointing at a replaced stub.
+fn replace_search_stubs(state: &mut State, conversation: &ConversationId, arrived: &[Message]) -> Option<(MessageId, Option<MessageId>)> {
+    let mut retarget = None;
+    let mut drop_stubs: Vec<MessageId> = Vec::new();
+    for existing in state.data.messages(conversation) {
+        if !Data::is_search_stub(existing) {
+            continue;
+        }
+        if let Some(real) = arrived.iter().find(|r| !Data::is_search_stub(r) && state.data.same_message(existing, r)) {
+            drop_stubs.push(existing.id.clone());
+            if state.ui.cursor.as_ref() == Some(&existing.id) {
+                retarget = Some((real.id.clone(), real.reply_to.clone()));
+            }
+        }
+    }
+    if !drop_stubs.is_empty()
+        && let Some(list) = state.data.messages.get_mut(conversation)
+    {
+        list.retain(|m| !drop_stubs.contains(&m.id));
+    }
+    retarget
 }

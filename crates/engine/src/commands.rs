@@ -2125,21 +2125,28 @@ fn run_search_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
     let state = s.state_mut();
     state.ui.search = None;
     state.ui.focus = Focus::Timeline;
+    state.data.ensure_conversation(&m.conversation, &m.author);
     open(s, m.conversation.clone());
     let state = s.state_mut();
-    // A result the timeline hasn't loaded yet still lands there; keep it so the cursor finds it.
-    if state.data.message(&m.conversation, &m.id).is_none() {
-        state.data.insert(m.clone());
-    }
-    match &m.reply_to {
+    // Prefer the real loaded message when already here (even if Microsoft Search returned a
+    // different Exchange id); otherwise keep the search hit temporarily until `LoadMessages`
+    // replaces it with the real message.
+    let target = match state.data.find_matching_message(&m).cloned() {
+        Some(real) => real,
+        None => {
+            state.data.insert(m.clone());
+            m
+        }
+    };
+    match &target.reply_to {
         Some(root) => {
             state.ui.thread = Some(root.clone());
             state.ui.focus = Focus::Thread;
-            state.ui.cursor = Some(m.id.clone());
+            state.ui.cursor = Some(target.id.clone());
         }
-        None => state.ui.cursor = Some(m.id.clone()),
+        None => state.ui.cursor = Some(target.id.clone()),
     }
-    Ok(json!({"conversation": m.conversation, "message": m.id}))
+    Ok(json!({"conversation": target.conversation, "message": target.id}))
 }
 
 fn run_search_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
