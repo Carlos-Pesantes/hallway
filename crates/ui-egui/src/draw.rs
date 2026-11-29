@@ -126,18 +126,22 @@ const AVATAR: f32 = 36.0;
 const AVATAR_SMALL: f32 = 22.0;
 const AVATAR_LIST: f32 = 32.0;
 
-/// A photo on a rounded square, or the initials on one when there is none. Decoration only: the
-/// name beside it is what a screen reader reads.
-fn avatar(ui: &mut Ui, photo: Option<&str>, size: f32, theme: &Theme) -> egui::Rect {
+fn paint_avatar(ui: &mut Ui, rect: egui::Rect, photo: Option<&str>, theme: &Theme) {
     let pictures: Option<Pictures> = ui.ctx().data(|d| d.get_temp(egui::Id::unique(PICTURES)));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
-    let radius = (size * 0.22).round();
+    let radius = (rect.width() * 0.22).round();
     match photo.and_then(|id| pictures.as_ref().and_then(|p| p.get(id))) {
         Some((texture, _)) => {
             egui::Image::new((*texture, rect.size())).corner_radius(radius).paint_at(ui, rect);
         }
         None => no_photo(ui, rect, radius, theme),
     }
+}
+
+/// A photo on a rounded square, or the initials on one when there is none. Decoration only: the
+/// name beside it is what a screen reader reads.
+fn avatar(ui: &mut Ui, photo: Option<&str>, size: f32, theme: &Theme) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    paint_avatar(ui, rect, photo, theme);
     rect
 }
 
@@ -180,16 +184,21 @@ fn paint_presence_dot(painter: &egui::Painter, c: egui::Pos2, r: f32, p: Presenc
     }
 }
 
-/// A person's picture with their availability as a badge on its lower-right corner, ringed in
-/// `ring` (the colour behind it) so it reads against the picture. No badge when it isn't known.
-fn person(ui: &mut Ui, a: &hallway_engine::Avatar, presence: Option<Presence>, size: f32, ring: Color32, theme: &Theme) {
-    let rect = avatar(ui, a.photo.as_ref().map(|p| p.as_str()), size, theme);
+fn paint_person(ui: &mut Ui, rect: egui::Rect, a: &hallway_engine::Avatar, presence: Option<Presence>, ring: Color32, theme: &Theme) {
+    paint_avatar(ui, rect, a.photo.as_ref().map(|p| p.as_str()), theme);
     let Some(p) = presence.filter(|p| *p != Presence::Unknown) else { return };
-    let r = (size * 0.2).max(3.5);
-    let c = rect.right_bottom() - egui::vec2(r * 0.6, r * 0.6);
+    let r = (rect.width() * 0.2).max(3.5);
+    let c = rect.right_bottom() - egui::vec2(r * 0.7, r * 0.7);
     let painter = ui.painter();
     painter.circle_filled(c, r + 1.5, ring);
     paint_presence_dot(painter, c, r, p, ring, theme);
+}
+
+/// A person's picture with their availability as a badge on its lower-right corner, ringed in
+/// `ring` (the colour behind it) so it reads against the picture. No badge when it isn't known.
+fn person(ui: &mut Ui, a: &hallway_engine::Avatar, presence: Option<Presence>, size: f32, ring: Color32, theme: &Theme) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    paint_person(ui, rect, a, presence, ring, theme);
 }
 
 /// How a person shows, in words, for screen readers and hover.
@@ -1036,13 +1045,6 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
                 ui.set_min_height(height);
                 ui.set_max_width(row_w);
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let prefix = match &row.avatar {
-                    Some(a) => {
-                        person(ui, a, row.presence, AVATAR_SMALL, theme.sidebar, theme);
-                        None
-                    }
-                    None => Some(row.prefix.as_str()),
-                };
                 let trailing = if row.mentions > 0 || unread {
                     40.0
                 } else if row.has_draft {
@@ -1052,7 +1054,10 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
                 };
                 let emoji_space = if row.status_emoji.is_some() { 24.0 } else { 0.0 };
                 let w = (ui.available_width() - trailing - emoji_space).max(40.0);
-                let b = row_button(ui, prefix, text, None, row.selected, egui::vec2(w, height), theme);
+                let b = match &row.avatar {
+                    Some(a) => person_row_button(ui, a, row.presence, text, row.selected, egui::vec2(w, height), theme),
+                    None => row_button(ui, Some(row.prefix.as_str()), text, None, row.selected, egui::vec2(w, height), theme),
+                };
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if let Some(emoji) = &row.status_emoji {
                     let tip = row.status_text.as_deref().unwrap_or(emoji.as_str());
@@ -1145,6 +1150,43 @@ fn with_caret(mut job: egui::text::LayoutJob, theme: &Theme) -> egui::text::Layo
 const ROW_HEIGHT: f32 = 28.0;
 /// A row's height in a sidebar section with no pictures (channels).
 const COMPACT_ROW_HEIGHT: f32 = 24.0;
+
+/// A sidebar person row: draws the selection/hover background behind both the avatar (with its
+/// presence dot ringed in the row's fill) and the name so the highlight never crops the badge.
+fn person_row_button(
+    ui: &mut Ui,
+    a: &hallway_engine::Avatar,
+    presence: Option<Presence>,
+    text: RichText,
+    selected: bool,
+    size: egui::Vec2,
+    theme: &Theme,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(size.x.max(40.0), size.y), Sense::click());
+    let bg = if selected {
+        theme.selection
+    } else if r.hovered() {
+        theme.chip
+    } else {
+        theme.sidebar
+    };
+    if selected || r.hovered() {
+        ui.painter().rect_filled(rect, 4, bg);
+    }
+    let av_top = rect.center().y - AVATAR_SMALL / 2.0;
+    let av_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, av_top), egui::vec2(AVATAR_SMALL, AVATAR_SMALL));
+    paint_person(ui, av_rect, a, presence, bg, theme);
+    let left = av_rect.right() + 8.0;
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (rect.right() - left - 6.0).max(12.0),
+        egui::TextStyle::Body,
+    );
+    let y = rect.center().y - galley.size().y / 2.0;
+    ui.painter().galley(egui::pos2(left, y), galley, theme.text);
+    r
+}
 
 /// A row's mark (`#`, a presence dot), when it has one, is drawn inside it, before the text.
 fn row_button(
