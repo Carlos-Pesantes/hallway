@@ -1,0 +1,153 @@
+//! The saved copy on disk: one file per account in the platform's cache folder
+//! (`~/.cache/hallway/` on Linux), readable only by you, written atomically. It holds what
+//! the sidebar and the conversations you opened showed (names, the newest 50 messages of each,
+//! drafts, people's photos; the pictures in those messages in `pictures/` beside it), so the app opens at once and still shows them offline. Signing out deletes it;
+//! `[saved] keep = false` in the settings file turns it off.
+
+use std::path::{Path, PathBuf};
+
+use hallway_automation::Host;
+use hallway_engine::saved::SavedCopy;
+
+/// Largest copy read back, in bytes; a bigger file is left alone.
+const MAX_BYTES: u64 = 64 << 20;
+
+/// The folder copies live in, when the platform has a cache folder. `HALLWAY_CACHE_DIR`
+/// picks another; set to nothing, none is kept.
+pub fn folder() -> Option<PathBuf> {
+    match std::env::var_os("HALLWAY_CACHE_DIR") {
+        Some(d) if d.is_empty() => None,
+        Some(d) => Some(PathBuf::from(d)),
+        None => craft_settings::paths::cache_dir("hallway"),
+    }
+}
+
+/// The file for an account: its provider and the person's id, cut to safe characters.
+fn file_for(dir: &Path, provider: &str, me: &str) -> PathBuf {
+    let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(80).collect::<String>();
+    dir.join(format!("account-{}-{}.json", safe(provider), safe(me)))
+}
+
+/// The newest copy for `provider` in `dir`, if there is one that reads. Which account is
+/// known only once the provider answers, so the copy is picked by provider; with several accounts
+/// the most recently saved one shows until the answer replaces it.
+pub fn load(dir: &Path, provider: &str) -> Option<SavedCopy> {
+    let prefix = format!("account-{}-", provider.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>());
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            (meta.len() <= MAX_BYTES).then_some((meta.modified().ok()?, e.path()))
+        })
+        .collect();
+    found.sort();
+    let (_, path) = found.pop()?;
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Largest picture kept or read back, in bytes.
+const MAX_PICTURE: u64 = 16 << 20;
+
+/// The folder pictures are kept in, beside the copies.
+fn pictures_in(dir: &Path) -> PathBuf {
+    dir.join("pictures")
+}
+
+/// The file a picture is kept in: its id hashed (FNV-1a, 64 bits), so any id makes a safe name.
+fn picture_file(dir: &Path, id: &str) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    pictures_in(dir).join(format!("{h:016x}"))
+}
+
+/// Write `bytes` to `path`, readable only by you.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    craft_atomic::atomic_write_with(path, |f| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::Write::write_all(f, bytes)
+    })
+}
+
+/// Keep the copy's pictures in `dir`: each written once, and those no copy names any more removed.
+fn keep_pictures(dir: &Path, host: &Host, ids: &[hallway_model::ImageId]) -> Result<(), String> {
+    let folder = pictures_in(dir);
+    let mut make = std::fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        make.mode(0o700);
+    }
+    make.create(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut keep = std::collections::HashSet::new();
+    for id in ids {
+        let path = picture_file(dir, id.as_str());
+        keep.insert(path.clone());
+        if path.exists() {
+            continue;
+        }
+        if let Some(bytes) = host.session.picture_bytes(id) {
+            write_private(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+        if !keep.contains(&e.path()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// The pictures kept for `ids` in `dir`, those that are there and not too large.
+pub fn load_pictures(dir: &Path, ids: &[hallway_model::ImageId]) -> Vec<(hallway_model::ImageId, Vec<u8>)> {
+    ids.iter()
+        .filter_map(|id| {
+            let path = picture_file(dir, id.as_str());
+            let meta = std::fs::metadata(&path).ok()?;
+            (meta.len() <= MAX_PICTURE).then_some(())?;
+            Some((id.clone(), std::fs::read(&path).ok()?))
+        })
+        .collect()
+}
+
+/// Write `host`'s copy into `dir`.
+///
+/// # Errors
+/// When the folder or file can't be written.
+pub fn save(dir: &Path, host: &Host) -> Result<(), String> {
+    let Some(copy) = host.session.saved_copy() else { return Ok(()) };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = file_for(dir, &copy.provider, copy.me.as_str());
+    let bytes = serde_json::to_vec(&copy).map_err(|e| e.to_string())?;
+    write_private(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    keep_pictures(dir, host, &copy.pictures)
+}
+
+/// Delete every saved copy and the pictures kept with them (signing out).
+///
+/// # Errors
+/// When one can't be deleted.
+pub fn forget(dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("account-") {
+            std::fs::remove_file(e.path()).map_err(|err| format!("{}: {err}", e.path().display()))?;
+            n += 1;
+        }
+    }
+    let pictures = pictures_in(dir);
+    if pictures.exists() {
+        std::fs::remove_dir_all(&pictures).map_err(|err| format!("{}: {err}", pictures.display()))?;
+    }
+    Ok(n)
+}

@@ -1,0 +1,32 @@
+[package]
+name = "hallway-cli"
+description = "Headless Hallway: run scripts, inspect, render review shots, measure journeys, talk to the running app, serve MCP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-auth = { workspace = true }
+hallway-net = { workspace = true }
+hallway-http = { workspace = true }
+chrono = { workspace = true }
+hallway-automation = { workspace = true }
+hallway-tui = { workspace = true }
+hallway-control = { workspace = true }
+hallway-mcp = { workspace = true }
+hallway-fixtures = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-settings = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+base64 = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

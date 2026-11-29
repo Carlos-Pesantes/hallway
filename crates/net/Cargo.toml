@@ -1,0 +1,24 @@
+[package]
+name = "hallway-net"
+description = "The desktop side of the network: an HTTPS transport on worker threads, the system clock, the Microsoft-only network allowlist, the OS keychain for tokens, and the sign-in flows."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-model = { workspace = true }
+hallway-provider = { workspace = true }
+hallway-http = { workspace = true }
+hallway-auth = { workspace = true }
+hallway-graph = { workspace = true }
+serde_json = { workspace = true }
+craft-html = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+ureq = { workspace = true }
+getrandom = { workspace = true }
+keyring = { workspace = true }

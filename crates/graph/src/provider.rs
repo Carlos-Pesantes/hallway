@@ -1,0 +1,2086 @@
+//! [`GraphProvider`]: the provider contract answered through Microsoft Graph v1.0.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use chrono::{DateTime, Duration, Utc};
+use hallway_auth::{AuthError, Config, Tokens, parse_tokens, refresh_request};
+use hallway_http::{Request, Response, Ticket, Transport};
+use hallway_model::{Clock, Conversation, ConversationId, ConversationKind, ImageId, Message, MessageId, Person, PersonId, Presence, Team, TeamId};
+use hallway_provider::{Capability, CapabilitySet, Network, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+
+use crate::{body, map, wire};
+
+mod changes;
+mod live;
+use changes::Reads;
+use live::Live;
+
+/// Graph v1.0.
+pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+
+/// Where the app keeps its settings: its own folder in the person's OneDrive.
+const SETTINGS_PATH: &str = "/me/drive/special/approot:/settings.json:/content";
+
+/// Most messages Graph returns per page (chat and channel message lists).
+const MAX_PAGE: u32 = 50;
+/// Most ids per presence request.
+const PRESENCE_BATCH: usize = 650;
+/// Tries per request when Graph asks to wait or the network fails.
+const MAX_ATTEMPTS: u32 = 4;
+/// Rounds of answers one poll takes in.
+const MAX_PUMP: usize = 64;
+/// Longest wait Graph may ask for before a retry, in seconds.
+const MAX_RETRY_AFTER: i64 = 120;
+/// How often watched people's availability is checked without live updates.
+const PRESENCE_EVERY_SECONDS: i64 = 60;
+
+/// Teams whose channels are listed at once while the person works: few, so what they ask for
+/// (opening a conversation, sending) never waits long behind the listing.
+const LISTING_CALLS: usize = 2;
+
+/// A channel's conversation id: its team and its own id, so it can be opened before (or
+/// without) listing the team's channels.
+pub fn channel_id(team: &str, channel: &str) -> ConversationId {
+    ConversationId::new(format!("{team}/{channel}"))
+}
+
+/// What the provider offers through Graph.
+pub fn capabilities() -> CapabilitySet {
+    CapabilitySet::of(&[
+        Capability::Conversations,
+        Capability::Messages,
+        Capability::Send,
+        Capability::React,
+        Capability::MarkRead,
+        Capability::Presence,
+        Capability::Images,
+        Capability::Files,
+        Capability::Search,
+        Capability::SetStatus,
+        Capability::Reminders,
+        Capability::Settings,
+        Capability::Meetings,
+        Capability::Checks,
+        Capability::Edit,
+        Capability::Delete,
+        Capability::StartChats,
+    ])
+}
+
+/// Called with new tokens after a renewal, or `None` when they stopped working.
+pub type TokenSink = Box<dyn FnMut(Option<&Tokens>) + Send>;
+
+/// Cached channel display name and deep-link URL, for outgoing `#channel` mentions and links.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ChannelMeta {
+    pub(super) display_name: Option<String>,
+    pub(super) web_url: Option<String>,
+}
+
+/// Where a conversation lives in Graph.
+#[derive(Clone, Debug)]
+enum Target {
+    Chat(String),
+    Channel { team: String, channel: String },
+}
+
+/// How chats are listed: with their members and last message in one list, newest first, or,
+/// where Graph refuses that, as two lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatList {
+    Both,
+    Members,
+    Previews,
+}
+
+impl ChatList {
+    fn path(self) -> &'static str {
+        match self {
+            ChatList::Both => "/me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime%20desc&$top=50",
+            ChatList::Members => "/me/chats?$expand=members&$top=50",
+            ChatList::Previews => "/me/chats?$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime%20desc&$top=50",
+        }
+    }
+}
+
+/// What a request in flight is for.
+#[derive(Clone, Debug)]
+enum Job {
+    Refresh,
+    Me,
+    Org,
+    Teams,
+    /// Profile photos, together in one `$batch` call.
+    Photos {
+        ids: Vec<ImageId>,
+    },
+    /// People in the directory matching a name.
+    FindPeople,
+    /// A chat made (or found) with these people.
+    StartChat {
+        people: Vec<PersonId>,
+        client_ref: String,
+    },
+    /// The first page of chats, for the snapshot.
+    Chats {
+        list: ChatList,
+    },
+    /// Listing (`listConversations`): a team's channels, the chat lists' later pages. `round`
+    /// tells answers to an older listing apart.
+    Channels {
+        team: TeamId,
+        round: u64,
+    },
+    MoreChats {
+        list: ChatList,
+        round: u64,
+    },
+    /// A page of older chats (`moreChats`).
+    OlderChats {
+        list: ChatList,
+    },
+    Presence,
+    Messages {
+        conversation: ConversationId,
+        before: Option<MessageId>,
+    },
+    Send {
+        conversation: ConversationId,
+        client_ref: String,
+    },
+    React {
+        conversation: ConversationId,
+        message: MessageId,
+        emoji: String,
+        on: bool,
+    },
+    MarkRead {
+        conversation: ConversationId,
+        message: MessageId,
+    },
+    MarkUnread,
+    Image {
+        id: ImageId,
+    },
+    LinkPreview {
+        url: String,
+    },
+    MessagePreview {
+        url: String,
+    },
+    /// Where a channel keeps its files, before uploading there.
+    FilesFolder {
+        share: Share,
+    },
+    /// The upload itself.
+    Upload {
+        share: Share,
+    },
+    /// Letting a chat's members read a file uploaded to the sender's OneDrive.
+    Invite {
+        share: Share,
+        item: Uploaded,
+    },
+    Search {
+        id: u64,
+    },
+    SetPresence {
+        presence: Presence,
+    },
+    SetStatus {
+        text: Option<String>,
+        until: Option<DateTime<Utc>>,
+    },
+    /// Finding the person's default task list, for a reminder.
+    TaskLists {
+        text: String,
+        at: DateTime<Utc>,
+    },
+    Task {
+        text: String,
+        at: DateTime<Utc>,
+    },
+    LoadSettings,
+    SaveSettings,
+    Meeting {
+        conversation: ConversationId,
+        subject: String,
+    },
+    /// Editing one of the person's messages (`text`: its new words, in the shared markup).
+    Edit {
+        conversation: ConversationId,
+        message: MessageId,
+        root: Option<MessageId>,
+        text: String,
+        channel_mentions: Vec<hallway_model::ChannelMention>,
+    },
+    Delete {
+        conversation: ConversationId,
+        message: MessageId,
+        root: Option<MessageId>,
+    },
+    HideChat,
+    Profile {
+        person: PersonId,
+    },
+    Pinned {
+        conversation: ConversationId,
+    },
+    /// Reading a message back after Graph took a change to it (`request`: which change).
+    Reread {
+        conversation: ConversationId,
+        root: Option<MessageId>,
+        request: &'static str,
+    },
+    /// What changed in a loaded conversation (`watchConversations`); `filtered` when it asks
+    /// only for messages changed since the last check.
+    Check {
+        conversation: ConversationId,
+        filtered: bool,
+    },
+    /// The chat list's first page, for chats whose newest message moved.
+    CheckChats {
+        list: ChatList,
+    },
+}
+
+/// A file on its way into a conversation.
+#[derive(Clone, Debug)]
+struct Share {
+    conversation: ConversationId,
+    client_ref: String,
+    name: String,
+    text: String,
+    reply_to: Option<MessageId>,
+    bytes: std::sync::Arc<Vec<u8>>,
+}
+
+/// A file uploaded, as Graph describes it.
+#[derive(Clone, Debug)]
+struct Uploaded {
+    id: String,
+    name: String,
+    web_url: String,
+    /// The GUID a message's attachment uses for the file, from the item's eTag.
+    guid: String,
+}
+
+impl Job {
+    /// The client reference of the send a job is part of, if any.
+    fn client_ref(&self) -> Option<String> {
+        match self {
+            Job::Send { client_ref, .. } | Job::StartChat { client_ref, .. } => Some(client_ref.clone()),
+            Job::FilesFolder { share } | Job::Upload { share } | Job::Invite { share, .. } => Some(share.client_ref.clone()),
+            _ => None,
+        }
+    }
+
+    fn snapshot_part(&self) -> bool {
+        matches!(self, Job::Me | Job::Org | Job::Teams | Job::Chats { .. })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Call {
+    job: Job,
+    request: Request,
+    attempts: u32,
+    /// Already retried once after new tokens.
+    reauthed: bool,
+    /// Redirects followed to get here: a request after one goes to a file host, without the token.
+    redirects: u8,
+}
+
+/// A snapshot being put together from several answers: who is signed in, their teams and the
+/// first page of chats. Channels and older chats come after it (`listConversations`).
+#[derive(Default)]
+struct Build {
+    parts: usize,
+    me: Option<wire::User>,
+    teams: Vec<Team>,
+    failed: Option<String>,
+    /// The chat lists' next pages, for the listing.
+    next: Vec<(ChatList, String)>,
+    /// Each team's own thread id (its main channel's id), by team id.
+    primary: HashMap<String, String>,
+}
+
+/// Listing every conversation in the background (`listConversations`).
+#[derive(Default)]
+struct Listing {
+    /// Which listing: answers to an earlier one are dropped.
+    round: u64,
+    /// Asked for before the snapshot was in: start when it is.
+    wanted: bool,
+    running: bool,
+    /// Conversations to report first.
+    first: Vec<ConversationId>,
+    teams: VecDeque<TeamId>,
+    /// Teams being listed now.
+    channel_calls: usize,
+    /// Chat list pages being read now.
+    chat_calls: usize,
+    /// What could not be listed and why, if something couldn't.
+    missing: Option<(&'static str, String)>,
+    /// The chat lists' next pages, from the snapshot.
+    next: Vec<(ChatList, String)>,
+    /// How far back chats are listed (their last message); older ones wait for `moreChats`.
+    since: Option<DateTime<Utc>>,
+    /// Where each chat list stopped at `since`: the next page of older chats.
+    older: Vec<(ChatList, String)>,
+    /// Older pages asked for (`moreChats`) and not answered yet.
+    older_calls: usize,
+}
+
+/// The provider. Construct it signed in ([`GraphProvider::new`] with tokens), hand it a
+/// transport, and settle a session against it like any other provider.
+pub struct GraphProvider {
+    config: Config,
+    tokens: Option<Tokens>,
+    on_tokens: TokenSink,
+    transport: Box<dyn Transport>,
+    network: Box<dyn Network + Send>,
+    clock: Box<dyn Clock + Send>,
+    base: String,
+    next_ticket: Ticket,
+    inflight: HashMap<Ticket, Call>,
+    /// Waiting for renewed tokens.
+    parked: Vec<Call>,
+    refreshing: bool,
+    /// Waiting until Graph's `Retry-After` has passed.
+    delayed: Vec<(DateTime<Utc>, Call)>,
+    out: Vec<ProviderEvent>,
+    build: Option<Build>,
+    listing: Listing,
+    /// Each team's main channel id, where Graph said (`internalId`).
+    primary: HashMap<String, String>,
+    /// The people whose availability is kept current (`watchPresence`), and when it was last
+    /// asked for.
+    watched: Vec<String>,
+    presence_at: Option<DateTime<Utc>>,
+    /// Whose availability the last round asked for.
+    presence_asked: HashSet<String>,
+    /// Graph refused one chat list with both members and last messages.
+    two_lists: bool,
+    teams: Vec<Team>,
+    /// Chats as the two chat lists describe them: with members, and with the last message.
+    chats: HashMap<String, wire::Chat>,
+    previews: HashMap<String, wire::Chat>,
+    me: Option<PersonId>,
+    tenant: Option<String>,
+    targets: HashMap<ConversationId, Target>,
+    channel_meta: HashMap<ConversationId, ChannelMeta>,
+    people: BTreeMap<PersonId, Person>,
+    /// Per conversation: the oldest root message returned and the link to the page before it.
+    older: HashMap<ConversationId, (MessageId, String)>,
+    /// Messages reported, for reactions and quotes.
+    cache: HashMap<(ConversationId, MessageId), Message>,
+    /// The user ids of each chat's members, for sharing files with them.
+    members: HashMap<ConversationId, Vec<String>>,
+    /// What is kept current without live updates, and when it was last checked.
+    live: Live,
+    /// Reads waiting to be reported to Microsoft.
+    reads: Reads,
+    /// Profile photos asked for and not sent yet: they go together, up to [`PHOTO_BATCH`] a call.
+    photos: Vec<ImageId>,
+}
+
+/// Most people a directory search answers with.
+const FIND_PEOPLE: u32 = 10;
+
+/// Most redirects followed for one download.
+const MAX_REDIRECTS: u8 = 2;
+
+/// Whether a request's answer may be a redirect to a file host: downloads only.
+fn follows_redirect(job: &Job) -> bool {
+    matches!(job, Job::LoadSettings | Job::Image { .. })
+}
+
+/// Where a redirect sends a download, when that is an https address on a Microsoft file host.
+fn file_location(response: &Response) -> Option<String> {
+    let location = response.header("Location")?.trim();
+    let rest = location.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    crate::file_host(host).then(|| location.to_string())
+}
+
+/// The most requests Graph takes in one `$batch` call.
+const PHOTO_BATCH: usize = 20;
+
+impl GraphProvider {
+    pub fn new(
+        config: Config,
+        tokens: Option<Tokens>,
+        on_tokens: TokenSink,
+        transport: Box<dyn Transport>,
+        network: Box<dyn Network + Send>,
+        clock: Box<dyn Clock + Send>,
+    ) -> Self {
+        Self {
+            config,
+            tokens,
+            on_tokens,
+            transport,
+            network,
+            clock,
+            base: GRAPH.into(),
+            next_ticket: 0,
+            inflight: HashMap::new(),
+            parked: Vec::new(),
+            refreshing: false,
+            delayed: Vec::new(),
+            out: Vec::new(),
+            build: None,
+            listing: Listing::default(),
+            primary: HashMap::new(),
+            watched: Vec::new(),
+            presence_at: None,
+            presence_asked: HashSet::new(),
+            two_lists: false,
+            teams: Vec::new(),
+            chats: HashMap::new(),
+            previews: HashMap::new(),
+            me: None,
+            tenant: None,
+            targets: HashMap::new(),
+            channel_meta: HashMap::new(),
+            people: BTreeMap::new(),
+            older: HashMap::new(),
+            cache: HashMap::new(),
+            members: HashMap::new(),
+            live: Live::default(),
+            reads: Reads::default(),
+            photos: Vec::new(),
+        }
+    }
+
+    /// Requests in flight, waiting for tokens or waiting to retry.
+    pub fn busy(&self) -> usize {
+        self.inflight.len() + self.parked.len() + self.delayed.len()
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    fn start(&mut self, job: Job, request: Request) {
+        self.dispatch(Call { job, request, attempts: 0, reauthed: false, redirects: 0 });
+    }
+
+    fn dispatch(&mut self, call: Call) {
+        if matches!(call.job, Job::Refresh) || call.redirects > 0 {
+            self.transmit(call, None);
+            return;
+        }
+        let now = self.clock.now();
+        match &self.tokens {
+            None => self.fail(call, "not signed in: run `hallway-cli login`".into()),
+            Some(t) if t.fresh(now) => {
+                let bearer = format!("Bearer {}", t.access_token);
+                self.transmit(call, Some(bearer));
+            }
+            Some(_) => {
+                self.parked.push(call);
+                self.renew();
+            }
+        }
+    }
+
+    fn transmit(&mut self, call: Call, bearer: Option<String>) {
+        if let Err(e) = self.network.allow(call.request.host()) {
+            if matches!(call.job, Job::Refresh) {
+                self.refreshing = false;
+                self.fail_parked(&e.to_string());
+            } else {
+                self.fail(call, e.to_string());
+            }
+            return;
+        }
+        self.next_ticket += 1;
+        let mut request = call.request.clone();
+        // The token goes to Graph and sign-in only, never to a file host.
+        if let Some(b) = bearer.filter(|_| crate::ALLOWED_HOSTS.contains(&request.host())) {
+            request = request.header("Authorization", b);
+        }
+        self.transport.send(self.next_ticket, request);
+        self.inflight.insert(self.next_ticket, call);
+    }
+
+    /// Ask for new tokens, once at a time.
+    fn renew(&mut self) {
+        if self.refreshing {
+            return;
+        }
+        match self.tokens.as_ref().and_then(|t| t.refresh_token.clone()) {
+            Some(refresh) => {
+                self.refreshing = true;
+                let granted = self.tokens.as_ref().map(|t| t.scope.clone()).unwrap_or_default();
+                let request = refresh_request(&self.config, &refresh, &granted);
+                self.start(Job::Refresh, request);
+            }
+            None => {
+                self.tokens = None;
+                (self.on_tokens)(None);
+                self.fail_parked("sign in again: the session expired");
+            }
+        }
+    }
+
+    fn fail_parked(&mut self, error: &str) {
+        for call in std::mem::take(&mut self.parked) {
+            self.fail(call, error.to_string());
+        }
+    }
+
+    fn on_answer(&mut self, ticket: Ticket, answer: Result<Response, String>) {
+        let Some(mut call) = self.inflight.remove(&ticket) else { return };
+        let response = match answer {
+            Ok(r) => r,
+            Err(e) => {
+                // A send that got no answer may have arrived: trying again could post it twice.
+                if matches!(call.job, Job::Send { .. }) {
+                    self.fail(call, format!("no answer from Microsoft, so it may have arrived after all; refresh before sending it again ({e})"));
+                } else if call.attempts + 1 < MAX_ATTEMPTS && !matches!(call.job, Job::Refresh) {
+                    call.attempts += 1;
+                    let wait = Duration::seconds(1 << call.attempts);
+                    self.delayed.push((self.clock.now() + wait, call));
+                } else {
+                    self.fail_transport(call, format!("can't reach Microsoft: {e}"));
+                }
+                return;
+            }
+        };
+        if matches!(call.job, Job::Refresh) {
+            self.on_refresh(&response);
+            return;
+        }
+        match response.status {
+            401 if !call.reauthed => {
+                call.reauthed = true;
+                if let Some(t) = &mut self.tokens {
+                    t.expires_at = self.clock.now();
+                }
+                self.parked.push(call);
+                self.renew();
+            }
+            // 429 means it was not taken; after a 503 or 504 a send may have arrived, so only
+            // other requests try again then.
+            429 | 503 | 504 if call.attempts + 1 < MAX_ATTEMPTS && (response.status == 429 || !matches!(call.job, Job::Send { .. })) => {
+                call.attempts += 1;
+                self.slow_down();
+                let after = response.header("Retry-After").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(1 << call.attempts);
+                self.delayed.push((self.clock.now() + Duration::seconds(after.clamp(1, MAX_RETRY_AFTER)), call));
+            }
+            // Graph wouldn't give members and last messages in one list: ask for two.
+            400 if matches!(call.job, Job::Chats { list: ChatList::Both }) && self.build.is_some() => {
+                self.two_lists = true;
+                self.with_build(|b| b.parts += 1);
+                for list in [ChatList::Members, ChatList::Previews] {
+                    let url = self.url(list.path());
+                    self.start(Job::Chats { list }, Request::get(url));
+                }
+            }
+            // Graph wouldn't filter a chat's messages by when they changed: check without.
+            400 if matches!(call.job, Job::Check { filtered: true, .. }) => {
+                if let Job::Check { conversation, .. } = &call.job {
+                    let conversation = conversation.clone();
+                    self.unfiltered(&conversation);
+                }
+            }
+            // This one conversation can't be read (no longer a member, closed to this account):
+            // stop checking it, and say so there; the others go on.
+            403 | 404 if matches!(call.job, Job::Check { .. }) => {
+                if let Job::Check { conversation, .. } = call.job {
+                    let error = graph_error(&response);
+                    self.check_refused(&conversation, error);
+                }
+            }
+            // A download Graph hands to a file host (the settings file, a picture's preview).
+            301 | 302 | 303 | 307 | 308 if follows_redirect(&call.job) && call.redirects < MAX_REDIRECTS => match file_location(&response) {
+                Some(location) => {
+                    let next = Call { job: call.job, request: Request::get(location), attempts: 0, reauthed: true, redirects: call.redirects + 1 };
+                    self.dispatch(next);
+                }
+                None => {
+                    let error = format!("Microsoft Graph sent the download somewhere that isn't a Microsoft file host (HTTP {})", response.status);
+                    self.fail(call, error);
+                }
+            },
+            // No settings kept yet: start from this device's.
+            404 if matches!(call.job, Job::LoadSettings) => self.out.push(ProviderEvent::Settings { settings: None }),
+            s if (200..300).contains(&s) => self.complete(call.job, &response),
+            _ => {
+                let error = graph_error(&response);
+                self.fail(call, error);
+            }
+        }
+    }
+
+    fn fail_transport(&mut self, call: Call, error: String) {
+        if matches!(call.job, Job::Refresh) {
+            self.refreshing = false;
+            self.fail_parked(&error);
+        } else {
+            self.fail(call, error);
+        }
+    }
+
+    fn on_refresh(&mut self, response: &Response) {
+        self.refreshing = false;
+        let previous = self.tokens.as_ref().and_then(|t| t.refresh_token.clone());
+        match parse_tokens(response, self.clock.now(), previous.as_deref()) {
+            Ok(t) => {
+                (self.on_tokens)(Some(&t));
+                self.tokens = Some(t);
+                for call in std::mem::take(&mut self.parked) {
+                    self.dispatch(call);
+                }
+            }
+            Err(e) => {
+                if matches!(e, AuthError::InvalidGrant(_)) {
+                    self.tokens = None;
+                    (self.on_tokens)(None);
+                }
+                self.fail_parked(&format!("sign in again: {e}"));
+            }
+        }
+    }
+
+    fn fail(&mut self, call: Call, error: String) {
+        let part = call.job.snapshot_part();
+        match call.job {
+            Job::Refresh => self.fail_parked(&error),
+            // Without presence everyone shows as unknown.
+            Job::Presence => {}
+            // One team's channels failing (a team just left, or closed to this account) costs
+            // that team's channels, not the whole account: said once the listing ends.
+            Job::Channels { round, .. } => {
+                if round == self.listing.round {
+                    self.listing.missing.get_or_insert(("list some teams' channels", error));
+                    self.listing.channel_calls = self.listing.channel_calls.saturating_sub(1);
+                    self.pump_listing();
+                }
+            }
+            Job::OlderChats { .. } => {
+                self.listing.older_calls = self.listing.older_calls.saturating_sub(1);
+                self.out.push(ProviderEvent::Failed { request: "moreChats".into(), client_ref: None, error });
+            }
+            Job::MoreChats { round, .. } => {
+                if round == self.listing.round {
+                    self.listing.missing.get_or_insert(("list older chats", error));
+                    self.listing.chat_calls = self.listing.chat_calls.saturating_sub(1);
+                    self.pump_listing();
+                }
+            }
+            _ if part => {
+                self.with_build(|b| {
+                    b.failed.get_or_insert(error);
+                });
+                self.part_done();
+            }
+            Job::Image { id } => self.out.push(ProviderEvent::ImageFailed { id, error }),
+            Job::LinkPreview { url } | Job::MessagePreview { url } => self.out.push(ProviderEvent::LinkPreviewFailed { url }),
+            Job::Profile { person } => {
+                let display_name = self.people.get(&person).map_or_else(|| person.to_string(), |p| p.display_name.clone());
+                self.out.push(ProviderEvent::Profile {
+                    profile: hallway_model::PersonProfile {
+                        id: person,
+                        display_name,
+                        job_title: None,
+                        department: None,
+                        office_location: None,
+                        mail: None,
+                        user_principal_name: None,
+                    },
+                });
+            }
+            Job::Pinned { conversation } => {
+                self.out.push(ProviderEvent::Pinned { conversation, messages: Vec::new() });
+            }
+            Job::Photos { ids } => {
+                for id in ids {
+                    self.out.push(ProviderEvent::ImageFailed { id, error: error.clone() });
+                }
+            }
+            Job::Check { .. } | Job::CheckChats { .. } => self.check_failed(error),
+            Job::Edit { message, .. } => {
+                self.out.push(ProviderEvent::Failed { request: "editMessage".into(), client_ref: Some(message.to_string()), error })
+            }
+            Job::Delete { message, .. } => {
+                self.out.push(ProviderEvent::Failed { request: "deleteMessage".into(), client_ref: Some(message.to_string()), error })
+            }
+            Job::Reread { request, .. } => self.reread_failed(request),
+            // Said once; the next read tries again.
+            Job::MarkRead { .. } => {
+                if !std::mem::replace(&mut self.reads.failing, true) {
+                    self.out.push(ProviderEvent::Failed { request: "markRead".into(), client_ref: None, error });
+                }
+            }
+            Job::Messages { conversation, .. } => self.out.push(ProviderEvent::MessagesFailed { conversation, error }),
+            job => {
+                let client_ref = job.client_ref();
+                self.out.push(ProviderEvent::Failed { request: request_name(&job).into(), client_ref, error });
+            }
+        }
+    }
+
+    fn complete(&mut self, job: Job, response: &Response) {
+        let text = &*String::from_utf8_lossy(&response.body);
+        let part = job.snapshot_part();
+        let name = request_name(&job);
+        let client_ref = job.client_ref();
+        let failed_conversation = match &job {
+            Job::Messages { conversation, .. } => Some(conversation.clone()),
+            _ => None,
+        };
+        let reread = matches!(job, Job::Reread { .. });
+        let result = match job {
+            Job::Refresh => Ok(()),
+            Job::Me => parse::<wire::User>(text).map(|u| self.with_build(|b| b.me = Some(u))),
+            Job::Org => parse::<wire::Page<wire::Organization>>(text).map(|p| self.tenant = p.value.into_iter().next().map(|o| o.id)),
+            Job::Teams => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_teams(p)),
+            Job::Channels { team, round } => parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, p)),
+            Job::Chats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, None)),
+            Job::MoreChats { list, round } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, Some(round))),
+            Job::OlderChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_older_chats(p, list)),
+            Job::Presence => parse::<wire::Page<wire::Presence>>(text).map(|p| self.on_presence(p)),
+            Job::Messages { conversation, before } => {
+                parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_messages(&conversation, before.is_some(), p))
+            }
+            Job::Check { conversation, .. } => parse::<wire::Page<wire::ChatMessage>>(text).map(|p| self.on_check(&conversation, &p)),
+            Job::CheckChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_check_chats(p, list)),
+            Job::Send { conversation, client_ref } => parse::<wire::ChatMessage>(text).map(|m| self.on_sent(&conversation, client_ref, &m)),
+            Job::React { conversation, message, emoji, on } => {
+                self.on_reacted(&conversation, &message, &emoji, on);
+                Ok(())
+            }
+            Job::MarkRead { conversation, message } => {
+                self.reads.failing = false;
+                self.out.push(ProviderEvent::ReadMarked { conversation, message });
+                Ok(())
+            }
+            Job::MarkUnread => Ok(()),
+            Job::Edit { conversation, message, root, text, channel_mentions } => {
+                self.changed(&conversation, &message, root.as_ref(), Some((&text, &channel_mentions)));
+                Ok(())
+            }
+            Job::Delete { conversation, message, root } => {
+                self.changed(&conversation, &message, root.as_ref(), None);
+                Ok(())
+            }
+            Job::HideChat => {
+                self.out.push(ProviderEvent::Confirmed { request: "hideChat".into(), detail: "Chat hidden in Teams.".into() });
+                Ok(())
+            }
+            Job::Profile { person } => parse::<wire::UserProfile>(text).map(|u| self.on_profile(person, u)),
+            Job::Pinned { conversation } => parse::<wire::Page<wire::PinnedChatMessage>>(text).map(|p| self.on_pinned(&conversation, p)),
+            Job::Reread { conversation, root, .. } => parse::<wire::ChatMessage>(text).map(|m| self.on_reread(&conversation, root.as_ref(), &m)),
+            Job::Photos { ids } => parse::<wire::BatchAnswer>(text).map(|a| self.on_photos(&ids, a)),
+            Job::FindPeople => parse::<wire::Page<wire::User>>(text).map(|p| self.on_found(p)),
+            Job::StartChat { people, client_ref } => parse::<wire::Chat>(text).map(|c| self.on_chat_started(c, people, client_ref)),
+            Job::Image { id } => {
+                let media_type = response.header("Content-Type").map(str::to_string);
+                self.out.push(ProviderEvent::Image { id, media_type, bytes: response.body.clone() });
+                Ok(())
+            }
+            Job::LinkPreview { url } => parse::<wire::DriveItem>(text).map(|item| {
+                self.out.push(ProviderEvent::LinkPreview { preview: crate::previews::from_drive_item(&url, &item) });
+            }),
+            Job::MessagePreview { url } => parse::<wire::ChatMessage>(text).map(|m| match crate::previews::from_message(&url, &m) {
+                Some(preview) => self.out.push(ProviderEvent::LinkPreview { preview }),
+                None => self.out.push(ProviderEvent::LinkPreviewFailed { url }),
+            }),
+            Job::FilesFolder { share } => parse::<wire::DriveItem>(text).map(|folder| {
+                let drive = folder.parent_reference.and_then(|p| p.drive_id).unwrap_or_default();
+                let url = self.url(&format!(
+                    "/drives/{}/items/{}:/{}:/content?@microsoft.graph.conflictBehavior=rename",
+                    seg(&drive),
+                    seg(&folder.id),
+                    seg(&share.name)
+                ));
+                self.upload(share, url);
+            }),
+            Job::Upload { share } => parse::<wire::DriveItem>(text).map(|item| self.on_uploaded(share, item)),
+            Job::Invite { share, item } => {
+                self.post_file(share, &item);
+                Ok(())
+            }
+            Job::SetPresence { presence } => {
+                // Automatic: what Graph reports next; until then, available.
+                let shown = if presence == Presence::Unknown { Presence::Available } else { presence };
+                self.update_me(|p| {
+                    p.presence = shown;
+                    p.activity = None;
+                });
+                Ok(())
+            }
+            Job::SetStatus { text, until } => {
+                self.update_me(|p| {
+                    p.status_text = text;
+                    p.status_expires_at = until;
+                });
+                Ok(())
+            }
+            Job::TaskLists { text: what, at } => parse::<wire::Page<wire::TodoList>>(text).and_then(|p| {
+                let list = p.value.iter().find(|l| l.wellknown_list_name.as_deref() == Some("defaultList")).or(p.value.first()).ok_or("no task list")?;
+                let stamp = at.format("%Y-%m-%dT%H:%M:%S").to_string();
+                let body = json!({"title": what, "isReminderOn": true, "reminderDateTime": {"dateTime": stamp, "timeZone": "UTC"}, "dueDateTime": {"dateTime": stamp, "timeZone": "UTC"}});
+                let request = Request::post_json(self.url(&format!("/me/todo/lists/{}/tasks", seg(&list.id))), &body);
+                self.start(Job::Task { text: what, at }, request);
+                Ok(())
+            }),
+            Job::LoadSettings => serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string()).map(|v| {
+                self.out.push(ProviderEvent::Settings { settings: Some(v) });
+            }),
+            Job::SaveSettings => Ok(()),
+            Job::Meeting { conversation, subject } => parse::<wire::OnlineMeeting>(text).and_then(|m| {
+                let url = m.join_web_url.filter(|u| u.starts_with("https://")).ok_or("the meeting came back without a join link")?;
+                self.out.push(ProviderEvent::MeetingCreated { conversation, subject, url });
+                Ok(())
+            }),
+            Job::Task { text: what, at } => {
+                self.out.push(ProviderEvent::Confirmed {
+                    request: "createReminder".into(),
+                    detail: format!("Reminder set in your tasks: {what} ({} UTC)", at.format("%Y-%m-%d %H:%M")),
+                });
+                Ok(())
+            }
+            Job::Search { id } => parse::<crate::search::Answer>(text).map(|a| {
+                let (messages, people) = crate::search::hits(a);
+                if !people.is_empty() {
+                    self.out.push(ProviderEvent::People { people });
+                }
+                self.out.push(ProviderEvent::SearchResults { id, messages });
+            }),
+        };
+        if let Err(e) = result {
+            let error = format!("unexpected answer from Microsoft Graph: {e}");
+            if part {
+                self.with_build(|b| {
+                    b.failed.get_or_insert(error);
+                });
+            } else if reread {
+                self.reread_failed(name);
+            } else if let Some(conversation) = failed_conversation {
+                self.out.push(ProviderEvent::MessagesFailed { conversation, error });
+            } else {
+                self.out.push(ProviderEvent::Failed { request: name.into(), client_ref, error });
+            }
+        }
+        if part {
+            self.part_done();
+        }
+    }
+
+    fn with_build(&mut self, f: impl FnOnce(&mut Build)) {
+        if let Some(b) = &mut self.build {
+            f(b);
+        }
+    }
+
+    /// Start more parts of the snapshot (more pages, channels of each team).
+    fn more_parts(&mut self, parts: Vec<(Job, Request)>) {
+        self.with_build(|b| b.parts += parts.len());
+        for (job, request) in parts {
+            self.start(job, request);
+        }
+    }
+
+    fn on_teams(&mut self, page: wire::Page<wire::Team>) {
+        self.with_build(|b| {
+            for t in page.value {
+                if let Some(thread) = t.internal_id {
+                    b.primary.insert(t.id.clone(), thread);
+                }
+                b.teams.push(Team { id: TeamId::new(t.id), name: t.display_name.unwrap_or_else(|| "Team".into()) });
+            }
+        });
+        if let Some(next) = page.next_link {
+            self.more_parts(vec![(Job::Teams, Request::get(next))]);
+        }
+    }
+
+    fn on_channels(&mut self, team: &TeamId, round: u64, page: wire::Page<wire::Channel>) {
+        if round != self.listing.round {
+            return;
+        }
+        let mut conversations = Vec::new();
+        let main = self.primary.get(team.as_str()).cloned();
+        for c in page.value {
+            // The main channel shares the team's thread id; where Graph didn't say, it is the one
+            // called General.
+            let primary = match &main {
+                Some(thread) => *thread == c.id,
+                None => c.display_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("general")),
+            };
+            let id = channel_id(team.as_str(), &c.id);
+            self.targets.insert(id.clone(), Target::Channel { team: team.to_string(), channel: c.id });
+            self.channel_meta.insert(id.clone(), ChannelMeta { display_name: c.display_name.clone(), web_url: c.web_url });
+            conversations.push(Conversation {
+                id,
+                kind: ConversationKind::Channel { team: team.clone() },
+                name: c.display_name,
+                members: Vec::new(),
+                last_read: None,
+                muted: false,
+                last_activity: None,
+                last_read_at: None,
+                meeting_url: None,
+                primary,
+                meeting: false,
+                last_message: None,
+            });
+        }
+        if !conversations.is_empty() {
+            self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
+        }
+        match page.next_link {
+            Some(next) => self.start(Job::Channels { team: team.clone(), round }, Request::get(next)),
+            None => {
+                self.listing.channel_calls = self.listing.channel_calls.saturating_sub(1);
+                self.pump_listing();
+            }
+        }
+    }
+
+    /// A page of a chat list: for the snapshot (`round` none), or the listing after it.
+    fn on_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList, round: Option<u64>) {
+        if round.is_some_and(|r| r != self.listing.round) {
+            return;
+        }
+        // The oldest last message on the page (the list is newest first).
+        let oldest = page.value.iter().filter_map(|c| c.last_message_preview.as_ref()?.created_date_time).min();
+        let ids: Vec<String> = page.value.iter().map(|c| c.id.clone()).collect();
+        for c in page.value {
+            if list != ChatList::Previews {
+                self.chats.insert(c.id.clone(), c.clone());
+            }
+            if list != ChatList::Members {
+                self.previews.insert(c.id.clone(), c);
+            }
+        }
+        let Some(round) = round else {
+            if let Some(next) = page.next_link {
+                self.with_build(|b| b.next.push((list, next)));
+            }
+            return;
+        };
+        // Chats now known with their members, newly or with their last message.
+        let mut people = Vec::new();
+        let mut conversations = Vec::new();
+        for id in ids {
+            if let Some((c, who)) = self.chat_conversation(&id) {
+                conversations.push(c);
+                people.extend(who);
+            }
+        }
+        self.learn(people);
+        if !conversations.is_empty() {
+            self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
+        }
+        match page.next_link {
+            Some(next) if self.further(list, oldest) => self.start(Job::MoreChats { list, round }, Request::get(next)),
+            next => {
+                // Older chats wait until the person goes looking (`moreChats`).
+                self.listing.older.extend(next.map(|n| (list, n)));
+                self.listing.chat_calls = self.listing.chat_calls.saturating_sub(1);
+                self.pump_listing();
+            }
+        }
+    }
+
+    /// Whether to read the next page of a chat list while listing: the list with last messages
+    /// (newest first) until a page goes back past `since`; the members list (in no order) while
+    /// a chat from the other is missing its members.
+    fn further(&self, list: ChatList, oldest: Option<DateTime<Utc>>) -> bool {
+        match list {
+            ChatList::Members => self.previews.keys().any(|id| !self.chats.contains_key(id)),
+            ChatList::Both | ChatList::Previews => self.listing.since.is_none_or(|since| oldest.is_none_or(|o| o >= since)),
+        }
+    }
+
+    /// Read the next page of older chats (each list where it stopped).
+    fn more_chats(&mut self) {
+        if self.listing.older_calls > 0 {
+            return;
+        }
+        let pages = std::mem::take(&mut self.listing.older);
+        if pages.is_empty() {
+            self.out.push(ProviderEvent::ChatHistory { more: false });
+            return;
+        }
+        self.listing.older_calls = pages.len();
+        for (list, url) in pages {
+            self.start(Job::OlderChats { list }, Request::get(url));
+        }
+    }
+
+    /// A page of older chats: report them, and remember where the list goes on.
+    fn on_older_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList) {
+        let ids: Vec<String> = page.value.iter().map(|c| c.id.clone()).collect();
+        for c in page.value {
+            if list != ChatList::Previews {
+                self.chats.insert(c.id.clone(), c.clone());
+            }
+            if list != ChatList::Members {
+                self.previews.insert(c.id.clone(), c);
+            }
+        }
+        let mut people = Vec::new();
+        let mut conversations = Vec::new();
+        for id in ids {
+            if let Some((c, who)) = self.chat_conversation(&id) {
+                conversations.push(c);
+                people.extend(who);
+            }
+        }
+        self.learn(people);
+        if !conversations.is_empty() {
+            self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
+        }
+        self.listing.older.extend(page.next_link.map(|n| (list, n)));
+        self.listing.older_calls = self.listing.older_calls.saturating_sub(1);
+        if self.listing.older_calls == 0 {
+            self.out.push(ProviderEvent::ChatHistory { more: !self.listing.older.is_empty() });
+        }
+    }
+
+    /// A chat as a conversation, once its members are known, with the people in it. `None`
+    /// for a chat the person hid, or one known only from the list with last messages so far.
+    fn chat_conversation(&mut self, id: &str) -> Option<(Conversation, Vec<Person>)> {
+        let chat = self.chats.get(id)?;
+        let preview = self.previews.get(id);
+        let viewpoint = preview.and_then(|p| p.viewpoint.clone()).or(chat.viewpoint.clone());
+        if viewpoint.as_ref().is_some_and(|v| v.is_hidden) {
+            return None;
+        }
+        let mut members = Vec::new();
+        let mut people = Vec::new();
+        for m in &chat.members {
+            let Some(uid) = m.user_id.clone() else { continue };
+            let pid = PersonId::new(uid.clone());
+            let name = m.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
+            let prev = self.people.get(&pid);
+            people.push(Person {
+                id: pid.clone(),
+                display_name: name,
+                presence: prev.map(|p| p.presence).unwrap_or_default(),
+                activity: prev.and_then(|p| p.activity.clone()),
+                status_text: prev.and_then(|p| p.status_text.clone()),
+                status_expires_at: prev.and_then(|p| p.status_expires_at),
+                photo: body::profile_photo(&uid),
+            });
+            members.push(pid);
+        }
+        let kind = match chat.chat_type.as_deref() {
+            Some("oneOnOne") => ConversationKind::Direct,
+            _ => ConversationKind::Group,
+        };
+        let meeting = chat.chat_type.as_deref() == Some("meeting");
+        let conversation = Conversation {
+            id: ConversationId::new(chat.id.clone()),
+            kind,
+            name: chat.topic.clone().filter(|t| !t.trim().is_empty()),
+            members,
+            last_read: None,
+            muted: false,
+            last_activity: preview.and_then(|p| p.last_message_preview.as_ref()).and_then(|p| activity_of(p, meeting)),
+            last_read_at: viewpoint.and_then(|v| v.last_message_read_date_time),
+            meeting_url: chat.online_meeting_info.clone().and_then(|m| m.join_web_url).filter(|u| u.starts_with("https://")),
+            primary: false,
+            meeting,
+            last_message: preview.and_then(|p| p.last_message_preview.as_ref()).filter(|p| is_message(p)).and_then(last_message),
+        };
+        // Whoever wrote the last message, by name (a guest or someone since gone isn't a member).
+        if let Some(u) = preview.and_then(|p| p.last_message_preview.as_ref()).and_then(|p| p.from.as_ref()).and_then(|f| f.user.as_ref())
+            && let (Some(uid), Some(name)) = (u.id.clone(), u.display_name.clone().filter(|n| !n.trim().is_empty()))
+            && !people.iter().any(|p: &Person| p.id.as_str() == uid)
+        {
+            let pid = PersonId::new(uid.clone());
+            let prev = self.people.get(&pid);
+            people.push(Person {
+                id: pid,
+                display_name: name,
+                presence: prev.map(|p| p.presence).unwrap_or_default(),
+                activity: prev.and_then(|p| p.activity.clone()),
+                status_text: prev.and_then(|p| p.status_text.clone()),
+                status_expires_at: prev.and_then(|p| p.status_expires_at),
+                photo: body::profile_photo(&uid),
+            });
+        }
+        let member_ids = chat.members.iter().filter_map(|m| m.user_id.clone()).collect();
+        self.targets.insert(conversation.id.clone(), Target::Chat(chat.id.clone()));
+        self.members.insert(conversation.id.clone(), member_ids);
+        Some((conversation, people))
+    }
+
+    fn part_done(&mut self) {
+        let Some(b) = &mut self.build else { return };
+        b.parts = b.parts.saturating_sub(1);
+        if b.parts == 0 {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        let Some(b) = self.build.take() else { return };
+        if let Some(error) = b.failed {
+            self.out.push(ProviderEvent::Failed { request: "snapshot".into(), client_ref: None, error });
+            return;
+        }
+        let Some(me) = b.me else {
+            self.out.push(ProviderEvent::Failed {
+                request: "snapshot".into(),
+                client_ref: None,
+                error: "Microsoft Graph did not say who is signed in".into(),
+            });
+            return;
+        };
+        let me_id = PersonId::new(me.id.clone());
+        self.me = Some(me_id.clone());
+        let mut people: BTreeMap<PersonId, Person> = BTreeMap::new();
+        let prev_me = self.people.get(&me_id);
+        people.insert(
+            me_id.clone(),
+            Person {
+                id: me_id.clone(),
+                display_name: me.display_name.unwrap_or_else(|| "Me".into()),
+                presence: prev_me.map(|p| p.presence).unwrap_or_default(),
+                activity: prev_me.and_then(|p| p.activity.clone()),
+                status_text: prev_me.and_then(|p| p.status_text.clone()),
+                status_expires_at: prev_me.and_then(|p| p.status_expires_at),
+                photo: body::profile_photo(&me.id),
+            },
+        );
+        let mut conversations = Vec::new();
+        let mut ids: Vec<String> = self.chats.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            if let Some((c, who)) = self.chat_conversation(&id) {
+                conversations.push(c);
+                for p in who {
+                    people.entry(p.id.clone()).or_insert(p);
+                }
+            }
+        }
+        for (id, p) in &people {
+            self.people.insert(id.clone(), p.clone());
+        }
+        self.teams.clone_from(&b.teams);
+        self.primary = b.primary;
+        self.listing.next = b.next;
+        let presence_of: Vec<String> = people.keys().map(|p| p.as_str().to_string()).collect();
+        self.chats_read();
+        self.out.push(ProviderEvent::Snapshot { me: me_id, people: people.into_values().collect(), teams: b.teams, conversations });
+        // Availability follows on its own; it holds nothing up.
+        let base = self.base.clone();
+        self.presence_at = Some(self.clock.now());
+        self.presence_asked = presence_of.iter().cloned().collect();
+        for chunk in presence_of.chunks(PRESENCE_BATCH) {
+            self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
+        }
+        if std::mem::take(&mut self.listing.wanted) {
+            self.start_listing();
+        }
+    }
+
+    /// Ask for the watched people's availability when it is due and isn't on its way already.
+    /// Graph delivers presence changes only to a public webhook (the relay, phase 4); until
+    /// then the provider asks every minute.
+    fn check_presence(&mut self) {
+        let now = self.clock.now();
+        let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(PRESENCE_EVERY_SECONDS));
+        let asking = self.inflight.values().any(|c| matches!(c.job, Job::Presence));
+        if self.watched.is_empty() || !due || asking || self.tokens.is_none() || self.build.is_some() {
+            return;
+        }
+        self.presence_at = Some(now);
+        self.presence_asked = self.watched.iter().cloned().collect();
+        let base = self.base.clone();
+        for chunk in self.watched.clone().chunks(PRESENCE_BATCH) {
+            self.start(Job::Presence, Request::post_json(format!("{base}/communications/getPresencesByUserId"), &json!({ "ids": chunk })));
+        }
+    }
+
+    fn on_presence(&mut self, page: wire::Page<wire::Presence>) {
+        let mut changed = Vec::new();
+        for x in page.value {
+            let presence = map::presence(x.availability.as_deref());
+            let activity = map::activity(x.activity.as_deref());
+            let (status_text, status_expires_at) = map::status_message(x.status_message.as_ref());
+            if let Some(p) = self.people.get_mut(&PersonId::new(x.id))
+                && (p.presence != presence || p.activity != activity || p.status_text != status_text || p.status_expires_at != status_expires_at)
+            {
+                p.presence = presence;
+                p.activity = activity;
+                p.status_text = status_text;
+                p.status_expires_at = status_expires_at;
+                changed.push(p.clone());
+            }
+        }
+        if !changed.is_empty() {
+            self.out.push(ProviderEvent::People { people: changed });
+        }
+    }
+
+    /// Start listing every conversation: the teams of `first` before the others, a few at a
+    /// time, and the chat lists' later pages.
+    fn start_listing(&mut self) {
+        let wanted: HashSet<String> =
+            self.listing.first.iter().filter_map(|c| c.as_str().split_once('/')).map(|(team, _)| team.to_string()).collect();
+        let (mut teams, rest): (Vec<TeamId>, Vec<TeamId>) = self.teams.iter().map(|t| t.id.clone()).partition(|t| wanted.contains(t.as_str()));
+        teams.extend(rest);
+        self.listing.round += 1;
+        self.listing.running = true;
+        self.listing.older.clear();
+        self.listing.missing = None;
+        self.listing.teams = teams.into();
+        self.listing.channel_calls = 0;
+        let round = self.listing.round;
+        let next = std::mem::take(&mut self.listing.next);
+        self.listing.chat_calls = next.len();
+        for (list, url) in next {
+            self.start(Job::MoreChats { list, round }, Request::get(url));
+        }
+        self.pump_listing();
+    }
+
+    /// Keep the listing going a few teams at a time; report the end.
+    fn pump_listing(&mut self) {
+        if !self.listing.running {
+            return;
+        }
+        while self.listing.channel_calls < LISTING_CALLS
+            && let Some(team) = self.listing.teams.pop_front()
+        {
+            self.listing.channel_calls += 1;
+            let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
+            let round = self.listing.round;
+            self.start(Job::Channels { team, round }, Request::get(url));
+        }
+        if self.listing.channel_calls == 0 && self.listing.chat_calls == 0 && self.listing.teams.is_empty() {
+            self.listing.running = false;
+            let missing = self.listing.missing.take();
+            if let Some((what, error)) = &missing {
+                self.out.push(ProviderEvent::Failed { request: (*what).into(), client_ref: None, error: error.clone() });
+            }
+            self.out.push(ProviderEvent::Conversations { conversations: Vec::new(), last: true, missing: missing.is_some() });
+            self.out.push(ProviderEvent::ChatHistory { more: !self.listing.older.is_empty() });
+        }
+    }
+
+    /// Remember people; report the new ones and new names.
+    fn learn(&mut self, people: Vec<Person>) {
+        let mut changed: Vec<Person> = Vec::new();
+        for mut p in people {
+            match self.people.get(&p.id) {
+                Some(old) if old.display_name == p.display_name => continue,
+                Some(old) => p.presence = old.presence,
+                None => {}
+            }
+            if changed.iter().any(|c| c.id == p.id) {
+                continue;
+            }
+            self.people.insert(p.id.clone(), p.clone());
+            changed.push(p);
+        }
+        if !changed.is_empty() {
+            self.out.push(ProviderEvent::People { people: changed });
+        }
+    }
+
+    fn on_messages(&mut self, conversation: &ConversationId, older: bool, page: wire::Page<wire::ChatMessage>) {
+        if !older {
+            self.note_loaded(conversation, &page.value);
+        }
+        let mut messages = Vec::new();
+        let mut people = Vec::new();
+        for m in &page.value {
+            if let Some((msg, who)) = map::message(conversation, m, None) {
+                messages.push(msg);
+                people.extend(who);
+            }
+            for r in &m.replies {
+                if let Some((msg, who)) = map::message(conversation, r, Some(&m.id)) {
+                    messages.push(msg);
+                    people.extend(who);
+                }
+            }
+        }
+        messages.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
+        let oldest_root = messages.iter().find(|m| m.reply_to.is_none()).map(|m| m.id.clone());
+        let complete = page.next_link.is_none();
+        match (page.next_link, oldest_root) {
+            (Some(link), Some(root)) => {
+                self.older.insert(conversation.clone(), (root, link));
+            }
+            // A page of only system events moves no anchor, but the history goes on.
+            (Some(link), None) => {
+                if let Some(entry) = self.older.get_mut(conversation) {
+                    entry.1 = link;
+                }
+            }
+            (None, _) => {
+                self.older.remove(conversation);
+            }
+        }
+        self.learn(people);
+        for m in &messages {
+            self.cache.insert((conversation.clone(), m.id.clone()), m.clone());
+        }
+        self.out.push(ProviderEvent::Messages { conversation: conversation.clone(), messages, complete });
+    }
+
+    fn on_sent(&mut self, conversation: &ConversationId, client_ref: String, m: &wire::ChatMessage) {
+        match map::message(conversation, m, None) {
+            Some((message, people)) => {
+                self.learn(people);
+                self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
+                self.out.push(ProviderEvent::MessagePosted { message, client_ref: Some(client_ref) });
+                self.note_sent(conversation);
+            }
+            None => self.out.push(ProviderEvent::Failed {
+                request: "send".into(),
+                client_ref: Some(client_ref),
+                error: "Microsoft Graph took the message but its answer could not be read; refresh to see it".into(),
+            }),
+        }
+    }
+
+    fn on_reacted(&mut self, conversation: &ConversationId, message: &MessageId, emoji: &str, on: bool) {
+        let Some(me) = self.me.clone() else { return };
+        let Some(m) = self.cache.get_mut(&(conversation.clone(), message.clone())) else { return };
+        match (m.reactions.iter_mut().find(|r| r.emoji == emoji), on) {
+            (Some(r), true) if !r.by.contains(&me) => r.by.push(me),
+            (Some(r), false) => r.by.retain(|p| p != &me),
+            (None, true) => m.reactions.push(hallway_model::Reaction::new(emoji, vec![me])),
+            _ => {}
+        }
+        m.reactions.retain(|r| !r.by.is_empty());
+        let changed = m.clone();
+        self.out.push(ProviderEvent::MessageChanged { message: changed });
+    }
+
+    fn target(&mut self, conversation: &ConversationId, request: &str, client_ref: Option<&String>) -> Option<Target> {
+        // A channel's id names its team, and a chat's is the chat's own: either opens before the
+        // lists have come (the conversation open last time, from the saved copy).
+        let t = self.targets.get(conversation).cloned().or_else(|| match conversation.as_str().split_once('/') {
+            Some((team, channel)) => Some(Target::Channel { team: team.into(), channel: channel.into() }),
+            None if !conversation.as_str().is_empty() => Some(Target::Chat(conversation.to_string())),
+            None => None,
+        });
+        if t.is_none() {
+            self.out.push(ProviderEvent::Failed {
+                request: request.into(),
+                client_ref: client_ref.cloned(),
+                error: format!("no conversation {conversation}; refresh the list"),
+            });
+        }
+        t
+    }
+
+    fn load(&mut self, conversation: &ConversationId, before: Option<&MessageId>, limit: u32) {
+        let Some(target) = self.target(conversation, "loadMessages", None) else { return };
+        let top = limit.clamp(1, MAX_PAGE);
+        let request = match before {
+            None => Request::get(match &target {
+                Target::Chat(id) => self.url(&format!("/chats/{}/messages?$top={top}&$orderby=createdDateTime%20desc", seg(id))),
+                Target::Channel { team, channel } => {
+                    self.url(&format!("/teams/{}/channels/{}/messages?$top={top}&$expand=replies", seg(team), seg(channel)))
+                }
+            }),
+            Some(b) => match self.older.get(conversation) {
+                Some((oldest, link)) if oldest == b => Request::get(link.clone()),
+                None => {
+                    self.out.push(ProviderEvent::Messages { conversation: conversation.clone(), messages: Vec::new(), complete: true });
+                    return;
+                }
+                Some(_) => {
+                    self.out.push(ProviderEvent::MessagesFailed {
+                        conversation: conversation.clone(),
+                        error: format!("older messages load from the oldest one shown; {b} is not it"),
+                    });
+                    return;
+                }
+            },
+        };
+        self.start(Job::Messages { conversation: conversation.clone(), before: before.cloned() }, request);
+    }
+
+    fn send(
+        &mut self,
+        conversation: &ConversationId,
+        text: &str,
+        mentions: (&[hallway_model::OutgoingMention], &[hallway_model::OutgoingChannelMention]),
+        reply_to: Option<&MessageId>,
+        quotes: Option<&MessageId>,
+        client_ref: &str,
+    ) {
+        let client = client_ref.to_string();
+        let Some(target) = self.target(conversation, "send", Some(&client)) else { return };
+        let mut typed = text.to_string();
+        // Graph documents no way to point at a quoted chat message: quote its words instead.
+        let quoted = match (&target, reply_to, quotes) {
+            (Target::Chat(_), Some(q), _) | (_, _, Some(q)) => self.cache.get(&(conversation.clone(), q.clone())).cloned(),
+            _ => None,
+        };
+        if let Some(q) = quoted {
+            let who = self.people.get(&q.author).map_or_else(|| q.author.to_string(), |p| p.display_name.clone());
+            let mut lines = vec![format!("> *{who}*")];
+            lines.extend(q.body.lines().map(|l| format!("> {l}")));
+            typed = format!("{}\n{typed}", lines.join("\n"));
+        }
+        let url = match (&target, reply_to) {
+            (Target::Chat(id), _) => self.url(&format!("/chats/{}/messages", seg(id))),
+            (Target::Channel { team, channel }, Some(root)) => {
+                self.url(&format!("/teams/{}/channels/{}/messages/{}/replies", seg(team), seg(channel), seg(root.as_str())))
+            }
+            (Target::Channel { team, channel }, None) => self.url(&format!("/teams/{}/channels/{}/messages", seg(team), seg(channel))),
+        };
+        let body = self.message_body(&typed, mentions.0, mentions.1);
+        self.start(Job::Send { conversation: conversation.clone(), client_ref: client }, Request::post_json(url, &body));
+    }
+
+    fn react(&mut self, conversation: &ConversationId, message: &MessageId, emoji: &str, on: bool) {
+        let Some(target) = self.target(conversation, "react", None) else { return };
+        let action = if on { "setReaction" } else { "unsetReaction" };
+        let root = self.cache.get(&(conversation.clone(), message.clone())).and_then(|m| m.reply_to.clone());
+        let path = match (&target, root) {
+            (Target::Chat(id), _) => format!("/chats/{}/messages/{}/{action}", seg(id), seg(message.as_str())),
+            (Target::Channel { team, channel }, Some(root)) => {
+                format!("/teams/{}/channels/{}/messages/{}/replies/{}/{action}", seg(team), seg(channel), seg(root.as_str()), seg(message.as_str()))
+            }
+            (Target::Channel { team, channel }, None) => {
+                format!("/teams/{}/channels/{}/messages/{}/{action}", seg(team), seg(channel), seg(message.as_str()))
+            }
+        };
+        let request = Request::post_json(self.url(&path), &json!({ "reactionType": emoji }));
+        self.start(Job::React { conversation: conversation.clone(), message: message.clone(), emoji: emoji.into(), on }, request);
+    }
+
+    fn mark_read(&mut self, conversation: &ConversationId, message: &MessageId) {
+        let Some(target) = self.target(conversation, "markRead", None) else { return };
+        // Graph documents read state for chats only: a channel's stays on this device.
+        let Target::Chat(id) = target else { return };
+        let (Some(me), Some(tenant)) = (self.me.clone(), self.tenant.clone()) else {
+            self.out.push(ProviderEvent::Failed {
+                request: "markRead".into(),
+                client_ref: None,
+                error: "Microsoft Graph did not say which organisation you are in, so read state stays on this device".into(),
+            });
+            return;
+        };
+        let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant } });
+        let request = Request::post_json(self.url(&format!("/chats/{}/markChatReadForUser", seg(&id))), &body);
+        self.start(Job::MarkRead { conversation: conversation.clone(), message: message.clone() }, request);
+    }
+
+    /// `markUnread`: the chat is unread from the message sent at `from` on (Graph:
+    /// `markChatUnreadForUser`, read up to just before it). Channels keep no read state there.
+    fn mark_unread(&mut self, conversation: &ConversationId, from: chrono::DateTime<chrono::Utc>) {
+        let Some(target) = self.target(conversation, "markUnread", None) else { return };
+        let Target::Chat(id) = target else { return };
+        let (Some(me), Some(tenant)) = (self.me.clone(), self.tenant.clone()) else {
+            self.out.push(ProviderEvent::Failed {
+                request: "markUnread".into(),
+                client_ref: None,
+                error: "Microsoft Graph did not say which organisation you are in, so it stays unread on this device only".into(),
+            });
+            return;
+        };
+        let read_until = (from - Duration::milliseconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let body = json!({ "user": { "id": me.as_str(), "tenantId": tenant }, "lastMessageReadDateTime": read_until });
+        let request = Request::post_json(self.url(&format!("/chats/{}/markChatUnreadForUser", seg(&id))), &body);
+        self.start(Job::MarkUnread, request);
+    }
+}
+
+/// Graph's availability and activity for showing as `p`; `None` for automatic.
+fn presence_words(p: Presence) -> Option<(&'static str, &'static str)> {
+    match p {
+        Presence::Available => Some(("Available", "Available")),
+        Presence::Busy => Some(("Busy", "Busy")),
+        Presence::DoNotDisturb => Some(("DoNotDisturb", "DoNotDisturb")),
+        Presence::BeRightBack => Some(("BeRightBack", "BeRightBack")),
+        Presence::Away => Some(("Away", "Away")),
+        Presence::Offline => Some(("Offline", "OffWork")),
+        Presence::Unknown => None,
+    }
+}
+
+impl GraphProvider {
+    /// Change the signed-in person as the provider knows them, and report it.
+    fn update_me(&mut self, change: impl FnOnce(&mut Person)) {
+        let Some(me) = self.me.clone() else { return };
+        if let Some(p) = self.people.get_mut(&me) {
+            change(p);
+            let p = p.clone();
+            self.out.push(ProviderEvent::People { people: vec![p] });
+        }
+    }
+
+    /// Share a file: a chat's go to the sender's OneDrive (`Microsoft Teams Chat Files`) and are
+    /// shared with the chat's members; a channel's go to the channel's files folder. Then the
+    /// message goes out with the file attached.
+    fn send_file(&mut self, share: Share) {
+        let Some(target) = self.target(&share.conversation, "sendFile", Some(&share.client_ref)) else { return };
+        match target {
+            Target::Chat(_) => {
+                let url = self.url(&format!(
+                    "/me/drive/root:/Microsoft%20Teams%20Chat%20Files/{}:/content?@microsoft.graph.conflictBehavior=rename",
+                    seg(&share.name)
+                ));
+                self.upload(share, url);
+            }
+            Target::Channel { team, channel } => {
+                let url = self.url(&format!("/teams/{}/channels/{}/filesFolder", seg(&team), seg(&channel)));
+                self.start(Job::FilesFolder { share }, Request::get(url));
+            }
+        }
+    }
+
+    fn upload(&mut self, share: Share, url: String) {
+        let request = Request::put_bytes(url, share.bytes.to_vec(), "application/octet-stream");
+        self.start(Job::Upload { share }, request);
+    }
+
+    fn on_uploaded(&mut self, share: Share, item: wire::DriveItem) {
+        // An eTag reads "{GUID},1" (quoted); the message attachment uses the GUID.
+        let guid = item.e_tag.as_deref().and_then(|e| e.split('{').nth(1)).and_then(|r| r.split('}').next()).unwrap_or_default().to_string();
+        let uploaded = Uploaded {
+            id: item.id.clone(),
+            name: item.name.clone().unwrap_or_else(|| share.name.clone()),
+            web_url: item.web_url.clone().unwrap_or_default(),
+            guid,
+        };
+        let others: Vec<String> = self
+            .members
+            .get(&share.conversation)
+            .map(|m| m.iter().filter(|u| self.me.as_ref().is_none_or(|me| me.as_str() != u.as_str())).cloned().collect())
+            .unwrap_or_default();
+        if others.is_empty() {
+            self.post_file(share, &uploaded);
+            return;
+        }
+        let recipients: Vec<serde_json::Value> = others.iter().map(|u| json!({"objectId": u})).collect();
+        let body = json!({"recipients": recipients, "roles": ["read"], "requireSignIn": true, "sendInvitation": false});
+        let request = Request::post_json(self.url(&format!("/me/drive/items/{}/invite", seg(&uploaded.id))), &body);
+        self.start(Job::Invite { share, item: uploaded }, request);
+    }
+
+    /// The message that carries the file: its text, and the file as a reference attachment.
+    fn post_file(&mut self, share: Share, item: &Uploaded) {
+        let Some(target) = self.target(&share.conversation, "sendFile", Some(&share.client_ref)) else { return };
+        if item.guid.is_empty() || !item.web_url.starts_with("https://") {
+            self.out.push(ProviderEvent::Failed {
+                request: "sendFile".into(),
+                client_ref: Some(share.client_ref),
+                error: "the file was uploaded but Microsoft's answer could not be read; it is in your files".into(),
+            });
+            return;
+        }
+        let people: Vec<(String, String)> = self.people.values().map(|p| (p.id.to_string(), p.display_name.clone())).collect();
+        let (html, _) = body::to_html_with(&share.text, &people);
+        let content = format!("{html}<attachment id=\"{}\"></attachment>", item.guid);
+        let body = json!({
+            "body": {"contentType": "html", "content": content},
+            "attachments": [{"id": item.guid, "contentType": "reference", "contentUrl": item.web_url, "name": item.name}],
+        });
+        let url = match (&target, share.reply_to.as_ref()) {
+            (Target::Chat(id), _) => self.url(&format!("/chats/{}/messages", seg(id))),
+            (Target::Channel { team, channel }, Some(root)) => {
+                self.url(&format!("/teams/{}/channels/{}/messages/{}/replies", seg(team), seg(channel), seg(root.as_str())))
+            }
+            (Target::Channel { team, channel }, None) => self.url(&format!("/teams/{}/channels/{}/messages", seg(team), seg(channel))),
+        };
+        self.start(Job::Send { conversation: share.conversation, client_ref: share.client_ref }, Request::post_json(url, &body));
+    }
+
+    /// Fetch a picture a message named. Only hosted content on Graph: the id is checked again
+    /// here, so no other address can be asked for whatever names it.
+    fn load_image(&mut self, id: &ImageId) {
+        if !body::graph_picture(id) {
+            self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "not a picture Microsoft Graph keeps".into() });
+            return;
+        }
+        // Photos are many and small, and one call each would queue behind everything else.
+        if body::is_profile_photo(id) {
+            self.photos.push(id.clone());
+            if self.photos.len() >= PHOTO_BATCH {
+                self.send_photos();
+            }
+            return;
+        }
+        let request = Request::get(format!("{}/{id}", self.base));
+        self.start(Job::Image { id: id.clone() }, request);
+    }
+
+    /// Resolve preview metadata for a OneDrive/SharePoint link or a Teams message deep link.
+    /// Anything outside Graph fails quietly without hitting the network.
+    fn load_preview(&mut self, url: &str) {
+        if let Some(path) = crate::previews::share_item_path(url) {
+            self.start(Job::LinkPreview { url: url.to_string() }, Request::get(self.url(&path)));
+            return;
+        }
+        if let Some(target) = crate::previews::parse_teams_message_link(url) {
+            let path = match target {
+                crate::previews::TeamsMessageLink::Chat { chat, message } => {
+                    format!("/chats/{}/messages/{}", seg(&chat), seg(&message))
+                }
+                crate::previews::TeamsMessageLink::Channel { team, channel, message, parent: None } => {
+                    format!("/teams/{}/channels/{}/messages/{}", seg(&team), seg(&channel), seg(&message))
+                }
+                crate::previews::TeamsMessageLink::Channel { team, channel, message, parent: Some(parent) } => {
+                    format!("/teams/{}/channels/{}/messages/{}/replies/{}", seg(&team), seg(&channel), seg(&parent), seg(&message))
+                }
+            };
+            self.start(Job::MessagePreview { url: url.to_string() }, Request::get(self.url(&path)));
+            return;
+        }
+        self.out.push(ProviderEvent::LinkPreviewFailed { url: url.to_string() });
+    }
+
+    /// Search the organisation's directory for people whose name matches `query`.
+    fn find_people(&mut self, query: &str) {
+        // Quotes and backslashes would end the search phrase.
+        let q: String = query.chars().filter(|c| !matches!(c, '"' | '\\')).collect::<String>().trim().to_string();
+        if q.chars().count() < 2 {
+            self.out.push(ProviderEvent::People { people: Vec::new() });
+            return;
+        }
+        let search = hallway_http::percent(&format!("\"displayName:{q}\""));
+        let url = self.url(&format!("/users?$search={search}&$select=id,displayName&$top={FIND_PEOPLE}"));
+        // Graph searches the directory only when told to count eventually.
+        self.start(Job::FindPeople, Request::get(url).header("ConsistencyLevel", "eventual"));
+    }
+
+    fn on_found(&mut self, page: wire::Page<wire::User>) {
+        let people: Vec<Person> = page
+            .value
+            .into_iter()
+            .filter_map(|u| {
+                let name = u.display_name.filter(|n| !n.trim().is_empty())?;
+                let id = PersonId::new(u.id.clone());
+                let prev = self.people.get(&id);
+                Some(Person {
+                    id,
+                    display_name: name,
+                    presence: prev.map(|p| p.presence).unwrap_or_default(),
+                    activity: prev.and_then(|p| p.activity.clone()),
+                    status_text: prev.and_then(|p| p.status_text.clone()),
+                    status_expires_at: prev.and_then(|p| p.status_expires_at),
+                    photo: body::profile_photo(&u.id),
+                })
+            })
+            .collect();
+        for p in &people {
+            self.people.entry(p.id.clone()).or_insert_with(|| p.clone());
+        }
+        self.out.push(ProviderEvent::People { people });
+    }
+
+    fn load_profile(&mut self, person: &PersonId) {
+        if person.as_str().contains(':') {
+            let display_name = self.people.get(person).map_or_else(|| person.to_string(), |p| p.display_name.clone());
+            self.out.push(ProviderEvent::Profile {
+                profile: hallway_model::PersonProfile {
+                    id: person.clone(),
+                    display_name,
+                    job_title: None,
+                    department: None,
+                    office_location: None,
+                    mail: None,
+                    user_principal_name: None,
+                },
+            });
+            return;
+        }
+        let url =
+            self.url(&format!("/users/{}?$select=id,displayName,jobTitle,department,officeLocation,mail,userPrincipalName", seg(person.as_str())));
+        self.start(Job::Profile { person: person.clone() }, Request::get(url));
+    }
+
+    fn on_profile(&mut self, person: PersonId, u: wire::UserProfile) {
+        let non_empty = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let display_name =
+            non_empty(u.display_name).or_else(|| self.people.get(&person).map(|p| p.display_name.clone())).unwrap_or_else(|| person.to_string());
+        let profile = hallway_model::PersonProfile {
+            id: person,
+            display_name,
+            job_title: non_empty(u.job_title),
+            department: non_empty(u.department),
+            office_location: non_empty(u.office_location),
+            mail: non_empty(u.mail),
+            user_principal_name: non_empty(u.user_principal_name),
+        };
+        self.out.push(ProviderEvent::Profile { profile });
+    }
+
+    fn load_pinned(&mut self, conversation: &ConversationId) {
+        let Some(Target::Chat(id)) = self.targets.get(conversation).cloned() else {
+            self.out.push(ProviderEvent::Pinned { conversation: conversation.clone(), messages: Vec::new() });
+            return;
+        };
+        let url = self.url(&format!("/chats/{}/pinnedMessages?$expand=message", seg(&id)));
+        self.start(Job::Pinned { conversation: conversation.clone() }, Request::get(url));
+    }
+
+    fn on_pinned(&mut self, conversation: &ConversationId, page: wire::Page<wire::PinnedChatMessage>) {
+        let mut messages = Vec::new();
+        let mut people = Vec::new();
+        for item in page.value {
+            let Some(raw) = item.message else { continue };
+            if let Some((m, ps)) = map::message(conversation, &raw, None) {
+                if !m.deleted {
+                    messages.push(m);
+                }
+                people.extend(ps);
+            }
+        }
+        self.learn(people);
+        self.out.push(ProviderEvent::Pinned { conversation: conversation.clone(), messages });
+    }
+
+    /// Make the chat with `people` (Graph answers with the one-to-one chat if there is one).
+    fn start_chat(&mut self, people: &[PersonId], client_ref: &str) {
+        let Some(me) = self.me.clone() else {
+            self.out.push(ProviderEvent::Failed {
+                request: "startChat".into(),
+                client_ref: Some(client_ref.into()),
+                error: "not signed in yet".into(),
+            });
+            return;
+        };
+        let mut members = vec![me.clone()];
+        members.extend(people.iter().filter(|p| **p != me).cloned());
+        let member = |p: &PersonId| {
+            json!({"@odata.type": "#microsoft.graph.aadUserConversationMember", "roles": ["owner"],
+                "user@odata.bind": format!("{GRAPH}/users('{}')", seg(p.as_str()))})
+        };
+        let kind = if members.len() == 2 { "oneOnOne" } else { "group" };
+        let body = json!({"chatType": kind, "members": members.iter().map(member).collect::<Vec<_>>()});
+        let request = Request::post_json(self.url("/chats"), &body);
+        self.start(Job::StartChat { people: members, client_ref: client_ref.into() }, request);
+    }
+
+    fn on_chat_started(&mut self, chat: wire::Chat, members: Vec<PersonId>, client_ref: String) {
+        let id = ConversationId::new(chat.id.clone());
+        self.targets.insert(id.clone(), Target::Chat(chat.id.clone()));
+        let kind = if chat.chat_type.as_deref() == Some("oneOnOne") { ConversationKind::Direct } else { ConversationKind::Group };
+        let conversation = Conversation {
+            id: id.clone(),
+            kind,
+            name: chat.topic.clone().filter(|t| !t.trim().is_empty()),
+            members,
+            last_read: None,
+            muted: false,
+            last_activity: None,
+            last_read_at: None,
+            meeting_url: None,
+            primary: false,
+            meeting: false,
+            last_message: None,
+        };
+        self.out.push(ProviderEvent::Conversations { conversations: vec![conversation], last: false, missing: false });
+        self.out.push(ProviderEvent::ChatStarted { client_ref, conversation: id });
+    }
+
+    /// Ask for the photos waiting, up to [`PHOTO_BATCH`] to a call.
+    fn send_photos(&mut self) {
+        let waiting = std::mem::take(&mut self.photos);
+        for ids in waiting.chunks(PHOTO_BATCH) {
+            let requests: Vec<serde_json::Value> =
+                ids.iter().enumerate().map(|(i, id)| json!({"id": i.to_string(), "method": "GET", "url": format!("/{id}")})).collect();
+            let request = Request::post_json(self.url("/$batch"), &json!({ "requests": requests }));
+            self.start(Job::Photos { ids: ids.to_vec() }, request);
+        }
+    }
+
+    /// The answers to a batch of photos: each one's picture, or why there is none. One Graph
+    /// turned away for now is asked for again on its own, shortly.
+    fn on_photos(&mut self, ids: &[ImageId], answer: wire::BatchAnswer) {
+        use base64::Engine;
+        let mut answered = HashSet::new();
+        for r in answer.responses {
+            let Some(id) = r.id.parse::<usize>().ok().and_then(|i| ids.get(i)) else { continue };
+            answered.insert(id.clone());
+            let media_type = r.headers.get("Content-Type").or_else(|| r.headers.get("content-type")).cloned();
+            match r.status {
+                200..300 => match r.body.as_ref().and_then(serde_json::Value::as_str).map(|b| base64::engine::general_purpose::STANDARD.decode(b)) {
+                    Some(Ok(bytes)) => self.out.push(ProviderEvent::Image { id: id.clone(), media_type, bytes }),
+                    _ => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "unexpected answer from Microsoft Graph".into() }),
+                },
+                429 | 503 | 504 => {
+                    let call = Call {
+                        job: Job::Image { id: id.clone() },
+                        request: Request::get(format!("{}/{id}", self.base)),
+                        attempts: 1,
+                        reauthed: false,
+                        redirects: 0,
+                    };
+                    self.delayed.push((self.clock.now() + Duration::seconds(2), call));
+                }
+                404 => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "no photo".into() }),
+                s => self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: format!("Microsoft Graph: HTTP {s}") }),
+            }
+        }
+        for id in ids.iter().filter(|id| !answered.contains(*id)) {
+            self.out.push(ProviderEvent::ImageFailed { id: id.clone(), error: "Microsoft Graph didn't answer for it".into() });
+        }
+    }
+}
+
+impl Provider for GraphProvider {
+    fn working(&self) -> bool {
+        self.busy() > 0
+    }
+
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo { id: "graph".into(), name: "Microsoft Graph".into(), protocol_version: PROTOCOL_VERSION, capabilities: capabilities() }
+    }
+
+    fn handle(&mut self, request: &ProviderRequest) -> Vec<ProviderEvent> {
+        match request {
+            ProviderRequest::Snapshot => {
+                if self.build.is_none() {
+                    let lists: &[ChatList] = if self.two_lists { &[ChatList::Members, ChatList::Previews] } else { &[ChatList::Both] };
+                    self.build = Some(Build { parts: 3 + lists.len(), ..Build::default() });
+                    self.chats.clear();
+                    self.previews.clear();
+                    // A listing under way belongs to the last snapshot: drop it.
+                    self.listing = Listing { round: self.listing.round + 1, ..Listing::default() };
+                    let parts = [
+                        (Job::Me, "/me?$select=id,displayName"),
+                        (Job::Org, "/organization?$select=id"),
+                        (Job::Teams, "/me/joinedTeams?$select=id,displayName,internalId"),
+                    ];
+                    for (job, path) in parts {
+                        let url = self.url(path);
+                        self.start(job, Request::get(url));
+                    }
+                    for list in lists {
+                        let url = self.url(list.path());
+                        self.start(Job::Chats { list: *list }, Request::get(url));
+                    }
+                }
+            }
+            ProviderRequest::WatchPresence { people } => {
+                // Graph users only (people known by address, from search, have no presence).
+                let ids: Vec<String> = people.iter().map(|p| p.as_str().to_string()).filter(|id| !id.contains(':')).collect();
+                // Someone not asked about yet is asked about now; the rest wait for the minute.
+                let new = ids.iter().any(|id| !self.presence_asked.contains(id));
+                self.watched = ids;
+                if new {
+                    self.presence_at = None;
+                }
+                self.check_presence();
+            }
+            ProviderRequest::WatchConversations { open, activity } => self.watch(open.as_ref(), *activity),
+            ProviderRequest::MoreChats => self.more_chats(),
+            ProviderRequest::ListConversations { first, since } => {
+                self.listing.first.clone_from(first);
+                self.listing.since = *since;
+                if self.build.is_some() || self.me.is_none() {
+                    self.listing.wanted = true;
+                } else if !self.listing.running {
+                    self.start_listing();
+                }
+            }
+            ProviderRequest::LoadMessages { conversation, before, limit } => self.load(conversation, before.as_ref(), *limit),
+            ProviderRequest::Send { conversation, body, mentions, channel_mentions, reply_to, quotes, client_ref } => {
+                self.send(conversation, body, (mentions, channel_mentions), reply_to.as_ref(), quotes.as_ref(), client_ref);
+            }
+            ProviderRequest::React { conversation, message, emoji, on } => self.react(conversation, message, emoji, *on),
+            ProviderRequest::MarkRead { conversation, message } => self.read(conversation, message),
+            ProviderRequest::MarkUnread { conversation, from } => self.unread(conversation, *from),
+            ProviderRequest::EditMessage { conversation, message, root, body, mentions, channel_mentions } => {
+                self.edit(conversation, message, root.as_ref(), body, mentions, channel_mentions);
+            }
+            ProviderRequest::DeleteMessage { conversation, message, root } => self.delete(conversation, message, root.as_ref()),
+            ProviderRequest::LoadImage { id } => self.load_image(id),
+            ProviderRequest::LoadPreview { url } => self.load_preview(url),
+            ProviderRequest::SetPresence { presence, minutes } => {
+                let request = match presence_words(*presence) {
+                    None => Request::post_json(self.url("/me/presence/clearUserPreferredPresence"), &json!({})),
+                    Some((availability, activity)) => {
+                        let mut body = json!({"availability": availability, "activity": activity});
+                        if let Some(m) = minutes {
+                            body["expirationDuration"] = json!(format!("PT{m}M"));
+                        }
+                        Request::post_json(self.url("/me/presence/setUserPreferredPresence"), &body)
+                    }
+                };
+                self.start(Job::SetPresence { presence: *presence }, request);
+            }
+            ProviderRequest::SetStatus { text, until } => {
+                let mut status = json!({"message": {"content": text.clone().unwrap_or_default(), "contentType": "text"}});
+                if let Some(u) = until {
+                    status["expiryDateTime"] = json!({"dateTime": u.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC"});
+                }
+                let request = Request::post_json(self.url("/me/presence/setStatusMessage"), &json!({"statusMessage": status}));
+                self.start(Job::SetStatus { text: text.clone(), until: *until }, request);
+            }
+            ProviderRequest::CreateMeeting { conversation, subject } => {
+                let start = self.clock.now();
+                let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                let body = json!({"startDateTime": fmt(start), "endDateTime": fmt(start + Duration::hours(1)), "subject": subject});
+                let request = Request::post_json(self.url("/me/onlineMeetings"), &body);
+                self.start(Job::Meeting { conversation: conversation.clone(), subject: subject.clone() }, request);
+            }
+            ProviderRequest::FindPeople { query } => self.find_people(query),
+            ProviderRequest::StartChat { people, client_ref } => self.start_chat(people, client_ref),
+            ProviderRequest::HideChat { conversation } => self.hide_chat(conversation),
+            ProviderRequest::LoadProfile { person } => self.load_profile(person),
+            ProviderRequest::LoadPinned { conversation } => self.load_pinned(conversation),
+            ProviderRequest::LoadSettings => {
+                let request = Request::get(self.url(SETTINGS_PATH));
+                self.start(Job::LoadSettings, request);
+            }
+            ProviderRequest::SaveSettings { settings } => {
+                let request = Request::put_bytes(self.url(SETTINGS_PATH), settings.to_string().into_bytes(), "application/json");
+                self.start(Job::SaveSettings, request);
+            }
+            ProviderRequest::CreateReminder { text, at } => {
+                let request = Request::get(self.url("/me/todo/lists?$select=id,wellknownListName"));
+                self.start(Job::TaskLists { text: text.clone(), at: *at }, request);
+            }
+            ProviderRequest::Search { query, id } => {
+                let kql = crate::search::kql(&hallway_model::search::parse(query));
+                let body = json!({"requests": [{"entityTypes": ["chatMessage"], "query": {"queryString": kql}, "from": 0, "size": 25}]});
+                let request = Request::post_json(self.url("/search/query"), &body);
+                self.start(Job::Search { id: *id }, request);
+            }
+            ProviderRequest::SendFile { conversation, name, bytes, text, reply_to, client_ref } => {
+                let share = Share {
+                    conversation: conversation.clone(),
+                    client_ref: client_ref.clone(),
+                    name: name.clone(),
+                    text: text.clone(),
+                    reply_to: reply_to.clone(),
+                    bytes: std::sync::Arc::new(bytes.clone()),
+                };
+                self.send_file(share);
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    fn poll(&mut self) -> Vec<ProviderEvent> {
+        if !self.photos.is_empty() {
+            self.send_photos();
+        }
+        self.check_presence();
+        self.check_live();
+        self.flush_reads(false);
+        let now = self.clock.now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed).into_iter().partition(|(at, _)| *at <= now);
+        self.delayed = later;
+        for (_, call) in due {
+            self.dispatch(call);
+        }
+        // Answers can start more requests (pages, channels of each team); a transport that answers
+        // at once has those answers ready too.
+        for _ in 0..MAX_PUMP {
+            let answers = self.transport.poll();
+            if answers.is_empty() {
+                break;
+            }
+            for (ticket, answer) in answers {
+                self.on_answer(ticket, answer);
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+}
+
+fn request_name(job: &Job) -> &'static str {
+    match job {
+        Job::Refresh => "signIn",
+        Job::Messages { .. } => "loadMessages",
+        Job::Send { .. } => "send",
+        Job::React { .. } => "react",
+        Job::MarkRead { .. } => "markRead",
+        Job::MarkUnread => "markUnread",
+        Job::Image { .. } | Job::Photos { .. } => "loadImage",
+        Job::LinkPreview { .. } | Job::MessagePreview { .. } => "loadPreview",
+        Job::FilesFolder { .. } | Job::Upload { .. } | Job::Invite { .. } => "sendFile",
+        Job::Search { .. } => "search",
+        Job::SetPresence { .. } => "setPresence",
+        Job::SetStatus { .. } => "setStatus",
+        Job::TaskLists { .. } | Job::Task { .. } => "createReminder",
+        Job::LoadSettings => "loadSettings",
+        Job::SaveSettings => "saveSettings",
+        Job::Meeting { .. } => "createMeeting",
+        Job::FindPeople => "findPeople",
+        Job::StartChat { .. } => "startChat",
+        Job::Check { .. } | Job::CheckChats { .. } => "check for new messages",
+        Job::Edit { .. } => "editMessage",
+        Job::Delete { .. } => "deleteMessage",
+        Job::HideChat => "hideChat",
+        Job::Profile { .. } => "loadProfile",
+        Job::Pinned { .. } => "loadPinned",
+        Job::Reread { request, .. } => request,
+        _ => "snapshot",
+    }
+}
+
+/// A path segment: Graph ids carry `:` and `@`, which stay; anything that could end the
+/// segment is encoded.
+fn seg(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~' | ':' | '@' | '=' | ',' | '!' | '$' | '\'' | '(' | ')' | '*' | '+' | ';') {
+            out.push(c);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn parse<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+/// A chat's last message as Graph previews it: who and the text, HTML read as text.
+/// Whether a chat's last-message preview is something someone posted (not an event, not deleted).
+fn is_message(p: &wire::Preview) -> bool {
+    p.message_type.as_deref().is_none_or(|t| t == "message") && !p.is_deleted
+}
+
+/// When a chat was last active, from its preview: a message someone posted. An event (a meeting
+/// scheduled, someone added, a call ended) keeps an old chat with no messages left looking new
+/// and unread, so it doesn't count, except in a meeting's chat, where it is the meeting.
+fn activity_of(p: &wire::Preview, meeting: bool) -> Option<chrono::DateTime<chrono::Utc>> {
+    (meeting || is_message(p)).then_some(p.created_date_time).flatten()
+}
+
+fn last_message(p: &wire::Preview) -> Option<hallway_model::LastMessage> {
+    let body = p.body.as_ref()?;
+    let html = body.content_type.as_deref().is_none_or(|t| t.eq_ignore_ascii_case("html"));
+    let (text, _) = body::read(body.content.as_deref().unwrap_or_default(), html);
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let author = p.from.as_ref().and_then(|f| f.user.as_ref()).and_then(|u| u.id.clone()).map(PersonId::new);
+    Some(hallway_model::LastMessage { author, text })
+}
+
+/// Graph's own words for a failure, with what to do for the common ones.
+fn graph_error(response: &Response) -> String {
+    let said = serde_json::from_slice::<wire::ErrorAnswer>(&response.body).ok().map(|e| (e.error.code, e.error.message));
+    let detail = said.map_or_else(|| format!("HTTP {}", response.status), |(code, message)| format!("{message} ({code})"));
+    match response.status {
+        401 => format!("sign in again: {detail}"),
+        403 => format!("Microsoft Graph refused: {detail}. Your organisation may need to consent to this app's permissions (docs/graph.md)"),
+        404 => format!("not found: {detail}"),
+        429 => format!("Microsoft Graph is busy; try again shortly ({detail})"),
+        _ => format!("Microsoft Graph: {detail}"),
+    }
+}

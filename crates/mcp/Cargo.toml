@@ -1,0 +1,20 @@
+[package]
+name = "hallway-mcp"
+description = "MCP server: the automation interface as MCP tools and resources, headless or bridged to the running app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-automation = { workspace = true }
+hallway-tui = { workspace = true }
+hallway-control = { workspace = true }
+hallway-fixtures = { workspace = true }
+craft-mcp-server = { workspace = true }
+serde_json = { workspace = true }
+

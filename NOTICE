@@ -1,0 +1,41 @@
+Hallway
+Copyright (c) 2026 The Hallway contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Hallway is an independent project. It is not made, endorsed or supported by Microsoft.
+Microsoft Teams and Microsoft Graph are trademarks of Microsoft Corporation;
+"Microsoft Teams" is used only to say what the app works with.
+
+Third-party material
+
+Dependencies are used under their own licences (all on the Craft allowlist,
+standards/licences.md in storytold/craft-contrib); ATTRIBUTION.md lists them. No third-party assets
+are bundled except the two below. Fixture data (crates/fixtures) is original and synthetic.
+
+The desktop and web builds embed Noto Color Emoji (Copyright 2022 Google Inc.; Noto is a trademark of Google Inc.), under the SIL Open
+Font License 1.1 (crates/ui-egui/fonts/Noto-COLRv1-OFL.txt), unmodified and under its own name.
+The emoji names come from github/gemoji's emoji list (Copyright (c) 2019 GitHub, Inc.), under the
+MIT licence, generated into crates/engine/src/emoji/table.rs.
+
+Pictures are read with craft-image-codecs, which includes jpeg-encoder. This software is based in
+part on the work of the Independent JPEG Group. exr is under the BSD-3-Clause licence.
+
+Desktop builds include ring (Apache-2.0 AND ISC; Copyright Brian Smith and others, with code from
+BoringSSL and OpenSSL under ISC) and the Mozilla root certificate list through webpki-roots
+(CDLA-Permissive-2.0). Their licence texts ship with release builds.
+
+The colour themes Solarized (Copyright (c) 2011 Ethan Schoonover), Catppuccin (Copyright (c) 2021
+Catppuccin), Gruvbox (Copyright (c) 2012 Pavel Pertsev), Nord (Copyright (c) 2016 Arctic Ice
+Studio and Sven Greb), Dracula (Copyright (c) 2016 Dracula Theme), Tokyo Night (Copyright (c) 2018
+enkia) and Rosé Pine (Copyright (c) 2023 Rosé Pine) are used under the MIT licence; their
+palettes are mapped onto this app's surfaces and adjusted only where text would be too faint.
+
+Time zones come from the IANA Time Zone Database through chrono-tz (the data is in the public
+domain). The desktop's font stack uses ICU4X (Unicode-3.0) through craft-ui; craft-fonts faces,
+when a build embeds them (CRAFT_FONTS_DIR), are under the SIL Open Font License 1.1 with their
+licences in storytold/craft-fonts.
+
+The desktop app embeds the fonts egui bundles: Ubuntu Light (Ubuntu Font Licence 1.0), Hack (MIT,
+with the Bitstream Vera licence), Noto Emoji (SIL Open Font License 1.1) and emoji-icon-font (MIT).
+They are used unmodified, under their own names.

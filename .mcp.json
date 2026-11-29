@@ -1,0 +1,38 @@
+{
+  "mcpServers": {
+    "hallway": {
+      "command": "cargo",
+      "args": [
+        "run",
+        "-q",
+        "-p",
+        "hallway-cli",
+        "--",
+        "mcp",
+        "--scenario",
+        "busy-org",
+        "--automation-read-root",
+        "scenarios",
+        "--automation-write-root",
+        "out/agent"
+      ]
+    },
+    "hallway-app": {
+      "command": "cargo",
+      "args": [
+        "run",
+        "-q",
+        "-p",
+        "hallway-cli",
+        "--",
+        "mcp",
+        "--connect",
+        "7990",
+        "--automation-read-root",
+        "scenarios",
+        "--automation-write-root",
+        "out/agent"
+      ]
+    }
+  }
+}

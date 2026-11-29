@@ -1,0 +1,278 @@
+//! Link and document previews from Microsoft Graph: OneDrive/SharePoint items (via `/shares`)
+//! and Teams message deep links (via `/chats` and `/teams`). Everything stays inside Graph and
+//! existing permissions.
+
+use hallway_model::{ImageRef, LinkPreview, format_bytes};
+
+use crate::{body, wire};
+
+/// Graph path for a OneDrive/SharePoint link's metadata and thumbnail dimensions, or `None` for
+/// any other URL.
+pub(crate) fn share_item_path(url: &str) -> Option<String> {
+    use base64::Engine as _;
+    let clean = url.split('#').next().unwrap_or(url);
+    if !body::is_share_url(clean) || clean.len() > 1500 {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(clean);
+    Some(format!("/shares/u!{encoded}/driveItem?$select=name,size,file,folder,webUrl,lastModifiedBy&$expand=thumbnails"))
+}
+
+/// Where a `https://teams.microsoft.com/l/message/...` link points in Graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TeamsMessageLink {
+    Chat { chat: String, message: String },
+    Channel { team: String, channel: String, message: String, parent: Option<String> },
+}
+
+/// Parse a documented Teams message link (`https://teams.microsoft.com/l/message/{thread}/{msg}?…`)
+/// into its Graph target. Strictly validates segment characters so nothing can steer the path.
+pub(crate) fn parse_teams_message_link(url: &str) -> Option<TeamsMessageLink> {
+    let rest = url.strip_prefix("https://teams.microsoft.com/l/message/").or_else(|| url.strip_prefix("https://teams.cloud.microsoft/l/message/"))?;
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let (path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    let mut segs = path.split('/').filter(|s| !s.is_empty());
+    let thread = percent_decode(segs.next()?)?;
+    let message = percent_decode(segs.next()?)?;
+    if segs.next().is_some() || !safe_id(&thread) || !safe_id(&message) {
+        return None;
+    }
+    let mut group_id: Option<String> = None;
+    let mut parent_id: Option<String> = None;
+    for kv in query.split('&') {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        match k {
+            "groupId" => group_id = percent_decode(v).filter(|s| safe_id(s)),
+            "parentMessageId" => parent_id = percent_decode(v).filter(|s| safe_id(s)),
+            _ => {}
+        }
+    }
+    match group_id {
+        Some(team) if thread.contains("@thread.tacv2") || thread.contains("@thread.skype") => {
+            let parent = parent_id.filter(|p| p != &message);
+            Some(TeamsMessageLink::Channel { team, channel: thread, message, parent })
+        }
+        _ => Some(TeamsMessageLink::Chat { chat: thread, message }),
+    }
+}
+
+fn safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 200
+        && !s.contains("..")
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('?')
+        && !s.contains('#')
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex(*bytes.get(i + 1)?)?;
+            let lo = hex(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Build a [`LinkPreview`] from Graph's `driveItem` response for `url`.
+pub(crate) fn from_drive_item(url: &str, item: &wire::DriveItem) -> LinkPreview {
+    let title = item.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| fallback_name(url));
+    let site = Some(share_site(url).to_string());
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(folder) = &item.folder {
+        match folder.child_count {
+            Some(1) => parts.push("Folder · 1 item".into()),
+            Some(n) => parts.push(format!("Folder · {n} items")),
+            None => parts.push("Folder".into()),
+        }
+    } else if let Some(kind) = file_kind(&title, item.file.as_ref().and_then(|f| f.mime_type.as_deref())) {
+        parts.push(kind.into());
+    }
+    if let Some(size) = item.size.filter(|&s| s > 0 && item.folder.is_none()) {
+        parts.push(format_bytes(size));
+    }
+    if let Some(by) =
+        item.last_modified_by.as_ref().and_then(|l| l.user.as_ref()).and_then(|u| u.display_name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
+    {
+        parts.push(format!("Updated by {by}"));
+    }
+    let thumb = item.thumbnails.iter().find_map(|t| t.large.as_ref());
+    let image = thumb.and_then(|t| {
+        Some(ImageRef {
+            id: body::shared_preview(url)?,
+            alt: Some(title.clone()),
+            width: t.width.filter(|&w| w > 0),
+            height: t.height.filter(|&h| h > 0),
+            link: Some(url.to_string()),
+            preview: true,
+        })
+    });
+    LinkPreview {
+        url: url.to_string(),
+        title,
+        subtitle: (!parts.is_empty()).then(|| parts.join(" · ")),
+        site,
+        image,
+        size: item.size.filter(|&s| s > 0 && item.folder.is_none()),
+    }
+}
+
+/// Build a [`LinkPreview`] from a linked Teams message.
+pub(crate) fn from_message(url: &str, m: &wire::ChatMessage) -> Option<LinkPreview> {
+    if m.deleted_date_time.is_some() {
+        return None;
+    }
+    let author = m
+        .from
+        .as_ref()
+        .and_then(|f| f.user.as_ref().or(f.application.as_ref()))
+        .and_then(|u| u.display_name.as_deref())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Message");
+    let raw = m.body.as_ref().map_or(String::new(), |b| {
+        let html = !b.content_type.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("text"));
+        body::read(b.content.as_deref().unwrap_or_default(), html).0
+    });
+    let plain = hallway_model::markup::plain(&raw);
+    let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = if compact.is_empty() {
+        m.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    } else {
+        let cut: String = compact.chars().take(140).collect();
+        Some(if compact.chars().count() > 140 { format!("{cut}…") } else { cut })
+    };
+    let title = match m.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(subject) => format!("{author}: {subject}"),
+        None => author.to_string(),
+    };
+    Some(LinkPreview { url: url.to_string(), title, subtitle: snippet, site: Some("Teams message".into()), image: None, size: None })
+}
+
+fn share_site(url: &str) -> &'static str {
+    let host = url.strip_prefix("https://").unwrap_or(url).split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    if host.contains("-my.sharepoint.") || host == "1drv.ms" || host == "onedrive.live.com" { "OneDrive" } else { "SharePoint" }
+}
+
+fn file_kind(name: &str, mime: Option<&str>) -> Option<&'static str> {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "pdf" => Some("PDF"),
+        "doc" | "docx" | "odt" | "rtf" => Some("Word"),
+        "ppt" | "pptx" | "odp" => Some("PowerPoint"),
+        "xls" | "xlsx" | "ods" | "csv" => Some("Excel"),
+        "loop" | "fluid" => Some("Loop"),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Some("Image"),
+        "mp4" | "mov" | "webm" => Some("Video"),
+        _ => match mime.unwrap_or_default() {
+            "application/pdf" => Some("PDF"),
+            m if m.contains("wordprocessingml") => Some("Word"),
+            m if m.contains("presentationml") => Some("PowerPoint"),
+            m if m.contains("spreadsheetml") => Some("Excel"),
+            _ => None,
+        },
+    }
+}
+
+fn fallback_name(url: &str) -> String {
+    url.split(['?', '#']).next().and_then(|p| p.rsplit('/').find(|s| !s.is_empty())).unwrap_or("Shared file").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TeamsMessageLink, from_drive_item, from_message, parse_teams_message_link, share_item_path};
+    use crate::wire;
+
+    #[test]
+    fn share_item_path_accepts_microsoft_shares_and_rejects_external_hosts() {
+        let sp = "https://contoso.sharepoint.com/:w:/s/eng/EeX8a?e=abc#page=2";
+        let path = share_item_path(sp).expect("SharePoint sharing link resolves");
+        assert!(path.starts_with("/shares/u!") && path.contains("$expand=thumbnails"), "{path}");
+        assert!(share_item_path("https://1drv.ms/b/s!abc").is_some());
+        assert!(share_item_path("https://example.com/report.pdf").is_none());
+    }
+
+    #[test]
+    fn teams_message_links_parse_channel_reply_and_chat_targets() {
+        let ch = "https://teams.microsoft.com/l/message/19%3Achan%40thread.tacv2/1700000002?tenantId=t1&groupId=g1&parentMessageId=1700000001";
+        assert_eq!(
+            parse_teams_message_link(ch),
+            Some(TeamsMessageLink::Channel {
+                team: "g1".into(),
+                channel: "19:chan@thread.tacv2".into(),
+                message: "1700000002".into(),
+                parent: Some("1700000001".into()),
+            })
+        );
+        let root = "https://teams.microsoft.com/l/message/19%3Achan%40thread.tacv2/1700000001?groupId=g1&parentMessageId=1700000001";
+        assert_eq!(
+            parse_teams_message_link(root),
+            Some(TeamsMessageLink::Channel { team: "g1".into(), channel: "19:chan@thread.tacv2".into(), message: "1700000001".into(), parent: None })
+        );
+        let dm = "https://teams.microsoft.com/l/message/19%3Auser1_user2%40unq.gbl.spaces/1700000005?context=%7B%7D";
+        assert_eq!(
+            parse_teams_message_link(dm),
+            Some(TeamsMessageLink::Chat { chat: "19:user1_user2@unq.gbl.spaces".into(), message: "1700000005".into() })
+        );
+        assert!(parse_teams_message_link("https://teams.microsoft.com/l/message/..%2Fme/123").is_none());
+    }
+
+    #[test]
+    fn drive_item_and_message_build_rich_previews() {
+        let item = wire::DriveItem {
+            name: Some("Q4 Plan.pdf".into()),
+            size: Some(1_572_864),
+            last_modified_by: Some(wire::IdentitySet { user: Some(wire::Identity { id: None, display_name: Some("Ada".into()) }) }),
+            thumbnails: vec![wire::ThumbnailSet { large: Some(wire::Thumbnail { width: Some(612), height: Some(792) }) }],
+            ..wire::DriveItem::default()
+        };
+        let p = from_drive_item("https://contoso.sharepoint.com/:b:/s/eng/abc", &item);
+        assert_eq!(p.title, "Q4 Plan.pdf");
+        assert_eq!(p.site.as_deref(), Some("SharePoint"));
+        assert_eq!(p.subtitle.as_deref(), Some("PDF · 1.5 MB · Updated by Ada"));
+        let img = p.image.expect("thumbnail advertised");
+        assert!(img.preview && img.width == Some(612) && img.height == Some(792));
+
+        let msg = wire::ChatMessage {
+            id: "m1".into(),
+            reply_to_id: None,
+            message_type: Some("message".into()),
+            created_date_time: None,
+            last_edited_date_time: None,
+            last_modified_date_time: None,
+            deleted_date_time: None,
+            subject: Some("Release".into()),
+            web_url: None,
+            from: Some(wire::From { user: Some(wire::Identity { id: Some("u1".into()), display_name: Some("Elin".into()) }), application: None }),
+            body: Some(wire::Body { content_type: Some("html".into()), content: Some("<p>Shipped <b>v2</b> today.</p>".into()) }),
+            mentions: Vec::new(),
+            reactions: Vec::new(),
+            replies: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let mp = from_message("https://teams.microsoft.com/l/message/19:c/m1", &msg).expect("message preview");
+        assert_eq!(mp.title, "Elin: Release");
+        assert_eq!(mp.subtitle.as_deref(), Some("Shipped v2 today."));
+        assert_eq!(mp.site.as_deref(), Some("Teams message"));
+    }
+}

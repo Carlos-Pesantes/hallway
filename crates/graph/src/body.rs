@@ -1,0 +1,689 @@
+//! Message bodies: Graph's HTML to the engine's plain markup, and back for sending.
+//!
+//! The engine's markup is plain text with `*bold*`, `_italic_`, backticked code, `> quote`
+//! lines and `@mentions` (docs/architecture.md). Anything else becomes its text.
+
+use craft_html::{Lexer, Options, Token, escape, unescape};
+use hallway_model::{ImageId, ImageRef};
+
+/// Where Graph serves a message's pictures. An image id is the path after it.
+const GRAPH_V1: &str = "https://graph.microsoft.com/v1.0/";
+
+/// Plain markup from a Graph body. `html` is false for `contentType: text`.
+#[cfg(test)]
+pub fn to_markup(content: &str, html: bool) -> String {
+    read(content, html).0
+}
+
+/// The picture a hosted-content address names, as an image id; `None` for any other address,
+/// so nothing outside Graph is ever fetched for a message.
+pub(crate) fn hosted_content(src: &str) -> Option<ImageId> {
+    let path = src.strip_prefix(GRAPH_V1)?;
+    let clean = path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && !path.contains(['?', '#', '\\', '%'])
+        && path.contains("/hostedContents/")
+        && path.ends_with("/$value");
+    clean.then(|| ImageId::new(path))
+}
+
+/// The profile photo of user `user` (a directory object id), as an image id; `None` for an id
+/// that isn't one, so it can't steer the request elsewhere.
+pub(crate) fn profile_photo(user: &str) -> Option<ImageId> {
+    let fine = !user.is_empty() && user.len() <= 64 && user.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    fine.then(|| ImageId::new(format!("users/{user}/photos/48x48/$value")))
+}
+
+/// Whether `url` points at a OneDrive or SharePoint host that Microsoft Graph's `/shares` API can
+/// resolve to a `driveItem`.
+pub(crate) fn is_share_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+    crate::file_host(&host) || host == "1drv.ms" || host == "onedrive.live.com"
+}
+
+/// The preview of a shared file (a picture or document attached as a file, kept in OneDrive or
+/// SharePoint): Graph's large thumbnail of the file its link names, through the shares API.
+pub fn shared_preview(url: &str) -> Option<ImageId> {
+    use base64::Engine as _;
+    let url = url.split('#').next().unwrap_or(url);
+    let ok = is_share_url(url) && url.len() <= 1500;
+    ok.then(|| ImageId::new(format!("shares/u!{}{PREVIEW}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(url))))
+}
+
+/// What follows the encoded link in a [`shared_preview`] id.
+const PREVIEW: &str = "/driveItem/thumbnails/0/large/content";
+
+/// Whether `id` is a [`shared_preview`]: the shares path with a base64url link and nothing else.
+fn is_shared_preview(id: &ImageId) -> bool {
+    id.as_str()
+        .strip_prefix("shares/u!")
+        .and_then(|r| r.strip_suffix(PREVIEW))
+        .is_some_and(|enc| !enc.is_empty() && enc.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
+/// Whether `id` is a person's profile photo, as [`profile_photo`] names them.
+pub(crate) fn is_profile_photo(id: &ImageId) -> bool {
+    id.as_str().strip_prefix("users/").and_then(|r| r.strip_suffix("/photos/48x48/$value")).and_then(profile_photo).as_ref() == Some(id)
+}
+
+/// Whether `id` names a picture Graph keeps: a message's hosted content or a profile photo.
+pub(crate) fn graph_picture(id: &ImageId) -> bool {
+    is_profile_photo(id) || is_shared_preview(id) || hosted_content(&format!("{GRAPH_V1}{id}")).as_ref() == Some(id)
+}
+
+/// Plain markup from a Graph body, and the pictures in it (Graph's hosted content), which leave
+/// no text behind. `html` is false for `contentType: text`.
+pub fn read(content: &str, html: bool) -> (String, Vec<ImageRef>) {
+    read_with_mentions(content, html, &[])
+}
+
+/// [`read`], turning `<at id="n">` tags whose `n` is in `channel_ids` into `#` instead of `@`
+/// (channel and team mentions).
+pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (String, Vec<ImageRef>) {
+    if !html {
+        return (tidy(content), Vec::new());
+    }
+    let mut w = Writer::default();
+    let opts = Options { drop: &["script", "style", "head", "title"], ..Options::default() };
+    for token in Lexer::with(content, opts) {
+        match token {
+            Token::Text(t) if w.pre => w.code_text(&unescape(t)),
+            Token::Text(t) => w.text(&unescape(t)),
+            Token::Start(tag) => match tag.name.as_str() {
+                "br" => w.newline(),
+                "pre" => {
+                    w.block();
+                    w.raw("```");
+                    w.newline();
+                    w.pre = true;
+                }
+                "ul" => {
+                    w.block();
+                    w.lists.push(None);
+                }
+                "ol" => {
+                    w.block();
+                    w.lists.push(Some(0));
+                }
+                "li" => {
+                    w.block();
+                    let marker = match w.lists.last_mut() {
+                        Some(Some(n)) => {
+                            *n += 1;
+                            format!("{n}. ")
+                        }
+                        _ => "• ".to_string(),
+                    };
+                    w.raw(&marker);
+                }
+                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "table" => w.block(),
+                "blockquote" => {
+                    w.block();
+                    w.quote += 1;
+                }
+                "b" | "strong" => w.raw("*"),
+                "i" | "em" => w.raw("_"),
+                "s" | "strike" | "del" => w.raw("~"),
+                "code" if !w.pre => w.raw("`"),
+                "at" => {
+                    let is_channel = tag.attr("id").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|id| channel_ids.contains(&id));
+                    w.raw(if is_channel { "#" } else { "@" });
+                }
+                "img" => {
+                    let alt = tag.attr("alt").map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+                    let emoji = tag.attr("itemtype").is_some_and(|t| t.contains("Emoji"));
+                    match tag.attr("src").as_deref().and_then(hosted_content).filter(|_| !emoji) {
+                        Some(id) => {
+                            let px = |name: &str| tag.attr(name).and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok()).filter(|v| *v > 0);
+                            w.images.push(ImageRef { id, alt, width: px("width"), height: px("height"), link: None, preview: false });
+                        }
+                        None if emoji => w.text(alt.as_deref().unwrap_or_default()),
+                        None => w.text(&alt.map_or_else(|| "[image]".to_string(), |a| format!("[{a}]"))),
+                    }
+                }
+                "emoji" => w.text(&tag.attr("alt").unwrap_or_default()),
+                "a" => w.link = tag.attr("href").map(|h| (h, w.out.len())),
+                _ => {}
+            },
+            Token::End(name) => match name.as_str() {
+                "pre" => {
+                    w.pre = false;
+                    w.block();
+                    w.raw("```");
+                    w.block();
+                }
+                "ul" | "ol" => {
+                    w.lists.pop();
+                    w.block();
+                }
+                "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "table" => w.block(),
+                "blockquote" => {
+                    w.quote = w.quote.saturating_sub(1);
+                    w.block();
+                }
+                "b" | "strong" => w.raw("*"),
+                "i" | "em" => w.raw("_"),
+                "s" | "strike" | "del" => w.raw("~"),
+                "code" if !w.pre => w.raw("`"),
+                "a" => {
+                    if let Some((href, start)) = w.link.take() {
+                        w.end_link(&href, start);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (tidy(&w.out), w.images)
+}
+
+#[derive(Default)]
+struct Writer {
+    out: String,
+    images: Vec<ImageRef>,
+    /// Inside `<pre>`: text as it is, line breaks and all.
+    pre: bool,
+    /// Open lists: `None` for bullets, `Some(n)` for numbers (the last one written).
+    lists: Vec<Option<u32>>,
+    quote: usize,
+    /// The open link: its address, and where its text starts in `out`.
+    link: Option<(String, usize)>,
+    /// Whitespace seen and not yet written.
+    space: bool,
+}
+
+impl Writer {
+    /// A link's text was written from `start`: it becomes `<href|text>` in the markup (the bare
+    /// address when its text is the address), so front-ends draw it as a link. An address that
+    /// isn't a web one, or text the markup can't hold, stays text with the address after it.
+    fn end_link(&mut self, href: &str, start: usize) {
+        let start = start.min(self.out.len());
+        let start = start + (self.out[start..].len() - self.out[start..].trim_start().len());
+        let text = self.out[start..].to_string();
+        let web = (href.starts_with("https://") || href.starts_with("http://"))
+            && !href.contains(|c: char| c.is_whitespace() || matches!(c, '|' | '<' | '>'));
+        if !web {
+            return;
+        }
+        if text.is_empty() {
+            self.raw(href);
+        } else if text == href || text.trim_end_matches('/') == href.trim_end_matches('/') {
+            // The address itself: the markup finds it as it is.
+        } else if !text.contains(['\n', '|', '<', '>']) {
+            self.out.truncate(start);
+            self.out.push_str(&format!("<{href}|{text}>"));
+        } else {
+            self.raw(&format!(" ({href})"));
+        }
+    }
+
+    fn at_line_start(&self) -> bool {
+        self.out.is_empty() || self.out.ends_with('\n')
+    }
+
+    fn prefix(&mut self) {
+        if self.at_line_start() {
+            for _ in 0..self.quote {
+                self.out.push_str("> ");
+            }
+        }
+    }
+
+    fn text(&mut self, t: &str) {
+        for c in t.chars() {
+            if c.is_whitespace() {
+                self.space = true;
+                continue;
+            }
+            if self.space && !self.at_line_start() && !self.out.ends_with(' ') {
+                self.out.push(' ');
+            }
+            self.space = false;
+            self.prefix();
+            self.out.push(c);
+        }
+    }
+
+    fn raw(&mut self, s: &str) {
+        if self.space && !self.at_line_start() && !self.out.ends_with(' ') {
+            self.out.push(' ');
+        }
+        self.space = false;
+        self.prefix();
+        self.out.push_str(s);
+    }
+
+    fn code_text(&mut self, t: &str) {
+        self.space = false;
+        self.out.push_str(t);
+    }
+
+    fn newline(&mut self) {
+        self.space = false;
+        self.prefix();
+        self.out.push('\n');
+    }
+
+    fn block(&mut self) {
+        self.space = false;
+        if !self.at_line_start() {
+            self.out.push('\n');
+        }
+    }
+}
+
+/// Trim lines and the whole, and keep at most one blank line in a row.
+fn tidy(s: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for line in s.lines().map(str::trim_end) {
+        if line.trim().is_empty() && out.last().is_none_or(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.join("\n").trim_start().to_string()
+}
+
+/// Graph HTML for what the person typed, without mentions.
+#[cfg(test)]
+pub fn to_html(text: &str) -> String {
+    to_html_with(text, &[]).0
+}
+
+/// A Graph `mentions` entry for `<at id="n">`: either a user or a channel/team notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mention {
+    User {
+        user: String,
+        /// The text shown inside `<at id="n">…</at>` and Graph's `mentionText` (may be shortened
+        /// to a first name).
+        text: String,
+        /// The user's full directory display name (`mentioned.user.displayName`).
+        display_name: String,
+    },
+    Channel {
+        /// Teams channel (or team) id.
+        id: String,
+        /// The channel's display name shown inside `<at id="n">…</at>` and `mentionText`.
+        display_name: String,
+        /// `"channel"` or `"team"`.
+        identity_type: String,
+    },
+}
+
+/// How an outgoing `#channel` token in the draft should be encoded into Graph HTML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HtmlChannel {
+    /// Notify everyone in the current channel (`<at id="n">display_name</at>` + conversation mention).
+    Notify {
+        /// Text after `#` in the draft (e.g. `"technology-leadership"`).
+        draft_text: String,
+        id: String,
+        display_name: String,
+        identity_type: String,
+    },
+    /// Link to open a different channel (`<a href="url">label</a>` — using Teams' native channel
+    /// name so Teams users never see local `#slug` naming).
+    Link {
+        /// Text after `#` in the draft (e.g. `"design"`).
+        draft_text: String,
+        /// Teams-native label shown inside the link (e.g. `"Design"` or `"Pottery Collective - General"`).
+        label: String,
+        url: String,
+    },
+}
+
+impl HtmlChannel {
+    fn draft_text(&self) -> &str {
+        match self {
+            Self::Notify { draft_text, .. } | Self::Link { draft_text, .. } => draft_text,
+        }
+    }
+}
+
+/// Graph HTML for what the person typed in the shared markup: `*bold*`, `_italic_`, `~strike~`,
+/// `\`code\``, fenced code blocks, `> ` quotes, `- `/`• `/`1. ` lists, links, and `@Name` for each
+/// of `people` (user id, display name), which become Graph mentions. Everything typed is
+/// escaped; nothing typed becomes markup the person didn't write.
+pub fn to_html_with(text: &str, people: &[(String, String)]) -> (String, Vec<Mention>) {
+    to_html_with_mentions(text, &[], &[], people)
+}
+
+/// [`to_html_with`], also resolving `explicit` user mentions (`(user id, shown text, display name)`)
+/// and `channels` (`#channel` notifications and cross-channel links).
+pub fn to_html_with_mentions(
+    text: &str,
+    explicit: &[(String, String, String)],
+    channels: &[HtmlChannel],
+    people: &[(String, String)],
+) -> (String, Vec<Mention>) {
+    use hallway_model::markup::{LineKind, lines};
+    let mut names: Vec<String> = explicit.iter().map(|(_, shown, _)| shown.clone()).collect();
+    names.extend(channels.iter().map(|c| format!("#{}", c.draft_text())));
+    names.extend(people.iter().map(|(_, n)| n.clone()));
+    let mut unused_explicit: Vec<bool> = vec![true; explicit.len()];
+    let mut mentions: Vec<Mention> = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    // Consecutive lines of one kind gather into one block.
+    let mut pending: Vec<(&str, String)> = Vec::new();
+    let flush = |pending: &mut Vec<(&str, String)>, blocks: &mut Vec<String>| {
+        let Some(kind) = pending.first().map(|(k, _)| *k) else { return };
+        let items: Vec<String> = pending.drain(..).map(|(_, l)| l).collect();
+        blocks.push(match kind {
+            "quote" => format!("<blockquote>{}</blockquote>", items.join("<br>")),
+            "ul" => format!("<ul>{}</ul>", items.iter().map(|i| format!("<li>{i}</li>")).collect::<String>()),
+            "ol" => format!("<ol>{}</ol>", items.iter().map(|i| format!("<li>{i}</li>")).collect::<String>()),
+            "code" => format!("<pre><code>{}</code></pre>", items.join("\n")),
+            _ => items.join("<br>"),
+        });
+    };
+    for (kind, line) in lines(text) {
+        let (k, content) = match kind {
+            LineKind::Fence => {
+                // A fence starts or ends a block either way.
+                flush(&mut pending, &mut blocks);
+                continue;
+            }
+            LineKind::Code => ("code", escape(line)),
+            LineKind::Quote => ("quote", inline_html(line, &names, explicit, &mut unused_explicit, channels, people, &mut mentions)),
+            LineKind::Plain => match list_item(line) {
+                Some((ordered, rest)) => {
+                    (if ordered { "ol" } else { "ul" }, inline_html(rest, &names, explicit, &mut unused_explicit, channels, people, &mut mentions))
+                }
+                None => ("plain", inline_html(line, &names, explicit, &mut unused_explicit, channels, people, &mut mentions)),
+            },
+        };
+        if pending.first().is_some_and(|(pk, _)| *pk != k) {
+            flush(&mut pending, &mut blocks);
+        }
+        pending.push((k, content));
+    }
+    flush(&mut pending, &mut blocks);
+    // Blocks of their own need no <br> between them; plain runs do.
+    let mut out = String::new();
+    for (i, b) in blocks.iter().enumerate() {
+        let block = |s: &str| s.starts_with("<blockquote>") || s.starts_with("<ul>") || s.starts_with("<ol>") || s.starts_with("<pre>");
+        if i > 0 && !block(b) && !block(&blocks[i - 1]) {
+            out.push_str("<br>");
+        }
+        out.push_str(b);
+    }
+    (out, mentions)
+}
+
+/// `- x`, `* x`, `• x` (bullets) or `1. x` / `1) x` (numbers): whether numbered, and the text.
+fn list_item(line: &str) -> Option<(bool, &str)> {
+    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("• ")) {
+        return Some((false, rest));
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 3 {
+        return None;
+    }
+    let rest = &line[digits..];
+    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).map(|r| (true, r))
+}
+
+fn inline_html(
+    text: &str,
+    names: &[String],
+    explicit: &[(String, String, String)],
+    unused_explicit: &mut [bool],
+    channels: &[HtmlChannel],
+    people: &[(String, String)],
+    mentions: &mut Vec<Mention>,
+) -> String {
+    use hallway_model::markup::inline;
+    let mut out = String::new();
+    for run in inline(text, names) {
+        if run.mention && run.link.is_none() {
+            if let Some(ch_name) = run.text.strip_prefix('#')
+                && let Some(ch) = channels.iter().find(|c| c.draft_text() == ch_name)
+            {
+                match ch {
+                    HtmlChannel::Notify { id, display_name, identity_type, .. } => {
+                        let n = mentions.iter().position(|m| matches!(m, Mention::Channel { id: mid, .. } if mid == id)).unwrap_or_else(|| {
+                            mentions.push(Mention::Channel {
+                                id: id.clone(),
+                                display_name: display_name.clone(),
+                                identity_type: identity_type.clone(),
+                            });
+                            mentions.len() - 1
+                        });
+                        out.push_str(&format!("<at id=\"{n}\">{}</at>", escape(display_name)));
+                    }
+                    HtmlChannel::Link { label, url, .. } => {
+                        out.push_str(&format!("<a href=\"{}\">{}</a>", escape(url), escape(label)));
+                    }
+                }
+                continue;
+            }
+            if let Some(name) = run.text.strip_prefix('@') {
+                let matched = explicit
+                    .iter()
+                    .enumerate()
+                    .find(|(i, (_, shown, _))| unused_explicit[*i] && shown == name)
+                    .map(|(i, (user, shown, display))| {
+                        unused_explicit[i] = false;
+                        (user.as_str(), shown.as_str(), display.as_str())
+                    })
+                    .or_else(|| {
+                        explicit
+                            .iter()
+                            .find(|(_, shown, _)| shown == name)
+                            .map(|(user, shown, display)| (user.as_str(), shown.as_str(), display.as_str()))
+                    })
+                    .or_else(|| people.iter().find(|(_, n)| n == name).map(|(user, display)| (user.as_str(), display.as_str(), display.as_str())));
+                if let Some((user, shown, display)) = matched {
+                    let n = mentions
+                        .iter()
+                        .position(|m| matches!(m, Mention::User { user: mu, text: mt, .. } if mu == user && mt == shown))
+                        .unwrap_or_else(|| {
+                            mentions.push(Mention::User { user: user.to_string(), text: shown.to_string(), display_name: display.to_string() });
+                            mentions.len() - 1
+                        });
+                    out.push_str(&format!("<at id=\"{n}\">{}</at>", escape(shown)));
+                    continue;
+                }
+            }
+        }
+        let body = match &run.link {
+            Some(url) if !run.code => format!("<a href=\"{}\">{}</a>", escape(url), escape(&run.text)),
+            _ if run.code => escape(&run.text),
+            _ => linked(&run.text),
+        };
+        let (open, close) = match (run.bold, run.italic, run.strike, run.code) {
+            (true, ..) => ("<b>", "</b>"),
+            (_, true, ..) => ("<i>", "</i>"),
+            (_, _, true, _) => ("<s>", "</s>"),
+            (.., true) => ("<code>", "</code>"),
+            _ => ("", ""),
+        };
+        out.push_str(open);
+        out.push_str(&body);
+        out.push_str(close);
+    }
+    out
+}
+
+/// Text escaped, with `http(s)://` addresses as links.
+fn linked(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = [rest.find("https://"), rest.find("http://")].into_iter().flatten().min() {
+        out.push_str(&escape(&rest[..at]));
+        let url_len = rest[at..].find(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"').unwrap_or(rest.len() - at);
+        let url = rest[at..at + url_len].trim_end_matches(['.', ',', ')', ';', ':', '!', '?']);
+        let e = escape(url);
+        out.push_str(&format!("<a href=\"{e}\">{e}</a>"));
+        rest = &rest[at + url.len()..];
+    }
+    out.push_str(&escape(rest));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mention, graph_picture, profile_photo, read, to_html, to_html_with, to_markup};
+
+    #[test]
+    fn formatting_goes_out_as_teams_html_and_comes_back_the_same() {
+        let typed =
+            "*bold* _it_ ~gone~ `code`\n- one\n- two\n1. first\n2. second\n```\nlet x = 1 < 2;\n```\n> quoted\nsee https://example.com/a?b=1.";
+        let html = to_html(typed);
+        for tag in [
+            "<b>bold</b>",
+            "<i>it</i>",
+            "<s>gone</s>",
+            "<code>code</code>",
+            "<ul><li>one</li><li>two</li></ul>",
+            "<ol><li>first</li>",
+            "<pre><code>let x = 1 &lt; 2;</code></pre>",
+            "<blockquote>quoted</blockquote>",
+            "<a href=\"https://example.com/a?b=1\">",
+        ] {
+            assert!(html.contains(tag), "{tag} in {html}");
+        }
+        let back = to_markup(&html, true);
+        for part in ["*bold*", "_it_", "~gone~", "`code`", "• one", "1. first", "2. second", "```\nlet x = 1 < 2;\n```", "> quoted"] {
+            assert!(back.contains(part), "{part} in {back}");
+        }
+    }
+
+    #[test]
+    fn links_keep_their_text_and_address_both_ways() {
+        let typed = "read <https://example.com/plan|the plan> and https://example.com/raw";
+        let html = to_html(typed);
+        assert!(html.contains("<a href=\"https://example.com/plan\">the plan</a>"), "{html}");
+        assert!(html.contains("<a href=\"https://example.com/raw\">https://example.com/raw</a>"), "{html}");
+        assert_eq!(to_markup(&html, true), typed, "and they come back as typed");
+        // A link to something that isn't a web page keeps only its text.
+        assert_eq!(to_markup(r#"<a href="mailto:a@example.com">write</a>"#, true), "write");
+        // Text the markup can't hold in a link keeps the address after it, as before.
+        assert_eq!(to_markup(r#"<a href="https://example.com/x">a | b</a>"#, true), "a | b (https://example.com/x)");
+        // An http:// link before an https:// link on the same line is linked too.
+        let both = to_html("see http://a.example and https://b.example");
+        assert!(both.contains(r#"<a href="http://a.example">http://a.example</a>"#), "{both}");
+        assert!(both.contains(r#"<a href="https://b.example">https://b.example</a>"#), "{both}");
+    }
+
+    #[test]
+    fn mentions_of_known_people_become_graph_mentions_and_others_stay_text() {
+        let people = vec![("u-1".to_string(), "Ada Lovelace".to_string())];
+        let (html, mentions) = to_html_with("hi @Ada Lovelace and @nobody <b>", &people);
+        assert_eq!(mentions, vec![Mention::User { user: "u-1".into(), text: "Ada Lovelace".into(), display_name: "Ada Lovelace".into() }]);
+        assert!(html.contains("<at id=\"0\">Ada Lovelace</at>"));
+        assert!(html.contains("@nobody") && html.contains("&lt;b&gt;"), "typed markup is escaped: {html}");
+    }
+
+    #[test]
+    fn explicit_shortened_mentions_emit_first_name_text_and_full_display_name() {
+        let people = vec![("u-1".to_string(), "Ada Lovelace".to_string()), ("u-2".to_string(), "Ada Byron".to_string())];
+        let explicit = vec![("u-2".to_string(), "Ada".to_string(), "Ada Byron".to_string())];
+        let (html, mentions) = super::to_html_with_mentions("hi @Ada, can you check?", &explicit, &[], &people);
+        assert_eq!(mentions, vec![Mention::User { user: "u-2".into(), text: "Ada".into(), display_name: "Ada Byron".into() }]);
+        assert_eq!(html, "hi <at id=\"0\">Ada</at>, can you check?");
+    }
+
+    #[test]
+    fn channel_mentions_notify_current_channel_and_link_other_channels() {
+        let channels = vec![
+            super::HtmlChannel::Notify {
+                draft_text: "technology-leadership".into(),
+                id: "19:ch-tech@thread.tacv2".into(),
+                display_name: "Technology - Leadership".into(),
+                identity_type: "channel".into(),
+            },
+            super::HtmlChannel::Link {
+                draft_text: "design".into(),
+                label: "Design".into(),
+                url: "https://teams.microsoft.com/l/channel/19%3Ach-des/Design?groupId=t-1".into(),
+            },
+        ];
+        let (html, mentions) = super::to_html_with_mentions("hi #technology-leadership see #design #42", &[], &channels, &[]);
+        assert_eq!(
+            html,
+            "hi <at id=\"0\">Technology - Leadership</at> see <a href=\"https://teams.microsoft.com/l/channel/19%3Ach-des/Design?groupId=t-1\">Design</a> #42"
+        );
+        assert_eq!(
+            mentions,
+            vec![Mention::Channel {
+                id: "19:ch-tech@thread.tacv2".into(),
+                display_name: "Technology - Leadership".into(),
+                identity_type: "channel".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn profile_photos_are_named_only_for_real_ids() {
+        let id = profile_photo("8f3c1a2e-0000-4bbb-9ccc-123456789abc").unwrap();
+        assert!(graph_picture(&id));
+        assert!(profile_photo("../me").is_none() && profile_photo("a/b").is_none() && profile_photo("").is_none());
+        assert!(!graph_picture(&hallway_model::ImageId::new("users/../me/photos/48x48/$value")));
+        assert!(!graph_picture(&hallway_model::ImageId::new("me/drive/root")));
+    }
+
+    #[test]
+    fn pictures_come_only_from_graph_and_leave_no_text_behind() {
+        let hosted = "https://graph.microsoft.com/v1.0/chats/c1/messages/m1/hostedContents/h1/$value";
+        let html = format!(
+            r#"<p>Look:</p><img src="{hosted}" alt="build graph" width="640" height="360"><img src="https://example.com/x.png" alt="elsewhere">"#
+        );
+        let (text, images) = read(&html, true);
+        assert_eq!(images.len(), 1, "only the hosted content is a picture");
+        assert_eq!(images[0].alt.as_deref(), Some("build graph"));
+        assert!(text.contains("[elsewhere]") && !text.contains("build graph"), "{text}");
+        for sneaky in [
+            "https://graph.microsoft.com/v1.0/chats/c1/../../me/hostedContents/h/$value",
+            "https://graph.microsoft.com.evil.test/v1.0/chats/c/messages/m/hostedContents/h/$value",
+            "https://graph.microsoft.com/v1.0/chats/c/messages/m/hostedContents/h/$value?x=1",
+        ] {
+            let (_, images) = read(&format!(r#"<img src="{sneaky}">"#), true);
+            assert!(images.is_empty(), "{sneaky}");
+        }
+    }
+
+    #[test]
+    fn teams_html_reads_as_markup() {
+        let html = r#"<p>Hi <at id="0">Ada</at>, see <b>this</b>&nbsp;&amp; <a href="https://example.com/x">the doc</a></p><p>Line two<br>three</p>"#;
+        assert_eq!(to_markup(html, true), "Hi @Ada, see *this* & <https://example.com/x|the doc>\nLine two\nthree");
+    }
+
+    #[test]
+    fn quotes_and_emoji_survive() {
+        let html = r#"<blockquote><p>old words</p></blockquote><p>new <emoji alt="🙂"></emoji></p>"#;
+        assert_eq!(to_markup(html, true), "> old words\nnew 🙂");
+        assert_eq!(to_markup("  plain\n\n\n\ntext ", false), "plain\n\ntext");
+    }
+
+    #[test]
+    fn hostile_markup_never_panics_and_scripts_vanish() {
+        for s in [
+            "<",
+            "<<b>",
+            "</blockquote></blockquote>x",
+            "<a href=",
+            "<script>alert(1)</script>ok",
+            "&#xFFFFFFFF;",
+            "<at>",
+            "<a href=\"https://x\">",
+            "</a></a>",
+            "<a href=\"https://x\"><a href=\"https://y\">z</a></a>",
+            "&lt;https://x|&gt;",
+        ] {
+            let _ = to_markup(s, true);
+        }
+        assert_eq!(to_markup("<script>alert(1)</script>ok", true), "ok");
+    }
+
+    #[test]
+    fn typed_text_is_escaped_and_quotes_become_blockquotes() {
+        assert_eq!(to_html("a < b\nnext"), "a &lt; b<br>next");
+        assert_eq!(to_html("> quoted\nreply"), "<blockquote>quoted</blockquote>reply");
+        assert_eq!(to_markup(&to_html("> quoted\nreply *x*"), true), "> quoted\nreply *x*");
+    }
+}

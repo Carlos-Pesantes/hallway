@@ -1,0 +1,29 @@
+[package]
+name = "hallway-tui-app"
+description = "Hallway in the terminal, with an optional control channel for agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hallway-tui"
+path = "src/main.rs"
+
+[dependencies]
+hallway-auth = { workspace = true }
+hallway-net = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-automation = { workspace = true }
+hallway-notify = { workspace = true }
+hallway-settings = { workspace = true }
+hallway-tui = { workspace = true }
+hallway-control = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }

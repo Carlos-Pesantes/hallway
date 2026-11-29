@@ -1,0 +1,597 @@
+//! The desktop front-end driven as a person would, through egui's accessibility tree: what a
+//! screen reader hears is what these tests find. No GPU: nothing is rendered to pixels here.
+
+use egui::{Key, Modifiers, Role};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use hallway_automation::Host;
+use hallway_engine::{Focus, TimelineRow};
+use hallway_ui_egui::ChatApp;
+
+fn harness(persona: &str, size: (f32, f32)) -> Harness<'static, ChatApp> {
+    let app = ChatApp::new(Host::fixture(persona).unwrap());
+    let mut h = Harness::builder().with_size(egui::vec2(size.0, size.1)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    // The app's font stack, without the installed fonts: every glyph must come from it.
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    h.run_steps(3);
+    h
+}
+
+fn title(h: &Harness<'_, ChatApp>) -> String {
+    h.state().host.session.view().timeline.map(|t| t.title).unwrap_or_default()
+}
+
+#[test]
+fn sidebar_rows_tell_a_screen_reader_what_is_unread() {
+    let h = harness("busy-org", (1280.0, 800.0));
+    let unread = h.get_all_by_label_contains("unread").count();
+    let view = h.state().host.session.view();
+    let counted = view.sidebar.sections.iter().flat_map(|s| &s.rows).filter(|r| r.unread > 0).count();
+    assert!(unread >= counted && counted > 0, "every unread row says so: {unread} of {counted}");
+}
+
+#[test]
+fn ctrl_k_typing_and_enter_open_a_conversation() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let before = title(&h);
+    h.key_press_modifiers(Modifiers::CTRL, Key::K);
+    h.run_steps(2);
+    assert_eq!(h.state().host.session.view().focus, Focus::QuickSwitcher);
+    let target = h.state().host.session.view().quick_switcher.and_then(|s| s.results.into_iter().find(|r| !r.selected).map(|r| r.label));
+    let target = target.unwrap_or_default();
+    h.event(egui::Event::Text(target.chars().take(4).collect()));
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    let after = title(&h);
+    assert!(h.state().host.session.view().quick_switcher.is_none(), "the switcher closes");
+    assert_ne!(after, before, "another conversation is open");
+}
+
+#[test]
+fn clicking_a_sidebar_row_opens_it() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let view = h.state().host.session.view();
+    let rows: Vec<_> = view.sidebar.sections.iter().flat_map(|s| s.rows.clone()).collect();
+    // A label only one row has, so the click lands on that row.
+    let row =
+        rows.iter().find(|r| !r.selected && rows.iter().filter(|o| o.label == r.label).count() == 1).expect("a uniquely named conversation").clone();
+    let label = row.label.clone();
+    // As a screen reader does: the row may be below the fold.
+    // The name starts with the label, and the label ends there ("Design", not "Design › releases").
+    let named =
+        move |l: &str| l.strip_prefix(label.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with([',', ' ']) && !rest.starts_with(" ›"));
+    h.get_by(move |n| n.role() == Role::Button && n.label().is_some_and(|l| named(&l))).click_accesskit();
+    h.run_steps(3);
+    let now = h.state().host.session.view();
+    assert!(now.sidebar.sections.iter().flat_map(|s| &s.rows).any(|r| r.conversation == row.conversation && r.selected));
+}
+
+#[test]
+fn typed_text_and_enter_send_from_the_composer() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::Text("Hello from the desktop".into()));
+    h.run_steps(2);
+    let composer = h.get_by_role(Role::TextInput);
+    assert_eq!(composer.value().as_deref(), Some("Hello from the desktop"), "the composer reads back what was typed");
+    assert!(composer.is_focused(), "the focused pane holds egui's focus");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let view = h.state().host.session.view();
+    let sent = view.timeline.unwrap().rows.iter().any(|r| matches!(r, TimelineRow::Message(m) if m.body == "Hello from the desktop"));
+    assert!(sent);
+}
+
+#[test]
+fn narrow_windows_show_the_sidebar_only_when_it_has_focus() {
+    let mut h = harness("busy-org", (520.0, 760.0));
+    let selected = h.state().host.session.view().sidebar.sections.iter().flat_map(|s| s.rows.clone()).find(|r| r.selected).unwrap();
+    let row_button = |h: &Harness<'_, ChatApp>, label: &str| {
+        let label = label.to_string();
+        h.query_all_by(move |n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(&label))).count()
+    };
+    assert_eq!(row_button(&h, &selected.label), 0, "the timeline has the room; the sidebar waits");
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "sidebar"})).unwrap();
+    h.run_steps(3);
+    assert!(row_button(&h, &selected.label) >= 1, "the sidebar shows when it has focus");
+}
+
+#[test]
+fn a_picture_tells_a_screen_reader_what_it_shows() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let ids: Vec<String> =
+        h.state().host.session.view().sidebar.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.conversation.to_string())).collect();
+    let with_picture = ids.into_iter().find(|id| {
+        let rows = hallway_automation::dispatch(&mut h.state_mut().host, "data.messages", &serde_json::json!({"conversation": id})).unwrap();
+        rows.as_array().is_some_and(|ms| ms.iter().any(|m| m["images"].as_array().is_some_and(|i| i.iter().any(|i| i["alt"].is_string()))))
+    });
+    let conversation = with_picture.expect("busy-org has a conversation with a described picture");
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": conversation})).unwrap();
+    h.run_steps(3);
+    let images = h.query_all_by(|n| n.role() == Role::Image).count();
+    let described = h.query_all_by(|n| n.role() == Role::Image && n.label().is_some_and(|l| l.starts_with("Image: "))).count();
+    assert!(images > 0, "the picture is in the accessibility tree");
+    assert!(described > 0, "a described picture says what it shows");
+    let tallest = h.query_all_by(|n| n.role() == Role::Image).map(|n| n.rect().height()).fold(0.0, f32::max);
+    assert!(tallest > 3.0 * 14.5, "a loaded picture is drawn, not a line of text ({tallest} points tall)");
+}
+
+#[test]
+fn a_file_is_a_link_that_opens_it() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let scenario = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let m = scenario.messages.iter().find(|m| m.attachments.iter().any(|a| matches!(a, hallway_model::Attachment::File { .. }))).unwrap();
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": m.conversation})).unwrap();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Link && n.label().is_some_and(|l| l.starts_with("File: "))).click_accesskit();
+    h.run_steps(2);
+    assert!(ran(&h, "link.open"), "the file opens through the command, so agents can do the same");
+}
+
+#[test]
+fn editing_and_the_delete_question_are_named_for_a_screen_reader() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let scenario = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let mine = scenario.messages.iter().rev().find(|m| m.author == scenario.me && m.reply_to.is_none() && !m.deleted).unwrap().clone();
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": mine.conversation})).unwrap();
+    h.state_mut().host.execute("chat.edit", &serde_json::json!({"message": mine.id})).unwrap();
+    h.run_steps(3);
+    let editing = h.query_by(|n| n.role() == Role::TextInput && n.label().is_some_and(|l| l.starts_with("Editing message")));
+    assert!(editing.is_some(), "the message box says it is editing");
+    h.state_mut().host.execute("composer.cancelEdit", &serde_json::json!({})).unwrap();
+    h.state_mut().host.execute("chat.delete", &serde_json::json!({"message": mine.id})).unwrap();
+    h.run_steps(3);
+    assert!(
+        h.query_by(|n| n.role() == Role::Alert && n.label().is_some_and(|l| l.starts_with("Delete this message?"))).is_some(),
+        "the question is announced"
+    );
+}
+
+fn ran(h: &Harness<'_, ChatApp>, command: &str) -> bool {
+    h.state().host.session.journal(false).iter().any(|e| e.command == command)
+}
+
+#[test]
+fn a_pointer_click_on_a_reaction_reacts_rather_than_selecting_the_message() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let ids: Vec<String> =
+        h.state().host.session.view().sidebar.sections.iter().flat_map(|s| s.rows.iter().map(|r| r.conversation.to_string())).collect();
+    let with_reactions = ids.into_iter().find(|id| {
+        let rows = hallway_automation::dispatch(&mut h.state_mut().host, "data.messages", &serde_json::json!({"conversation": id})).unwrap();
+        rows.as_array().is_some_and(|ms| ms.iter().any(|m| m["reactions"].as_array().is_some_and(|r| !r.is_empty())))
+    });
+    let conversation = with_reactions.expect("busy-org has a conversation with reactions");
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": conversation})).unwrap();
+    h.run_steps(3);
+    // The newest one: the timeline keeps it in view.
+    let chips: Vec<_> = h.query_all_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.contains(" reaction"))).collect();
+    let chip = chips.last().expect("a message with a reaction is in view");
+    chip.click();
+    h.run_steps(3);
+    assert!(ran(&h, "chat.react"), "the chip under the pointer takes the click");
+}
+
+#[test]
+fn pasting_goes_where_typing_would() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.key_press_modifiers(Modifiers::CTRL, Key::K);
+    h.run_steps(2);
+    h.event(egui::Event::Paste("kil".into()));
+    h.run_steps(2);
+    let view = h.state().host.session.view();
+    assert_eq!(view.quick_switcher.map(|s| s.query).as_deref(), Some("kil"), "into the switcher's query");
+    assert!(!ran(&h, "composer.insert"), "not into a hidden draft");
+}
+
+#[test]
+fn space_on_a_focused_sidebar_row_does_not_also_open_it() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "sidebar"})).unwrap();
+    h.run_steps(3);
+    h.key_press(Key::Space);
+    h.run_steps(3);
+    assert!(!ran(&h, "nav.select"), "the keymap decides what Space does, as in the terminal");
+}
+
+#[test]
+fn unreads_open_in_the_main_pane_and_a_block_is_marked_read_from_its_button() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    // From the sidebar's entry, as a click would.
+    h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("Unreads"))).click_accesskit();
+    h.run_steps(3);
+    let r = h.state().host.session.view().reader.expect("the reader takes the main pane");
+    let before = r.blocks.len();
+    let first = r.blocks[0].title.clone();
+    assert!(
+        h.get_all_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with(first.as_str()))).count() > 0,
+        "each block is named"
+    );
+    h.get_all_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Mark read")).next().expect("a Mark read button").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.view().reader.unwrap().blocks.len(), before - 1, "that one is read");
+}
+
+#[test]
+fn a_selected_messages_buttons_open_the_emoji_picker_and_an_emoji_reacts() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut().host.execute("timeline.move", &serde_json::json!({"delta": -1})).unwrap();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Add reaction")).click();
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.focus(), Focus::Picker, "the picker opens");
+    let first = h.state().host.session.view().picker.unwrap().items[0].emoji.clone();
+    h.get_all_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(first.as_str())))
+        .next()
+        .expect("emoji are named buttons")
+        .click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().picker.is_none(), "it closes");
+    assert!(ran(&h, "picker.accept"), "and reacts with the one clicked");
+}
+
+#[test]
+fn a_messages_buttons_stay_while_the_pointer_moves_from_the_message_onto_them() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.run_steps(3);
+    h.get_all_by(|n| n.role() == Role::ListItem && !n.is_selected().unwrap_or(false)).next().expect("an unselected message").hover();
+    h.run_steps(3);
+    // Over a button the pointer leaves the message's own layer for the buttons' one.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Add reaction")).hover();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Add reaction")).click();
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.focus(), Focus::Picker, "the click on it opens the picker");
+}
+
+#[test]
+fn a_conversations_pictures_leave_the_gpu_when_another_is_opened() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    let pictures = |h: &Harness<'_, ChatApp>| {
+        let m = h.ctx.tex_manager();
+        let names: Vec<String> = m.read().allocated().map(|(_, meta)| meta.name.clone()).filter(|n| n.starts_with("picture:fixture-image")).collect();
+        names
+    };
+    let shown = pictures(&h);
+    assert!(!shown.is_empty(), "the open channel shows a picture");
+    let other = h.state().host.session.view().sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| !r.selected).unwrap().conversation.clone();
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": other})).unwrap();
+    h.run_steps(3);
+    let now = pictures(&h);
+    assert!(shown.iter().all(|p| !now.contains(p)), "its pictures are freed: {now:?}");
+}
+
+#[test]
+fn a_documents_preview_shows_with_it_and_enlarges_while_its_name_opens_the_file() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    // The channel whose newest post carries the PDF.
+    let rows: Vec<String> = h.state().host.session.view().sidebar.sections.iter().flat_map(|s| &s.rows).map(|r| r.conversation.to_string()).collect();
+    let has_pdf = |h: &Harness<'_, ChatApp>| {
+        h.state().host.session.view().timeline.is_some_and(|t| {
+            t.rows.iter().any(|r| matches!(r, TimelineRow::Message(m) if m.images.iter().any(|i| i.preview && i.alt == "release-plan.pdf")))
+        })
+    };
+    for c in rows {
+        h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": c})).unwrap();
+        if has_pdf(&h) {
+            break;
+        }
+    }
+    h.run_steps(3);
+    assert!(has_pdf(&h), "a channel shows the PDF");
+    h.get_by(|n| n.role() == Role::Image && n.label().as_deref() == Some("Preview of release-plan.pdf")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().viewer.is_some(), "a click on the page shows it big");
+    h.state_mut().host.execute("image.close", &serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("File: release-plan.pdf")).click();
+    h.run_steps(3);
+    assert!(ran(&h, "link.open"), "its name opens the file");
+}
+
+#[test]
+fn every_emoji_the_picker_offers_draws_from_the_apps_own_fonts() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut().host.execute("timeline.move", &serde_json::json!({"delta": -1})).unwrap();
+    h.state_mut().host.execute("react.pick", &serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    let items = h.state().host.session.view().picker.unwrap().items;
+    assert!(items.len() > 1000, "the whole set, not a few");
+    let font = egui::FontId::proportional(20.0);
+    // Joiners and variation selectors only shape the emoji around them.
+    let drawn = |e: &str| e.chars().filter(|c| !matches!(c, '\u{200d}' | '\u{fe0f}')).all(|c| h.ctx.fonts_mut(|f| f.has_glyph(&font, c)));
+    let missing: Vec<&str> = items.iter().map(|i| i.emoji.as_str()).filter(|e| !drawn(e)).collect();
+    assert!(missing.is_empty(), "no glyph for {missing:?}");
+}
+
+#[test]
+fn typing_a_name_offers_emoji_as_buttons_and_tab_takes_one() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::Text(":tad".into()));
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("🎉 :tada:"));
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    let draft = h.state().host.session.view().composer.map(|c| c.draft).unwrap_or_default();
+    assert_eq!(draft, "🎉 ", "the emoji takes the name's place");
+}
+
+#[test]
+fn reader_uploads_pictures_and_clicking_a_preview_there_opens_the_viewer() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    // Open Unreads reader: its unread blocks load pictures and upload their textures.
+    h.state_mut().host.execute("reader.open", &serde_json::json!({"kind": "unreads"})).unwrap();
+    h.run_steps(4);
+    let r = h.state().host.session.view().reader.expect("unreads reader");
+    let first_img = r.blocks.iter().flat_map(|b| &b.rows).find_map(|row| match row {
+        TimelineRow::Message(m) => m.images.first().map(|i| (i.id.to_string(), i.label())),
+        _ => None,
+    });
+    if let Some((id, label)) = first_img {
+        let uploaded: Vec<String> = h
+            .state()
+            .host
+            .session
+            .view()
+            .reader
+            .iter()
+            .flat_map(|r| &r.blocks)
+            .flat_map(|b| &b.rows)
+            .filter_map(|row| match row {
+                TimelineRow::Message(m) => Some(m.images.iter().map(|i| i.id.to_string()).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(uploaded.contains(&id), "reader includes the picture");
+        h.get_by(|n| n.role() == Role::Image && n.label().as_deref() == Some(label.as_str())).click();
+        h.run_steps(3);
+        assert!(h.state().host.session.view().viewer.is_some(), "clicking a picture in the reader opens it big");
+    }
+}
+
+#[test]
+fn a_pasted_sharepoint_link_renders_a_preview_card_with_enlargeable_thumbnail_and_link() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    let url = "https://contoso.sharepoint.com/sites/eng/Shared%20Documents/roadmap.pdf";
+    h.state_mut().host.execute("chat.send", &serde_json::json!({"text": format!("Check {url}")})).unwrap();
+    h.run_steps(5);
+    h.get_by(|n| n.role() == Role::Image && n.label().as_deref() == Some("Preview of roadmap.pdf")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().viewer.is_some(), "clicking the link preview thumbnail opens it big");
+    h.state_mut().host.execute("image.close", &serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("roadmap.pdf")).click();
+    h.run_steps(3);
+    assert!(ran(&h, "link.open"), "clicking the preview title opens the document");
+}
+
+#[test]
+fn retina_loading_placeholder_matches_loaded_picture_height_and_first_open_settles_at_bottom() {
+    use hallway_engine::ImageState;
+    use hallway_model::{ImageId, ImageRef, Message, MessageId};
+
+    let mut scenario = hallway_fixtures::Scenario::load("new-user").unwrap();
+    let conv = scenario.conversations[0].id.clone();
+    let me = scenario.me.clone();
+    let base = scenario.messages.last().map_or(scenario.now, |m| m.sent);
+    // 40 messages so the timeline overflows vertically, with a sized image on the newest message.
+    for i in 0..40 {
+        let images = if i == 39 {
+            vec![ImageRef {
+                id: ImageId::new("retina-img"),
+                alt: Some("retina diagram".into()),
+                width: Some(400),
+                height: Some(300),
+                link: None,
+                preview: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        scenario.messages.push(Message {
+            id: MessageId::new(format!("long-{i}")),
+            conversation: conv.clone(),
+            author: me.clone(),
+            sent: base,
+            body: format!("Timeline message {i}"),
+            reply_to: None,
+            quotes: None,
+            mentions: Vec::new(),
+            channel_mentions: Vec::new(),
+            reactions: Vec::new(),
+            images,
+            attachments: Vec::new(),
+            edited: false,
+            deleted: false,
+            web_url: None,
+        });
+    }
+    let host = Host::from_scenario(scenario);
+    let ready_view = host.session.view();
+    let mut loading_view = ready_view.clone();
+    if let Some(tl) = loading_view.timeline.as_mut() {
+        for row in &mut tl.rows {
+            if let TimelineRow::Message(m) = row {
+                for img in &mut m.images {
+                    if img.id.as_str() == "retina-img" {
+                        img.state = ImageState::Loading;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Opening a long conversation settles at the bottom on frame 1 (via same-frame discard
+    //    pass) without firing a spurious loadOlder.
+    let app = ChatApp::new(host);
+    let mut h = Harness::builder().with_pixels_per_point(2.0).with_size(egui::vec2(1280.0, 600.0)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    h.step();
+    assert!(!ran(&h, "timeline.loadOlder"), "first open must not fire a spurious loadOlder before settling");
+    let ready_rect = h.get_by(|n| n.role() == Role::Image && n.label().as_deref() == Some("Image: retina diagram")).rect();
+    assert!(ready_rect.height() > 0.0, "newest message's image is visible at the bottom on frame 1");
+
+    // 2. At 2x Retina scale, the Loading placeholder for a 400×300 image occupies the exact same
+    //    width and height as the Ready image so nothing shifts when pixels arrive.
+    let mut h_load = Harness::builder().with_pixels_per_point(2.0).with_size(egui::vec2(1280.0, 600.0)).build_ui_state(
+        |ui, view: &mut hallway_engine::View| {
+            let theme = hallway_ui_egui::Theme::from_palette(hallway_engine::appearance::Appearance::default().palette(false));
+            let mut actions = hallway_ui_egui::Actions::new();
+            hallway_ui_egui::draw(ui, view, &theme, &mut actions);
+        },
+        loading_view,
+    );
+    hallway_ui_egui::fonts::install(&h_load.ctx, hallway_ui_egui::fonts::Installed::Off);
+    h_load.step();
+    let loading_rect = h_load.get_by(|n| n.role() == Role::Image && n.label().is_some_and(|l| l.starts_with("Image: retina diagram"))).rect();
+    assert!(
+        (loading_rect.height() - ready_rect.height()).abs() < 1.0 && (loading_rect.width() - ready_rect.width()).abs() < 1.0,
+        "loading box ({:?}) and loaded image ({:?}) match at 2x Retina so nothing shifts",
+        loading_rect.size(),
+        ready_rect.size()
+    );
+}
+
+#[test]
+fn typing_at_suggests_people_as_buttons_and_backspace_shortens_to_first_name() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::Text("hi @".into()));
+    h.run_steps(2);
+    let first = h.state().host.session.view().composer.unwrap().mention_suggestions.first().expect("a person suggested").clone();
+    let expected_button = format!("@{}", first.name);
+    assert!(h.query_by_label(&expected_button).is_some(), "suggestion button is exposed to screen readers: {expected_button}");
+
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    let after_tab = h.state().host.session.view().composer.unwrap();
+    assert_eq!(after_tab.draft, format!("hi @{} ", first.name));
+    assert_eq!(after_tab.mentions, vec![first.name.clone()]);
+
+    h.key_press(Key::Backspace);
+    h.run_steps(2);
+    let after_bs = h.state().host.session.view().composer.unwrap();
+    let first_word = first.name.split_whitespace().next().unwrap().to_string();
+    assert_eq!(after_bs.draft, format!("hi @{first_word} "));
+    assert_eq!(after_bs.mentions, vec![first_word]);
+}
+
+#[test]
+fn scrolling_the_channel_browser_does_not_snap_back_to_the_selected_row() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.state_mut().host.execute("browse.open", &serde_json::json!({"kind": "channels"})).unwrap();
+    h.run_steps(3);
+    let first_label = h.state().host.session.view().browser.unwrap().rows[0].label.clone();
+    let row0_rect = |h: &Harness<'_, ChatApp>| {
+        h.query_all_by(|n| n.role() == Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(&first_label)))
+            .next()
+            .expect("selected first browser row")
+            .rect()
+    };
+    let before_rect = row0_rect(&h);
+    let pointer = before_rect.center();
+
+    h.hover_at(pointer);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -240.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+    });
+    h.run_steps(5);
+
+    let after_rect = row0_rect(&h);
+    assert!(
+        after_rect.top() < before_rect.top() - 100.0,
+        "scrolling down stays scrolled instead of snapping back to row 0: before={:?}, after={:?}",
+        before_rect,
+        after_rect
+    );
+}
+
+#[test]
+fn typing_hash_suggests_channels_with_notify_on_current_channel() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(2);
+    h.event(egui::Event::Text("ping #".into()));
+    h.run_steps(2);
+    let first = h.state().host.session.view().composer.unwrap().channel_suggestions.first().expect("a channel suggested").clone();
+    assert!(first.notify, "current channel is offered first with notify");
+    let expected_button = format!("#{} (notify)", first.name);
+    assert!(h.query_by_label(&expected_button).is_some(), "channel suggestion button exposed: {expected_button}");
+
+    h.key_press(Key::Tab);
+    h.run_steps(2);
+    let after_tab = h.state().host.session.view().composer.unwrap();
+    assert_eq!(after_tab.draft, format!("ping #{} ", first.name));
+    assert!(after_tab.mentions.contains(&format!("#{}", first.name)));
+}
+
+#[test]
+fn typing_a_draft_does_not_expand_the_sidebar() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.run_steps(3);
+    let jump_width = |h: &Harness<'_, ChatApp>| h.query_by_label("Jump to…  Ctrl+K").expect("Jump to button in sidebar").rect().width();
+    let before = jump_width(&h);
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.event(egui::Event::Text("unsent draft text".into()));
+    h.run_steps(8);
+    let after = jump_width(&h);
+    assert!((after - before).abs() < 1.0, "typing an unsent draft must not expand the sidebar width: before={before}, after={after}");
+}
+
+#[test]
+fn status_modal_and_emoji_picker_render_cleanly_without_expanding_sidebar() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.run_steps(3);
+    let jump_width = |h: &Harness<'_, ChatApp>| h.query_by_label("Jump to…  Ctrl+K").expect("Jump to button in sidebar").rect().width();
+    let before = jump_width(&h);
+
+    // Click "Set a status" chip in the sidebar to open the status modal.
+    h.get_by_label("Set a status").click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().status_editor.is_some(), "status modal opened");
+    assert!(h.query_by_label("Save").is_some(), "Save button exposed");
+    assert!(h.query_by_label("Choose a status emoji").is_some(), "Emoji button exposed");
+
+    // Open the shared emoji picker from the status modal and pick an emoji.
+    h.get_by_label("Choose a status emoji").click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().picker.is_some(), "emoji picker opened for status");
+    h.state_mut().host.execute("picker.accept", &serde_json::json!({"emoji": "☕"})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().host.session.view().status_editor.as_ref().and_then(|e| e.emoji.as_deref()), Some("☕"));
+
+    // Type a status and save.
+    h.event(egui::Event::Text("Coffee break".into()));
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    let v = h.state().host.session.view();
+    assert!(v.status_editor.is_none());
+    assert_eq!(v.my_status.as_deref(), Some("☕ Coffee break"));
+
+    let after = jump_width(&h);
+    assert!((after - before).abs() < 1.0, "setting a status must not expand the sidebar: before={before}, after={after}");
+}

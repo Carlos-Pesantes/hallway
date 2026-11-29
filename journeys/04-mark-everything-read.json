@@ -1,0 +1,15 @@
+{
+  "name": "Mark everything read",
+  "scenario": "busy-org",
+  "description": "Clear every unread conversation at once.",
+  "budget": 1,
+  "keys": [
+    "Shift+Esc"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/sidebar",
+      "allZero": "unread"
+    }
+  ]
+}

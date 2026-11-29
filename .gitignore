@@ -1,0 +1,7 @@
+/target
+# Observation notes, captures and scratch (clean-room: never committed)
+/plan/
+# Rendered review artifacts (cargo run -p hallway-cli -- shots / gallery)
+/out/
+*.pending-snap
+*.snap.new

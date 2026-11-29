@@ -1,0 +1,28 @@
+---
+source: crates/tui/tests/it/main.rs
+expression: "render_text(&host.session.view(), 60, 24)"
+---
+ Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
+│ Thread                                            Close ✕
+│ #standup
+│
+│
+│    EM  Elin Millbrook  05:14
+│        Not sure, let me check with the team.
+│
+│    II  Ines Ironwood  05:18
+│        Not sure, let me check with the team.
+│
+│    JP  Jonah Pebblestone  05:22
+│        Done, see the updated doc.
+│
+│    II  Ines Ironwood  05:26
+│        +1, sounds good to me.
+│
+│    JP  Jonah Pebblestone  05:30
+│        Done, see the updated doc.
+│        Done, see the updated doc.
+│ ╭ Write ────────────────────────────────────────────────╮
+│ │▏Reply…                                                │
+│ ╰───────────────────────────────────────────────────────╯
+ Enter reply   Esc close thread   Alt+Enter new line

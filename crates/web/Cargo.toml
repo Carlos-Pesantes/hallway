@@ -1,0 +1,23 @@
+[package]
+name = "hallway-web"
+description = "The web build's I/O: Microsoft Graph through the browser's fetch, sign-in that redirects back to the page (PKCE), the browser's clock and randomness. Only Microsoft's hosts. Built only for wasm32."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+hallway-model = { workspace = true }
+hallway-provider = { workspace = true }
+hallway-http = { workspace = true }
+hallway-auth = { workspace = true }
+hallway-graph = { workspace = true }
+chrono = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Document", "Location", "History", "Storage", "Crypto", "Request", "RequestInit", "RequestMode", "Response", "Headers", "HtmlCanvasElement", "Element"] }

@@ -1,0 +1,31 @@
+[package]
+name = "hallway-web-app"
+description = "Hallway in the browser: the desktop's egui front-end on a canvas, on fixture personas or your account through Microsoft Graph."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hallway-web"
+path = "src/main.rs"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+hallway-automation = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-auth = { workspace = true }
+hallway-ui-egui = { workspace = true }
+hallway-web = { workspace = true }
+hallway-notify = { workspace = true }
+egui = { workspace = true }
+# glow (WebGL 2): the smaller web build; the screen reader speaks through the browser.
+eframe = { workspace = true, features = ["default_fonts", "glow", "web_screen_reader"] }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+serde_json = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlCanvasElement", "HtmlElement", "Navigator"] }

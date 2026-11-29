@@ -1,0 +1,30 @@
+[package]
+name = "hallway-settings"
+description = "What the apps keep on this computer: the settings file (craft-settings) and the saved copy of the account. Desktop and terminal only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-automation = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-model = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+iana-time-zone = { workspace = true }
+craft-settings = { workspace = true }
+craft-atomic = { workspace = true }
+craft-keymap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+hallway-fixtures = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

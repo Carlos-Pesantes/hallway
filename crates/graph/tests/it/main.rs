@@ -1,0 +1,1410 @@
+//! The Graph provider driven through a real session over a scripted transport.
+//!
+//! Provenance: every answer below is our own synthetic data, written to the shapes Microsoft
+//! documents for Graph v1.0 (learn.microsoft.com/graph/api/resources/*). The people, teams and
+//! messages are invented.
+
+mod changes;
+mod live;
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use hallway_auth::{Config, Tokens};
+use hallway_engine::{Session, TimelineRow, View};
+use hallway_graph::GraphProvider;
+use hallway_http::{Method, Response, Scripted};
+use hallway_model::Clock;
+use hallway_provider::{DenyNetwork, Network, NetworkDenied};
+use serde_json::json;
+
+fn t0() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 11, 24, 15, 30, 0).single().unwrap()
+}
+
+/// A clock the test moves.
+#[derive(Clone)]
+struct TestClock(Arc<Mutex<DateTime<Utc>>>);
+
+impl TestClock {
+    fn advance(&self, d: Duration) {
+        *self.0.lock().unwrap() += d;
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+}
+
+struct AllowAll;
+
+impl Network for AllowAll {
+    fn allow(&self, _host: &str) -> Result<(), NetworkDenied> {
+        Ok(())
+    }
+}
+
+const ME: &str = "u-me";
+
+/// A small tenant: one team with two channels, a read 1:1 chat, an unread group chat and a
+/// hidden chat.
+fn tenant() -> Scripted {
+    let chats_members = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne", "topic": null, "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}]},
+        {"id": "c-group", "chatType": "group", "topic": "Kiln schedule", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"},
+            {"userId": "u-ama", "displayName": "Ama Serwaa"}]},
+        {"id": "c-hidden", "chatType": "oneOnOne", "members": [{"userId": "u-old", "displayName": "Former Colleague"}]}
+    ]});
+    let chats_previews = json!({"value": [
+        {"id": "c-dm", "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z"},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}},
+        {"id": "c-group", "lastMessagePreview": {"createdDateTime": "2026-11-24T15:00:00Z"},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T14:00:00Z"}},
+        {"id": "c-hidden", "lastMessagePreview": {"createdDateTime": "2026-10-01T09:00:00Z"},
+         "viewpoint": {"isHidden": true, "lastMessageReadDateTime": null}}
+    ]});
+    // Graph answers one list with members and last messages where it can (merged here).
+    let mut both = chats_members.clone();
+    for (chat, preview) in both["value"].as_array_mut().unwrap().iter_mut().zip(chats_previews["value"].as_array().unwrap()) {
+        chat["lastMessagePreview"] = preview["lastMessagePreview"].clone();
+        chat["viewpoint"] = preview["viewpoint"].clone();
+    }
+    let group_messages = json!({"value": [
+        {"id": "g3", "messageType": "message", "createdDateTime": "2026-11-24T15:00:00Z",
+         "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}},
+         "body": {"contentType": "html", "content": "<p>Firing moved to <b>Thursday</b>, <at id=\"0\">Rosa</at></p><img src=\"https://graph.microsoft.com/v1.0/chats/c-group/messages/g3/hostedContents/h1/$value\" alt=\"kiln shelf\">"},
+         "mentions": [{"id": 0, "mentionText": "Rosa", "mentioned": {"user": {"id": ME, "displayName": "Rosa Quill"}}}],
+         "reactions": [{"reactionType": "like", "user": {"user": {"id": "u-bo"}}}]},
+        {"id": "g2", "messageType": "systemEventMessage", "createdDateTime": "2026-11-24T14:30:00Z", "from": null,
+         "body": {"contentType": "html", "content": "<systemEventMessage/>"}},
+        {"id": "g1", "messageType": "message", "createdDateTime": "2026-11-24T13:00:00Z",
+         "from": {"user": {"id": "u-new", "displayName": "Noor Haddad"}},
+         "body": {"contentType": "text", "content": "Glaze order is in."}}
+    ]});
+    let channel_messages = json!({"value": [
+        {"id": "r1", "createdDateTime": "2026-11-23T10:00:00Z", "messageType": "message", "subject": "Studio move",
+         "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+         "body": {"contentType": "html", "content": "<p>Boxes arrive Monday.</p>"},
+         "replies": [
+            {"id": "r1a", "replyToId": "r1", "createdDateTime": "2026-11-23T11:00:00Z", "messageType": "message",
+             "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}}, "body": {"contentType": "html", "content": "I can help."}},
+            {"id": "r1b", "replyToId": "r1", "createdDateTime": "2026-11-23T12:00:00Z", "messageType": "message",
+             "deletedDateTime": "2026-11-23T12:05:00Z", "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+             "body": {"contentType": "html", "content": ""}}
+         ]}
+    ], "@odata.nextLink": "https://graph.microsoft.com/v1.0/teams/t-1/channels/ch-gen/messages?$skiptoken=page2"});
+    Scripted::new()
+        .on(Method::Get, "/me?$select", 200, &json!({"id": ME, "displayName": "Rosa Quill"}).to_string())
+        .on(Method::Get, "/organization", 200, &json!({"value": [{"id": "tenant-1"}]}).to_string())
+        .on(
+            Method::Get,
+            "/me/joinedTeams",
+            200,
+            &json!({"value": [{"id": "t-1", "displayName": "Pottery Collective", "internalId": "ch-gen"}]}).to_string(),
+        )
+        .on(
+            Method::Get,
+            "/teams/t-1/channels?",
+            200,
+            &json!({"value": [{"id": "ch-gen", "displayName": "General"}, {"id": "ch-glaze", "displayName": "Glazes"}]}).to_string(),
+        )
+        .on(Method::Get, "/me/chats?$expand=members,lastMessagePreview", 200, &both.to_string())
+        .on(Method::Get, "/me/chats?$expand=members", 200, &chats_members.to_string())
+        .on(Method::Get, "/me/chats?$expand=lastMessagePreview", 200, &chats_previews.to_string())
+        .on(
+            Method::Post,
+            "/communications/getPresencesByUserId",
+            200,
+            &json!({"value": [{"id": "u-bo", "availability": "Busy"}, {"id": "u-ama", "availability": "Available"}]}).to_string(),
+        )
+        .on(Method::Get, "/chats/c-group/messages", 200, &group_messages.to_string())
+        .on(Method::Get, "/chats/c-dm/messages", 200, &json!({"value": []}).to_string())
+        .on(Method::Get, "/channels/ch-gen/messages?$top", 200, &channel_messages.to_string())
+        .on(Method::Get, "skiptoken=page2", 200, &json!({"value": []}).to_string())
+        // The person kept the General channel in the sidebar on another device.
+        .on(Method::Get, "/me/drive/special/approot:/settings.json:/content", 200, &json!({"version": 1, "sidebar": ["t-1/ch-gen"]}).to_string())
+        .on(Method::Put, "/me/drive/special/approot:/settings.json:/content", 200, "{}")
+        .on(Method::Get, "/channels/ch-glaze/messages?$top", 200, &json!({"value": []}).to_string())
+}
+
+fn tokens(expires_in_minutes: i64) -> Tokens {
+    Tokens {
+        access_token: "access-1".into(),
+        refresh_token: Some("refresh-1".into()),
+        expires_at: t0() + Duration::minutes(expires_in_minutes),
+        scope: String::new(),
+    }
+}
+
+struct Run {
+    session: Session,
+    provider: GraphProvider,
+    clock: TestClock,
+    seen: Arc<Mutex<Vec<hallway_http::Request>>>,
+    saved: Arc<Mutex<Vec<Option<Tokens>>>>,
+}
+
+impl Run {
+    fn new(transport: Scripted, tokens: Option<Tokens>) -> Self {
+        Self::with_network(transport, tokens, Box::new(AllowAll))
+    }
+
+    fn with_network(transport: Scripted, tokens: Option<Tokens>, network: Box<dyn Network + Send>) -> Self {
+        let clock = TestClock(Arc::new(Mutex::new(t0())));
+        let seen = transport.seen.clone();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let provider = GraphProvider::new(
+            Config::new("client-1"),
+            tokens,
+            Box::new(move |t| sink.lock().unwrap().push(t.cloned())),
+            Box::new(transport),
+            network,
+            Box::new(clock.clone()),
+        );
+        let mut run = Self { session: Session::new(clock.clone()), provider, clock, seen, saved };
+        run.settle();
+        run
+    }
+
+    /// A run that first shows `copy` (the saved copy), as the apps do before Graph answers.
+    fn with_copy(transport: Scripted, tokens: Option<Tokens>, copy: hallway_engine::saved::SavedCopy) -> Self {
+        let clock = TestClock(Arc::new(Mutex::new(t0())));
+        let seen = transport.seen.clone();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let sink = saved.clone();
+        let provider = GraphProvider::new(
+            Config::new("client-1"),
+            tokens,
+            Box::new(move |t| sink.lock().unwrap().push(t.cloned())),
+            Box::new(transport),
+            Box::new(AllowAll),
+            Box::new(clock.clone()),
+        );
+        let mut session = Session::new(clock.clone());
+        assert!(session.restore(copy), "the copy is shown");
+        let mut run = Self { session, provider, clock, seen, saved };
+        run.settle();
+        run
+    }
+
+    fn settle(&mut self) {
+        self.session.settle(&mut self.provider);
+    }
+
+    fn run(&mut self, id: &str, params: serde_json::Value) {
+        self.session.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        self.settle();
+    }
+
+    fn view(&self) -> View {
+        self.session.view()
+    }
+
+    fn requests_to(&self, pattern: &str) -> Vec<hallway_http::Request> {
+        self.seen.lock().unwrap().iter().filter(|r| r.url.contains(pattern)).cloned().collect()
+    }
+}
+
+fn row<'a>(view: &'a View, conversation: &str) -> Option<&'a hallway_engine::SidebarRow> {
+    view.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.conversation.as_str() == conversation)
+}
+
+fn bodies(view: &View) -> Vec<String> {
+    view.timeline
+        .as_ref()
+        .map(|t| t.rows.iter().filter_map(|r| if let TimelineRow::Message(m) = r { Some(m.body.clone()) } else { None }).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn the_tenant_shows_up_with_unread_chats_loaded_and_read_ones_left_for_later() {
+    let r = Run::new(tenant(), Some(tokens(60)));
+    let v = r.view();
+    assert!(row(&v, "t-1/ch-gen").is_some_and(|x| x.selected), "the kept channel shows, and opens first");
+    assert!(row(&v, "t-1/ch-glaze").is_none(), "other channels wait in the browser until the person adds them");
+    assert!(row(&v, "c-hidden").is_none(), "hidden chats stay hidden");
+    assert!(row(&v, "c-dm").is_some_and(|x| x.label.contains("Bo")), "a 1:1 chat is named after the other person");
+    assert!(row(&v, "c-group").is_some_and(|x| x.unread > 0 && x.mentions > 0), "the unread group chat counts its message and mention");
+    assert!(r.requests_to("/chats/c-group/messages").len() == 1);
+    assert!(r.requests_to("/chats/c-dm/messages").is_empty(), "a read chat is not loaded until opened");
+    for req in r.seen.lock().unwrap().iter() {
+        assert!(req.headers.iter().any(|(n, v)| n == "Authorization" && v == "Bearer access-1"), "{req:?} carries the token");
+    }
+}
+
+#[test]
+fn channels_are_listed_after_the_first_screen_and_found_in_the_browser() {
+    let mut r = Run::new(tenant(), Some(tokens(60)));
+    let first = r.requests_to("/me/chats").len();
+    assert!(first >= 1 && r.requests_to("/teams/t-1/channels?").len() == 1, "the team's channels are listed once, after the snapshot");
+    assert!(r.view().sidebar.status.is_none(), "the listing has finished");
+    r.run("browse.open", json!({}));
+    let names: Vec<String> = r.view().browser.unwrap().rows.iter().map(|b| b.label.clone()).collect();
+    // The team's main channel (its thread id, internalId) goes by the team's slugified name.
+    assert!(names.contains(&"pottery-collective".to_string()) && names.contains(&"glazes".to_string()), "{names:?}");
+    r.run("browse.accept", json!({"index": 0}));
+    assert!(r.view().sidebar.sections.iter().any(|s| s.id == "channels" && !s.rows.is_empty()), "opening a channel adds it");
+}
+
+#[test]
+fn a_channel_kept_in_the_sidebar_opens_before_its_team_is_listed() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    let listed = r.requests_to("/teams/t-1/channels?").len();
+    // A channel's id names its team: no listing is needed to read it.
+    r.run("nav.select", json!({"conversation": "t-1/ch-glaze"}));
+    assert_eq!(r.requests_to("/teams/t-1/channels/ch-glaze/messages").len(), 1);
+    assert_eq!(r.requests_to("/teams/t-1/channels?").len(), listed, "no listing to open it");
+}
+
+#[test]
+fn an_event_in_a_chat_doesnt_make_it_recent_or_unread_but_a_meetings_does() {
+    // An old group chat whose last thing is an event (someone added, a call ended), not a message.
+    let both = json!({"value": [
+        {"id": "c-old", "chatType": "group", "topic": "Old planning", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T14:00:00Z", "messageType": "systemEventMessage", "body": {"contentType": "html", "content": "<systemEventMessage/>"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-01-10T09:00:00Z"}},
+        {"id": "c-meet", "chatType": "meeting", "topic": "Kiln review", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T14:00:00Z", "messageType": "systemEventMessage", "body": {"contentType": "html", "content": "<systemEventMessage/>"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-20T09:00:00Z"}},
+        {"id": "c-dm", "chatType": "oneOnOne", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z", "messageType": "message", "body": {"contentType": "text", "content": "see you"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}}
+    ]});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(
+        Method::Get,
+        "/me/chats?$expand=members,lastMessagePreview",
+        Ok(Response::new(200, both.to_string())),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    // Meetings start collapsed.
+    r.run("sidebar.toggleSection", json!({"section": "meetings"}));
+    let v = r.view();
+    assert!(row(&v, "c-old").is_none(), "an event isn't activity: the old chat stays in the history, not the sidebar");
+    assert!(row(&v, "c-dm").is_some(), "a chat with a recent message shows");
+    assert!(row(&v, "c-meet").is_some(), "a meeting's event is the meeting: it shows under Meetings");
+}
+
+#[test]
+fn an_old_chat_with_nothing_left_to_read_doesnt_hang_around_as_unread() {
+    let chat = |id: &str, at: &str, read: &str, from: &str| {
+        json!({"id": id, "chatType": "group", "topic": id, "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": at, "messageType": "message", "body": {"contentType": "text", "content": "hi"},
+            "from": {"user": {"id": from, "displayName": "x"}}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": read}})
+    };
+    let both = json!({"value": [
+        // Three weeks ago: older than the recent chats, so only being unread could show them.
+        // My own message last, after Teams last saw me read it.
+        chat("c-mine", "2026-11-04T10:00:00Z", "2026-11-03T10:00:00Z", ME),
+        // Someone else's, but the history has been deleted since.
+        chat("c-gone", "2026-11-04T10:00:00Z", "2026-11-03T10:00:00Z", "u-bo"),
+        // Someone else's, but Graph won't give the messages.
+        chat("c-shut", "2026-11-04T10:00:00Z", "2026-11-03T10:00:00Z", "u-bo"),
+        // Someone else's, still there: unread.
+        chat("c-new", "2026-11-04T10:00:00Z", "2026-11-03T10:00:00Z", "u-bo"),
+        // Someone else's, months ago: the summary alone doesn't bring it back.
+        chat("c-ancient", "2026-03-02T10:00:00Z", "2026-03-01T10:00:00Z", "u-bo"),
+    ]});
+    let mine = json!({"value": [{"id": "x1", "messageType": "message", "createdDateTime": "2026-11-04T10:00:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "text", "content": "done"}}]});
+    let fresh = json!({"value": [{"id": "y1", "messageType": "message", "createdDateTime": "2026-11-04T10:00:00Z",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}}, "body": {"contentType": "text", "content": "still there?"}}]});
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/me/chats?$expand=members,lastMessagePreview", Ok(Response::new(200, both.to_string())))
+        .on(Method::Get, "/chats/c-mine/messages", 200, &mine.to_string())
+        .on(Method::Get, "/chats/c-gone/messages", 200, &json!({"value": []}).to_string())
+        .on(Method::Get, "/chats/c-new/messages", 200, &fresh.to_string())
+        .on(Method::Get, "/chats/c-shut/messages", 403, r#"{"error":{"code":"Forbidden","message":"no access"}}"#)
+        .on(Method::Get, "/chats/c-ancient/messages", 200, &fresh.to_string());
+    let r = Run::new(transport, Some(tokens(60)));
+    let v = r.view();
+    assert!(row(&v, "c-mine").is_none(), "my own message isn't something to read");
+    assert!(row(&v, "c-gone").is_none(), "nothing left to read");
+    assert!(row(&v, "c-shut").is_none(), "nothing that can be read");
+    assert!(row(&v, "c-ancient").is_none(), "an unread from months ago stays in the history");
+    assert!(row(&v, "c-new").is_some_and(|x| x.unread > 0), "a message from someone else still is");
+}
+
+#[test]
+fn someone_found_in_the_directory_gets_a_chat_made_with_them() {
+    let found = json!({"value": [{"id": "u-cy", "displayName": "Cyrus Ombati"}]});
+    let made = json!({"id": "c-cy", "chatType": "oneOnOne", "topic": null});
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/users?$search=", 200, &found.to_string())
+        .on(Method::Post, "/v1.0/chats", 201, &made.to_string())
+        .on(Method::Get, "/chats/c-cy/messages", 200, &json!({"value": []}).to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.quickSwitch", json!({}));
+    r.run("quickSwitch.setQuery", json!({"query": "cyr"}));
+    let asked = r.requests_to("/users?$search=");
+    assert_eq!(asked.len(), 1, "the directory is asked once for what was typed");
+    assert!(asked[0].url.contains("displayName%3Acyr"), "{}", asked[0].url);
+    assert!(asked[0].headers.iter().any(|(n, v)| n == "ConsistencyLevel" && v == "eventual"), "Graph searches the directory only with this");
+    let sw = r.view().quick_switcher.unwrap();
+    let i = sw.results.iter().position(|x| x.label == "Cyrus Ombati").expect("offered");
+
+    r.run("quickSwitch.accept", json!({"index": i}));
+    let made =
+        r.requests_to("/v1.0/chats").into_iter().find(|q| q.method == Method::Post && q.url.ends_with("/v1.0/chats")).expect("the chat is made");
+    let body: serde_json::Value = serde_json::from_str(&made.body_text()).unwrap();
+    assert_eq!(body["chatType"], "oneOnOne");
+    let binds: Vec<&str> = body["members"].as_array().unwrap().iter().filter_map(|m| m["user@odata.bind"].as_str()).collect();
+    assert!(binds.iter().any(|b| b.ends_with("users('u-me')")) && binds.iter().any(|b| b.ends_with("users('u-cy')")), "{binds:?}");
+    assert_eq!(r.view().timeline.map(|t| t.conversation.to_string()), Some("c-cy".into()), "and opens");
+}
+
+#[test]
+fn chats_are_listed_back_a_month_and_older_ones_when_the_person_looks_further_back() {
+    let page = |id: &str, at: &str, next: Option<&str>| {
+        let mut p = json!({"value": [{"id": id, "chatType": "group", "topic": id, "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+            "lastMessagePreview": {"createdDateTime": at, "messageType": "message", "body": {"contentType": "text", "content": "hi"}},
+            "viewpoint": {"isHidden": false, "lastMessageReadDateTime": at}}]});
+        if let Some(n) = next {
+            p["@odata.nextLink"] = json!(format!("https://graph.microsoft.com/v1.0/me/chats?$skiptoken={n}"));
+        }
+        p.to_string()
+    };
+    let mut first: serde_json::Value = serde_json::from_str(&page("c-new", "2026-11-24T09:00:00Z", Some("p2"))).unwrap();
+    first["@odata.nextLink"] = json!("https://graph.microsoft.com/v1.0/me/chats?$skiptoken=p2");
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/me/chats?$expand=members,lastMessagePreview", Ok(Response::new(200, first.to_string())))
+        // Two weeks ago: within the month, read on.
+        .on(Method::Get, "skiptoken=p2", 200, &page("c-two-weeks", "2026-11-10T09:00:00Z", Some("p3")))
+        // Five weeks ago: past the month, the listing stops after it.
+        .on(Method::Get, "skiptoken=p3", 200, &page("c-five-weeks", "2026-10-20T09:00:00Z", Some("p4")))
+        .on(Method::Get, "skiptoken=p4", 200, &page("c-june", "2026-06-01T09:00:00Z", None));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    assert!(r.view().sidebar.status.is_none(), "the listing is done at once");
+    assert_eq!(r.requests_to("skiptoken=p3").len(), 1);
+    assert!(r.requests_to("skiptoken=p4").is_empty(), "nothing older than a month until asked");
+
+    r.run("browse.open", json!({"kind": "chats"}));
+    let listed = |r: &Run| r.view().browser.unwrap().rows.iter().map(|x| x.conversation.to_string()).collect::<Vec<_>>();
+    assert!(listed(&r).contains(&"c-five-weeks".to_string()) && !listed(&r).contains(&"c-june".to_string()));
+    assert!(r.view().browser.unwrap().older.is_some(), "it says older chats can be listed");
+    r.run("browse.older", json!({}));
+    assert_eq!(r.requests_to("skiptoken=p4").len(), 1);
+    assert!(listed(&r).contains(&"c-june".to_string()), "looking further back lists them");
+    assert!(r.view().browser.unwrap().older.is_none(), "and that was all of them");
+}
+
+#[test]
+fn the_chat_open_last_time_loads_before_the_chat_list_arrives() {
+    use hallway_provider::{Provider as _, ProviderEvent, ProviderRequest};
+    let transport = tenant();
+    let seen = transport.seen.clone();
+    let mut provider = GraphProvider::new(
+        Config::new("client-1"),
+        Some(tokens(60)),
+        Box::new(|_| {}),
+        Box::new(transport),
+        Box::new(AllowAll),
+        Box::new(TestClock(Arc::new(Mutex::new(t0())))),
+    );
+    // Asked first thing, as the saved copy's open conversation is.
+    let mut events =
+        provider.handle(&ProviderRequest::LoadMessages { conversation: hallway_model::ConversationId::new("c-group"), before: None, limit: 50 });
+    events.extend(provider.poll());
+    assert!(!events.iter().any(|e| matches!(e, ProviderEvent::Failed { .. })), "{events:?}");
+    assert!(seen.lock().unwrap().iter().any(|r| r.url.contains("/chats/c-group/messages")), "asked Graph for the chat's messages");
+    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Messages { conversation, .. } if conversation.as_str() == "c-group")));
+}
+
+#[test]
+fn where_graph_refuses_one_chat_list_two_are_read() {
+    let transport = tenant().once(
+        Method::Get,
+        "$expand=members,lastMessagePreview",
+        Ok(Response::new(400, r#"{"error":{"code":"BadRequest","message":"one expand only"}}"#)),
+    );
+    let r = Run::new(transport, Some(tokens(60)));
+    assert!(row(&r.view(), "c-group").is_some_and(|x| x.unread > 0), "the chats still arrive, with their last message");
+    assert!(r.view().notice.is_none(), "{:?}", r.view().notice);
+}
+
+#[test]
+fn messages_read_as_markup_with_people_learned_and_system_events_left_out() {
+    let mut r = Run::new(tenant(), Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    let v = r.view();
+    let b = bodies(&v);
+    assert_eq!(b.len(), 2, "the system event is not a message: {b:?}");
+    assert!(b.iter().any(|x| x.contains("*Thursday*") && x.contains("@Rosa")));
+    let json = serde_json::to_string(&v).unwrap();
+    assert!(json.contains("Noor Haddad"), "an author outside the chat's members is named, not shown as an id");
+    assert!(!json.contains("u-new"));
+}
+
+#[test]
+fn channel_replies_become_threads_and_pages_go_back_through_graph_links() {
+    let mut r = Run::new(tenant(), Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+    let v = r.view();
+    let summary = v.timeline.as_ref().and_then(|t| t.rows.iter().find_map(|x| if let TimelineRow::Message(m) = x { m.thread.clone() } else { None }));
+    assert!(summary.is_some_and(|s| s.replies >= 1), "the root shows its replies as a thread");
+    assert!(bodies(&v).iter().any(|b| b.starts_with("*Studio move*")), "a channel post's subject leads its body");
+}
+
+#[test]
+fn sending_posts_escaped_html_and_confirms_the_pending_message() {
+    let posted = json!({"id": "new-1", "messageType": "message", "createdDateTime": "2026-11-24T15:31:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": "1 &lt; 2"}});
+    let mut r = Run::new(tenant().on(Method::Post, "/chats/c-dm/messages", 201, &posted.to_string()), Some(tokens(60)));
+    r.run("chat.send", json!({"conversation": "c-dm", "text": "1 < 2"}));
+    let sent = r.requests_to("/chats/c-dm/messages").into_iter().find(|q| q.method == Method::Post).unwrap();
+    assert!(sent.body_text().contains("1 &lt; 2"));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    let v = r.view();
+    let rows: Vec<_> = v.timeline.unwrap().rows.into_iter().filter_map(|x| if let TimelineRow::Message(m) = x { Some(m) } else { None }).collect();
+    assert!(rows.iter().any(|m| m.body == "1 < 2" && !m.pending && m.failed.is_none()), "{rows:?}");
+}
+
+#[test]
+fn an_expired_token_is_renewed_once_and_the_new_one_is_kept() {
+    let renewed = json!({"access_token": "access-2", "refresh_token": "refresh-2", "expires_in": 3600, "scope": "User.Read"});
+    let transport = tenant().on(Method::Post, "/oauth2/v2.0/token", 200, &renewed.to_string());
+    let r = Run::new(transport, Some(tokens(-1)));
+    assert_eq!(r.requests_to("/oauth2/v2.0/token").len(), 1, "one renewal for all the waiting requests");
+    let graph: Vec<_> = r.requests_to("graph.microsoft.com");
+    assert!(!graph.is_empty() && graph.iter().all(|q| q.headers.iter().any(|(_, v)| v == "Bearer access-2")));
+    assert!(r.saved.lock().unwrap().iter().any(|t| t.as_ref().is_some_and(|t| t.refresh_token.as_deref() == Some("refresh-2"))));
+    assert!(row(&r.view(), "c-group").is_some());
+}
+
+#[test]
+fn a_refused_renewal_asks_the_person_to_sign_in_again() {
+    let refused = json!({"error": "invalid_grant", "error_description": "AADSTS70008: expired\r\nTrace ID: 1"});
+    let transport = tenant().on(Method::Post, "/oauth2/v2.0/token", 400, &refused.to_string());
+    let r = Run::new(transport, Some(tokens(-1)));
+    assert!(r.view().notice.unwrap_or_default().contains("sign in again"));
+    assert!(r.saved.lock().unwrap().iter().any(Option::is_none), "the dead tokens are forgotten");
+    assert!(r.requests_to("graph.microsoft.com").is_empty());
+}
+
+#[test]
+fn throttling_waits_for_retry_after_then_tries_again() {
+    let transport = tenant().once(
+        Method::Get,
+        "/chats/c-group/messages",
+        Ok(Response::new(429, r#"{"error":{"code":"TooManyRequests","message":"slow"}}"#).with_header("Retry-After", "7")),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    let urls: Vec<String> = r.requests_to("/chats/c-group/messages").iter().map(|q| q.url.clone()).collect();
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(r.view().notice.is_none(), "a wait is not a failure");
+    r.clock.advance(Duration::seconds(3));
+    r.settle();
+    assert_eq!(r.requests_to("/chats/c-group/messages").len(), 1, "not before Retry-After");
+    r.clock.advance(Duration::seconds(5));
+    r.settle();
+    assert_eq!(r.requests_to("/chats/c-group/messages").len(), 2);
+    assert!(row(&r.view(), "c-group").is_some_and(|x| x.unread > 0));
+}
+
+#[test]
+fn a_permission_refusal_says_consent_may_be_needed() {
+    let transport =
+        tenant().once(Method::Get, "/me/joinedTeams", Ok(Response::new(403, r#"{"error":{"code":"Forbidden","message":"Missing scope"}}"#)));
+    let r = Run::new(transport, Some(tokens(60)));
+    let notice = r.view().notice.unwrap_or_default();
+    assert!(notice.contains("consent") && notice.contains("Missing scope"), "{notice}");
+}
+
+#[test]
+fn chats_mark_read_through_graph_and_channels_stay_on_this_device() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    let marks = r.requests_to("markChatReadForUser");
+    assert_eq!(marks.len(), 1);
+    assert!(marks[0].body_text().contains("tenant-1"));
+    r.run("nav.select", json!({"conversation": "t-1/ch-glaze"}));
+    assert_eq!(r.requests_to("markChatReadForUser").len(), 1);
+    assert!(r.view().notice.is_none(), "{:?}", r.view().notice);
+}
+
+#[test]
+fn reactions_go_to_the_reply_path_for_thread_replies() {
+    let transport = tenant().on(Method::Post, "/setReaction", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+    r.run("chat.react", json!({"conversation": "t-1/ch-gen", "message": "r1a", "emoji": "🎉", "on": true}));
+    let req = r.requests_to("/setReaction");
+    assert!(req.len() == 1 && req[0].url.contains("/messages/r1/replies/r1a/setReaction"), "{req:?}");
+    r.run("thread.open", json!({"message": "r1"}));
+    let thread = serde_json::to_string(&r.view().thread).unwrap();
+    assert!(thread.contains("🎉"), "the reply shows the reaction: {thread}");
+}
+
+#[test]
+fn without_network_nothing_is_sent_and_the_person_is_told() {
+    let deny = DenyNetwork::default();
+    let r = Run::with_network(tenant(), Some(tokens(60)), Box::new(deny));
+    assert!(r.seen.lock().unwrap().is_empty());
+    assert!(r.view().notice.unwrap_or_default().contains("network"));
+}
+
+#[test]
+fn signed_out_runs_say_how_to_sign_in() {
+    let r = Run::new(tenant(), None);
+    assert!(r.seen.lock().unwrap().is_empty());
+    assert!(r.view().notice.unwrap_or_default().contains("login"));
+}
+
+#[test]
+fn refreshing_reloads_an_opened_channel_and_keeps_what_was_read() {
+    let mut r = Run::new(tenant(), Some(tokens(60)));
+    r.run("sidebar.add", json!({"conversation": "t-1/ch-glaze"}));
+    assert!(row(&r.view(), "t-1/ch-glaze").is_some_and(|x| !x.unread_known), "an unopened channel's unread count is not known");
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+    assert!(row(&r.view(), "t-1/ch-gen").is_some_and(|x| x.selected));
+    let loads = r.requests_to("/channels/ch-gen/messages?$top").len();
+    assert!(row(&r.view(), "t-1/ch-gen").is_some_and(|x| x.unread_known && x.unread == 0));
+    r.run("app.sync", json!({}));
+    assert!(r.requests_to("/channels/ch-gen/messages?$top").len() > loads, "the opened channel loads again");
+    assert!(row(&r.view(), "t-1/ch-gen").is_some_and(|x| x.unread == 0), "what was read stays read");
+}
+
+#[test]
+fn a_send_without_a_clear_answer_is_not_posted_again() {
+    let transport = tenant().on(Method::Post, "/chats/c-group/messages", 504, r#"{"error":{"code":"GatewayTimeout","message":"late"}}"#);
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("chat.send", json!({"text": "Kiln is hot"}));
+    for _ in 0..5 {
+        r.clock.advance(Duration::seconds(130));
+        r.settle();
+    }
+    let posts = r.seen.lock().unwrap().iter().filter(|q| q.method == Method::Post && q.url.contains("/chats/c-group/messages")).count();
+    assert_eq!(posts, 1, "a 504 may hide a message that arrived");
+    let failed =
+        r.view().timeline.unwrap().rows.iter().any(|x| matches!(x, TimelineRow::Message(m) if m.body == "Kiln is hot" && m.failed.is_some()));
+    assert!(failed, "the person is told");
+}
+
+#[test]
+fn one_teams_channels_failing_leaves_the_rest_of_the_account() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(
+        Method::Get,
+        "/teams/t-1/channels?",
+        Ok(Response::new(404, r#"{"error":{"code":"NotFound","message":"No such team"}}"#)),
+    );
+    let r = Run::new(transport, Some(tokens(60)));
+    assert!(row(&r.view(), "c-group").is_some(), "chats still load");
+    let notice = r.view().notice.unwrap_or_default();
+    assert!(notice.contains("channels"), "{notice}");
+}
+
+fn pictures(view: &View) -> Vec<hallway_engine::ImageView> {
+    view.timeline
+        .iter()
+        .flat_map(|t| &t.rows)
+        .filter_map(|r| if let TimelineRow::Message(m) = r { Some(m.images.clone()) } else { None })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn a_picture_graph_hosts_is_fetched_with_the_token_and_shown_at_its_size() {
+    let mut png = Vec::new();
+    craft_png::write_8bit(&mut png, 8, 4, craft_png::Layout::Rgb, &[90; 8 * 4 * 3]).unwrap();
+    let hosted = "/chats/c-group/messages/g3/hostedContents/h1/$value";
+    // Ahead of the routes for the chat's messages, whose address this one starts with.
+    let picture = Response::new(200, png).with_header("Content-Type", "image/png");
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(Method::Get, hosted, Ok(picture));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    let shown = pictures(&r.view());
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].alt, "kiln shelf");
+    assert!(matches!(shown[0].state, hallway_engine::ImageState::Ready { pixels: [8, 4] }), "{:?}", shown[0].state);
+    let asked = r.requests_to(hosted);
+    assert_eq!(asked.len(), 1, "fetched once");
+    assert!(asked[0].url.starts_with("https://graph.microsoft.com/v1.0/chats/"));
+    assert!(asked[0].headers.iter().any(|(n, _)| n == "Authorization"));
+}
+
+#[test]
+fn profile_photos_are_asked_for_together_and_each_answer_lands_on_its_person() {
+    use base64::Engine as _;
+    use hallway_provider::{Provider as _, ProviderEvent, ProviderRequest};
+    let mut png = Vec::new();
+    craft_png::write_8bit(&mut png, 4, 4, craft_png::Layout::Rgb, &[90; 4 * 4 * 3]).unwrap();
+    let answer = json!({"responses": [
+        {"id": "1", "status": 404, "body": {"error": {"code": "ImageNotFound"}}},
+        {"id": "0", "status": 200, "headers": {"Content-Type": "image/png"}, "body": base64::engine::general_purpose::STANDARD.encode(&png)},
+        {"id": "2", "status": 404, "body": {"error": {"code": "ImageNotFound"}}}
+    ]});
+    let transport = tenant().on(Method::Post, "/$batch", 200, &answer.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    let before = r.requests_to("/$batch").len();
+    let ids: Vec<hallway_model::ImageId> =
+        ["u-p1", "u-p2", "u-p3"].iter().map(|u| hallway_model::ImageId::new(format!("users/{u}/photos/48x48/$value"))).collect();
+    let mut events = Vec::new();
+    for id in &ids {
+        events.extend(r.provider.handle(&ProviderRequest::LoadImage { id: id.clone() }));
+    }
+    events.extend(r.provider.poll());
+    let batches = r.requests_to("/$batch");
+    assert_eq!(batches.len(), before + 1, "one call for the three");
+    let body: serde_json::Value = serde_json::from_str(&batches[before].body_text()).unwrap();
+    let urls: Vec<&str> = body["requests"].as_array().unwrap().iter().map(|q| q["url"].as_str().unwrap()).collect();
+    assert_eq!(urls, ["/users/u-p1/photos/48x48/$value", "/users/u-p2/photos/48x48/$value", "/users/u-p3/photos/48x48/$value"]);
+    assert!(r.requests_to("/photos/48x48").is_empty(), "no call of its own for a photo");
+    // Answers come in any order: each lands on the photo its id names.
+    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Image { id, bytes, .. } if *id == ids[0] && *bytes == png)));
+    for id in &ids[1..] {
+        assert!(events.iter().any(|e| matches!(e, ProviderEvent::ImageFailed { id: failed, .. } if failed == id)), "{id:?} has none");
+    }
+}
+
+#[test]
+fn settings_kept_in_onedrive_are_fetched_where_graph_sends_them_without_the_token() {
+    let kept = json!({"version": 1, "sections": [{"id": "s1", "name": "Studio", "members": ["c-dm"]}], "starred": [], "collapsed": []});
+    let download = "https://contoso-my.sharepoint.com/personal/rosa/_layouts/15/download.aspx?UniqueId=abc&tempauth=xyz";
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/me/drive/special/approot:/settings.json:/content", Ok(Response::new(302, "").with_header("Location", download)))
+        .on(Method::Get, "contoso-my.sharepoint.com", 200, &kept.to_string());
+    let r = Run::new(transport, Some(tokens(60)));
+    assert!(r.view().sidebar.sections.iter().any(|s| s.title == "Studio"), "the kept settings apply: {:?}", r.view().notice);
+    let fetched = r.requests_to("contoso-my.sharepoint.com");
+    assert_eq!(fetched.len(), 1, "followed once");
+    assert!(!fetched[0].headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("Authorization")), "the token stays with Graph");
+}
+
+#[test]
+fn a_redirect_anywhere_but_a_microsoft_file_host_is_not_followed() {
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(
+            Method::Get,
+            "/me/drive/special/approot:/settings.json:/content",
+            Ok(Response::new(302, "").with_header("Location", "https://files.example/settings.json")),
+        )
+        .on(Method::Get, "files.example", 200, "{}");
+    let r = Run::new(transport, Some(tokens(60)));
+    assert!(r.requests_to("files.example").is_empty(), "nothing goes there");
+    assert!(r.view().notice.is_some_and(|n| n.contains("file host")), "and it says why");
+}
+
+#[test]
+fn a_picture_attached_as_a_file_shows_as_its_preview() {
+    let mut png = Vec::new();
+    craft_png::write_8bit(&mut png, 6, 4, craft_png::Layout::Rgb, &[120; 6 * 4 * 3]).unwrap();
+    let file = "https://contoso-my.sharepoint.com/personal/rosa/Documents/Microsoft%20Teams%20Chat%20Files/kiln.png";
+    let messages = json!({"value": [{"id": "d1", "createdDateTime": "2026-11-24T15:00:00Z", "messageType": "message",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": "<attachment id=\"a1\"></attachment>"},
+        "attachments": [{"id": "a1", "contentType": "reference", "contentUrl": file, "name": "kiln.png"}]}]});
+    let preview = "https://eastus1-mediap.svc.ms/transform/thumbnail?provider=spo&tempauth=xyz";
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/chats/c-dm/messages", Ok(Response::new(200, messages.to_string())))
+        .once(Method::Get, "/shares/u!", Ok(Response::new(302, "").with_header("Location", preview)))
+        .once(Method::Get, "mediap.svc.ms", Ok(Response::new(200, png.clone()).with_header("Content-Type", "image/png")));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    let shown = pictures(&r.view());
+    assert_eq!(shown.len(), 1, "the file is a picture too");
+    assert!(matches!(shown[0].state, hallway_engine::ImageState::Ready { pixels: [6, 4] }), "{:?}", shown[0].state);
+    assert_eq!(shown[0].alt, "kiln.png");
+    let asked = r.requests_to("/shares/u!");
+    assert!(asked[0].url.ends_with("/driveItem/thumbnails/0/large/content") && asked[0].headers.iter().any(|(n, _)| n == "Authorization"));
+    assert!(!r.requests_to("mediap.svc.ms")[0].headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("Authorization")));
+}
+
+#[test]
+fn a_picture_graph_refuses_says_why() {
+    let gone = Response::new(404, r#"{"error":{"code":"NotFound","message":"The picture was removed"}}"#);
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(Method::Get, "/hostedContents/h1/$value", Ok(gone));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    let shown = pictures(&r.view());
+    assert!(matches!(&shown[0].state, hallway_engine::ImageState::Failed { reason } if reason.contains("removed")), "{:?}", shown[0].state);
+}
+
+#[test]
+fn a_mention_and_formatting_go_out_the_way_graph_documents_them() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(
+        Method::Post,
+        "/chats/c-group/messages",
+        201,
+        &json!({"id": "g9", "messageType": "message", "createdDateTime": "2026-11-24T15:31:00Z",
+            "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": "ok"}})
+        .to_string(),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("chat.send", json!({"text": "@Bo Lindqvist the kiln is *hot*"}));
+    let sent = r.requests_to("/chats/c-group/messages").into_iter().find(|q| q.method == Method::Post).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&sent.body_text()).unwrap();
+    let html = body["body"]["content"].as_str().unwrap();
+    assert!(html.contains("<at id=\"0\">Bo Lindqvist</at>") && html.contains("<b>hot</b>"), "{html}");
+    assert_eq!(body["mentions"][0]["mentioned"]["user"]["id"], "u-bo");
+}
+
+#[test]
+fn a_shortened_first_name_mention_goes_out_with_first_name_text_and_full_user_identity() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(
+        Method::Post,
+        "/chats/c-group/messages",
+        201,
+        &json!({"id": "g10", "messageType": "message", "createdDateTime": "2026-11-24T15:32:00Z",
+            "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": "ok"}})
+        .to_string(),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("focus.set", json!({"pane": "composer"}));
+    for c in "@bo".chars() {
+        r.run("composer.insert", json!({"text": c.to_string()}));
+    }
+    r.run("composer.complete", json!({}));
+    // Backspace after `@Bo Lindqvist ` shortens to `@Bo ` while keeping Bo's user id.
+    r.run("composer.backspace", json!({}));
+    r.run("composer.insert", json!({"text": "check the kiln"}));
+    r.run("composer.send", json!({}));
+    let sent = r.requests_to("/chats/c-group/messages").into_iter().find(|q| q.method == Method::Post).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&sent.body_text()).unwrap();
+    let html = body["body"]["content"].as_str().unwrap();
+    assert_eq!(html, "<at id=\"0\">Bo</at> check the kiln");
+    assert_eq!(body["mentions"][0]["mentionText"], "Bo");
+    assert_eq!(body["mentions"][0]["mentioned"]["user"]["id"], "u-bo");
+    assert_eq!(body["mentions"][0]["mentioned"]["user"]["displayName"], "Bo Lindqvist");
+}
+
+#[test]
+fn channel_mentions_read_as_hash_slugs_and_send_as_notify_for_current_or_link_for_other() {
+    let channel_msg = json!({
+        "id": "ch-m1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:30:00Z",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+        "body": {"contentType": "html", "content": "<p><at id=\"0\">Glazes</at> check the kiln</p>"},
+        "mentions": [{
+            "id": 0,
+            "mentionText": "Glazes",
+            "mentioned": {"conversation": {"id": "ch-glaze", "displayName": "Glazes", "conversationIdentityType": "channel"}}
+        }]
+    });
+    let posted = json!({
+        "id": "ch-m2",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:35:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+        "body": {
+            "contentType": "html",
+            "content": "<p><at id=\"0\">Glazes</at> see <a href=\"https://teams.microsoft.com/l/channel/ch-gen/General?groupId=t-1\">Pottery Collective - General</a></p>"
+        },
+        "mentions": [{
+            "id": 0,
+            "mentionText": "Glazes",
+            "mentioned": {"conversation": {"id": "ch-glaze", "displayName": "Glazes", "conversationIdentityType": "channel"}}
+        }]
+    });
+    let transport = tenant()
+        .instead(Method::Get, "/channels/ch-glaze/messages?$top", 200, &json!({"value": [channel_msg]}).to_string())
+        .on(Method::Post, "/teams/t-1/channels/ch-glaze/messages", 201, &posted.to_string())
+        .on(Method::Patch, "/teams/t-1/channels/ch-glaze/messages/ch-m2", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-glaze"}));
+
+    // Incoming Graph channel mention renders as `#glazes` and highlights in full.
+    let row = r
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "ch-m1" => Some(*m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(row.body, "#glazes check the kiln");
+    assert!(row.mentions.contains(&"#glazes".to_string()));
+
+    // Sending `#glazes` (current channel) notifies via `mentioned.conversation`, while
+    // `#pottery-collective` (another channel) becomes a Teams-native HTML link (no `#` or slug).
+    r.run("focus.set", json!({"pane": "composer"}));
+    for c in "#gl".chars() {
+        r.run("composer.insert", json!({"text": c.to_string()}));
+    }
+    r.run("composer.complete", json!({}));
+    for c in "see #pot".chars() {
+        r.run("composer.insert", json!({"text": c.to_string()}));
+    }
+    r.run("composer.complete", json!({}));
+    r.run("composer.send", json!({}));
+
+    let sent = r.requests_to("/teams/t-1/channels/ch-glaze/messages").into_iter().find(|q| q.method == Method::Post).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&sent.body_text()).unwrap();
+    let html = body["body"]["content"].as_str().unwrap();
+    assert!(html.contains("<at id=\"0\">Glazes</at>"), "current channel notifies with native Teams name: {html}");
+    assert!(html.contains("<a href=\"https://teams.microsoft.com/l/channel/ch-gen/"), "other channel links: {html}");
+    assert!(html.contains(">Pottery Collective - General</a>"), "Teams receives native link label without # or slug: {html}");
+    assert!(!html.contains("#pottery-collective") && !html.contains("#glazes"), "local #slug stays out of Teams HTML: {html}");
+    assert_eq!(body["mentions"].as_array().unwrap().len(), 1, "only current channel is in mentions");
+    assert_eq!(body["mentions"][0]["mentioned"]["conversation"]["id"], "ch-glaze");
+    assert_eq!(body["mentions"][0]["mentioned"]["conversation"]["conversationIdentityType"], "channel");
+
+    // Back inside hallway, the echoed message still renders `#glazes` and `#pottery-collective`.
+    let sent_row = r
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "ch-m2" => Some(*m),
+            _ => None,
+        })
+        .unwrap();
+    let runs = hallway_engine::markup::inline(&sent_row.body, &sent_row.mentions);
+    assert!(runs.iter().any(|run| run.mention && run.link.is_none() && run.text == "#glazes"), "{runs:?}");
+    assert!(runs.iter().any(|run| run.mention && run.link.is_some() && run.text == "#pottery-collective"), "{runs:?}");
+
+    // Editing a message with `#glazes` and `#pottery-collective` sends native Teams HTML in PATCH
+    // and keeps `#slug` rendering locally after the 204 response.
+    r.run("chat.edit", json!({"message": "ch-m2"}));
+    r.run("composer.setText", json!({"text": "updated #glazes see #pottery-collective"}));
+    r.run("composer.send", json!({}));
+    let edited = r.requests_to("/teams/t-1/channels/ch-glaze/messages/ch-m2").into_iter().find(|q| q.method == Method::Patch).unwrap();
+    let edit_body: serde_json::Value = serde_json::from_str(&edited.body_text()).unwrap();
+    let edit_html = edit_body["body"]["content"].as_str().unwrap();
+    assert!(edit_html.contains("<at id=\"0\">Glazes</at>"), "{edit_body}");
+    assert!(edit_html.contains(">Pottery Collective - General</a>"), "{edit_body}");
+    assert!(!edit_html.contains('#'), "PATCH HTML stays Teams-native: {edit_html}");
+    assert_eq!(edit_body["mentions"][0]["mentioned"]["conversation"]["id"], "ch-glaze");
+    let edited_row = r
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "ch-m2" => Some(*m),
+            _ => None,
+        })
+        .unwrap();
+    let edited_runs = hallway_engine::markup::inline(&edited_row.body, &edited_row.mentions);
+    assert!(edited_runs.iter().any(|run| run.mention && run.link.is_none() && run.text == "#glazes"), "{edited_runs:?}");
+    assert!(edited_runs.iter().any(|run| run.mention && run.link.is_some() && run.text == "#pottery-collective"), "{edited_runs:?}");
+}
+
+fn uploaded(name: &str) -> String {
+    json!({"id": "item-1", "name": name, "webUrl": format!("https://contoso-my.example/personal/rosa/Documents/{name}"), "eTag": "\"{5A2D9C3E-1111-2222-3333-444455556666},1\""}).to_string()
+}
+
+#[test]
+fn a_file_shared_in_a_chat_is_uploaded_shared_with_the_members_and_attached() {
+    use base64::Engine as _;
+    let posted = json!({"id": "g10", "messageType": "message", "createdDateTime": "2026-11-24T15:32:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": "glaze"}})
+    .to_string();
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Put, "Microsoft%20Teams%20Chat%20Files/glaze.txt:/content", 201, &uploaded("glaze.txt"))
+        .on(Method::Post, "/me/drive/items/item-1/invite", 200, r#"{"value":[]}"#)
+        .on(Method::Post, "/chats/c-group/messages", 201, &posted);
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("chat.sendFile", json!({"name": "glaze.txt", "data": base64::engine::general_purpose::STANDARD.encode(b"cone 6"), "text": "glaze"}));
+    let put = r.requests_to(":/content").pop().expect("uploaded");
+    assert_eq!(put.body.as_deref(), Some(&b"cone 6"[..]));
+    let invite = r.requests_to("/invite").pop().expect("shared with the chat");
+    let invite: serde_json::Value = serde_json::from_str(&invite.body_text()).unwrap();
+    let ids: Vec<&str> = invite["recipients"].as_array().unwrap().iter().filter_map(|x| x["objectId"].as_str()).collect();
+    assert!(ids.contains(&"u-bo") && ids.contains(&"u-ama") && !ids.contains(&ME), "{ids:?}");
+    let post = r.requests_to("/chats/c-group/messages").into_iter().rfind(|q| q.method == Method::Post).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&post.body_text()).unwrap();
+    assert_eq!(body["attachments"][0]["contentType"], "reference");
+    assert_eq!(body["attachments"][0]["id"], "5A2D9C3E-1111-2222-3333-444455556666");
+    assert!(body["body"]["content"].as_str().unwrap().contains("<attachment id=\"5A2D9C3E-1111-2222-3333-444455556666\">"));
+}
+
+#[test]
+fn a_file_shared_in_a_channel_goes_to_its_files_folder() {
+    use base64::Engine as _;
+    let posted = json!({"id": "r9", "messageType": "message", "createdDateTime": "2026-11-24T15:32:00Z",
+        "from": {"user": {"id": ME, "displayName": "Rosa Quill"}}, "body": {"contentType": "html", "content": ""}})
+    .to_string();
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Get, "/channels/ch-glaze/filesFolder", 200, &json!({"id": "folder-9", "parentReference": {"driveId": "drive-7"}}).to_string())
+        .on(Method::Put, "/drives/drive-7/items/folder-9:/kiln.png:/content", 201, &uploaded("kiln.png"))
+        .on(Method::Post, "/channels/ch-glaze/messages", 201, &posted);
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-glaze"}));
+    r.run("chat.sendFile", json!({"name": "kiln.png", "data": base64::engine::general_purpose::STANDARD.encode(b"png")}));
+    assert_eq!(r.requests_to("/drives/drive-7/items/folder-9:/kiln.png:/content").len(), 1);
+    assert!(r.requests_to("/invite").is_empty(), "a channel's members already see its files");
+    assert!(r.requests_to("/channels/ch-glaze/messages").iter().any(|q| q.method == Method::Post && q.body_text().contains("reference")));
+}
+
+#[test]
+fn search_asks_microsoft_search_and_reads_its_hits_as_messages() {
+    let answer = json!({"value": [{"hitsContainers": [{"hits": [{"hitId": "h1", "summary": "Firing moved to <c0>Thursday</c0>",
+        "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "g3", "createdDateTime": "2026-11-24T15:00:00Z", "chatId": "c-group",
+            "from": {"emailAddress": {"name": "Ama Serwaa", "address": "ama@contoso.example"}}}}]}]}]});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/search/query", 200, &answer.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("search.open", json!({"query": "thursday from:@Ama"}));
+    let asked = r.requests_to("/search/query").pop().expect("searched");
+    let body: serde_json::Value = serde_json::from_str(&asked.body_text()).unwrap();
+    assert_eq!(body["requests"][0]["entityTypes"][0], "chatMessage");
+    assert_eq!(body["requests"][0]["query"]["queryString"], r#"thursday from:"ama""#);
+    let sv = r.view().search.unwrap();
+    let hit = sv.results.iter().find(|x| x.message.as_str() == "g3").expect("the hit is listed");
+    assert_eq!(hit.author, "Ama Serwaa");
+    assert!(hit.text.contains("Thursday") && !hit.text.contains("c0"));
+}
+
+#[test]
+fn availability_and_status_go_to_the_presence_endpoints() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/me/presence/setUserPreferredPresence", 200, "").on(
+        Method::Post,
+        "/me/presence/setStatusMessage",
+        200,
+        "",
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("presence.set", json!({"availability": "busy", "minutes": 30}));
+    r.run("status.set", json!({"text": "At the kiln", "minutes": 90}));
+    let p: serde_json::Value = serde_json::from_str(&r.requests_to("setUserPreferredPresence")[0].body_text()).unwrap();
+    assert_eq!((p["availability"].as_str(), p["expirationDuration"].as_str()), (Some("Busy"), Some("PT30M")));
+    let s: serde_json::Value = serde_json::from_str(&r.requests_to("setStatusMessage")[0].body_text()).unwrap();
+    assert_eq!(s["statusMessage"]["message"]["content"], "At the kiln");
+    assert!(s["statusMessage"]["expiryDateTime"]["dateTime"].is_string());
+    let v = r.view();
+    assert_eq!(v.my_presence.as_deref(), Some("Busy"));
+    assert_eq!(v.my_status.as_deref(), Some("At the kiln"));
+}
+
+#[test]
+fn marking_a_chat_unread_from_a_message_reads_it_up_to_just_before() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "markChatUnreadForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("chat.markUnread", json!({"message": "g3"}));
+    let sent: serde_json::Value = serde_json::from_str(&r.requests_to("/chats/c-group/markChatUnreadForUser")[0].body_text()).unwrap();
+    assert_eq!(sent["user"]["id"], ME);
+    let until = sent["lastMessageReadDateTime"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).expect("a time");
+    let g3 = chrono::DateTime::parse_from_rfc3339("2026-11-24T15:00:00Z").unwrap();
+    assert!(until < g3 && g3 - until < chrono::Duration::seconds(1), "read up to just before it: {until}");
+}
+
+#[test]
+fn a_reminder_becomes_a_task_with_a_reminder_in_the_default_list() {
+    let lists = json!({"value": [{"id": "list-other", "wellknownListName": "none"}, {"id": "list-tasks", "wellknownListName": "defaultList"}]});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Get, "/me/todo/lists", 200, &lists.to_string()).on(
+        Method::Post,
+        "/me/todo/lists/list-tasks/tasks",
+        201,
+        r#"{"id":"t1"}"#,
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("reminder.create", json!({"text": "Unload the kiln", "at": "2026-11-24T18:00:00Z"}));
+    let task: serde_json::Value = serde_json::from_str(&r.requests_to("/tasks")[0].body_text()).unwrap();
+    assert_eq!(task["title"], "Unload the kiln");
+    assert_eq!(task["isReminderOn"], true);
+    assert_eq!(task["reminderDateTime"]["dateTime"], "2026-11-24T18:00:00");
+    assert!(r.view().notice.is_some_and(|n| n.contains("Unload the kiln")));
+}
+
+#[test]
+fn the_sidebar_is_kept_in_the_apps_own_onedrive_folder() {
+    let kept = json!({"version": 1, "sections": [{"id": "s1", "name": "Studio", "members": ["c-dm"]}], "starred": ["t-1/ch-gen"], "collapsed": []});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").once(
+        Method::Get,
+        "/me/drive/special/approot:/settings.json:/content",
+        Ok(Response::new(200, kept.to_string())),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    assert!(r.view().sidebar.sections.iter().any(|s| s.title == "Studio"), "kept settings apply at start");
+    r.run("sidebar.star", json!({"conversation": "c-group"}));
+    // The last save: the first start also saves when threads began to be followed.
+    let put = r.requests_to("approot:/settings.json:/content").into_iter().rfind(|q| q.method == Method::Put).expect("saved after a change");
+    let saved: serde_json::Value = serde_json::from_str(&put.body_text()).unwrap();
+    assert!(saved["starred"].as_array().unwrap().iter().any(|s| s == "c-group"));
+    assert_eq!(saved["sections"][0]["name"], "Studio", "what was kept stays");
+}
+
+#[test]
+fn a_meeting_is_made_through_online_meetings_and_its_link_offered() {
+    let made = json!({"id": "om1", "joinWebUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"});
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/me/onlineMeetings", 201, &made.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    r.run("meeting.create", json!({"subject": "Glaze test"}));
+    let body: serde_json::Value = serde_json::from_str(&r.requests_to("/me/onlineMeetings")[0].body_text()).unwrap();
+    assert_eq!(body["subject"], "Glaze test");
+    assert!(body["startDateTime"].as_str().is_some_and(|s| s.starts_with("2026-11-24T15:30")));
+    assert!(r.view().composer.unwrap().draft.contains("meetup-join"));
+    assert_eq!(r.session.take_opened().len(), 1);
+}
+
+#[test]
+fn availability_of_the_people_on_screen_is_checked_again_every_minute() {
+    let mut r = Run::new(tenant(), Some(tokens(60)));
+    assert_eq!(row(&r.view(), "c-dm").and_then(|x| x.presence), Some(hallway_engine::Presence::Busy), "Bo shows as Graph says");
+    let asked = r.requests_to("getPresencesByUserId").len();
+    let body = r.requests_to("getPresencesByUserId").last().unwrap().body_text();
+    assert!(body.contains("u-bo") && body.contains("u-ama"), "the people in the sidebar's chats: {body}");
+    r.clock.advance(Duration::seconds(30));
+    r.settle();
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), asked, "not before a minute");
+    r.clock.advance(Duration::seconds(31));
+    r.settle();
+    assert_eq!(r.requests_to("getPresencesByUserId").len(), asked + 1);
+}
+
+#[test]
+fn the_organisations_own_emoji_show_by_name_and_picture_and_are_not_reacted_with() {
+    let mut png = Vec::new();
+    craft_png::write_8bit(&mut png, 4, 4, craft_png::Layout::Rgb, &[200; 4 * 4 * 3]).unwrap();
+    let parrot = "https://graph.microsoft.com/v1.0/chats/c-group/messages/g3/hostedContents/e1/$value";
+    let custom = |user: &str, name: &str, url: &str| json!({"reactionType": "custom", "displayName": name, "reactionContentUrl": url, "user": {"user": {"id": user}}});
+    let messages = json!({"value": [
+        {"id": "g3", "messageType": "message", "createdDateTime": "2026-11-24T15:00:00Z",
+         "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}},
+         "body": {"contentType": "text", "content": "Kiln is fixed"},
+         "reactions": [
+            {"reactionType": "like", "user": {"user": {"id": "u-bo"}}},
+            custom("u-bo", "party parrot", parrot),
+            custom(ME, "party parrot", parrot),
+            custom("u-ama", "elsewhere", "https://example.test/emoji.png")
+         ]}
+    ]});
+    let picture = Response::new(200, png).with_header("Content-Type", "image/png");
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .instead(Method::Get, "/chats/c-group/messages?", 200, &messages.to_string())
+        .once(Method::Get, "/chats/c-group/messages/g3/hostedContents/e1/$value", Ok(picture));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-group"}));
+    let view = r.view();
+    let m = view
+        .timeline
+        .iter()
+        .flat_map(|t| &t.rows)
+        .find_map(|row| match row {
+            TimelineRow::Message(m) if m.id.as_str() == "g3" => Some(m.clone()),
+            _ => None,
+        })
+        .expect("the message");
+    let party = m.reactions.iter().find(|x| x.emoji == ":party_parrot:").unwrap_or_else(|| panic!("by its name: {} {:?}", m.body, m.reactions));
+    assert!(party.custom && party.count == 2 && party.mine, "one reaction, two people: {party:?}");
+    assert!(party.picture.is_some(), "with its picture, fetched from Microsoft Graph");
+    let away = m.reactions.iter().find(|x| x.emoji == ":elsewhere:").expect("one whose picture is elsewhere still shows");
+    assert!(away.picture.is_none(), "a picture outside Microsoft Graph isn't fetched");
+    assert!(m.reactions.iter().any(|x| x.emoji == "👍" && !x.custom), "standard ones as before");
+    let err = r.session.execute("chat.react", &json!({"message": "g3", "emoji": ":party_parrot:"})).expect_err("can't be taken back here");
+    assert!(err.to_string().contains("standard emoji"), "{err}");
+}
+
+#[test]
+fn pasted_sharepoint_links_resolve_metadata_and_thumbnails_and_enrich_file_sizes() {
+    let mut png = Vec::new();
+    craft_png::write_8bit(&mut png, 8, 10, craft_png::Layout::Rgb, &[140; 8 * 10 * 3]).unwrap();
+    let doc_link = "https://contoso.sharepoint.com/:b:/s/eng/EeX8a";
+    let attached = "https://contoso-my.sharepoint.com/personal/rosa/Documents/spec.pdf";
+    let messages = json!({"value": [
+        {"id": "p1", "createdDateTime": "2026-11-24T15:00:00Z", "messageType": "message",
+         "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+         "body": {"contentType": "html", "content": format!("<p>Read <a href=\"{doc_link}\">this doc</a></p>")},
+         "attachments": [{"id": "a1", "contentType": "reference", "contentUrl": attached, "name": "spec.pdf"}]}
+    ]});
+    let doc_item = json!({
+        "id": "i1",
+        "name": "Architecture Plan.pdf",
+        "size": 1_572_864,
+        "lastModifiedBy": {"user": {"displayName": "Ada Lovelace"}},
+        "thumbnails": [{"large": {"width": 612, "height": 792}}]
+    });
+    let file_item = json!({
+        "id": "i2",
+        "name": "spec.pdf",
+        "size": 430_080,
+        "thumbnails": []
+    });
+    let thumb_redirect = "https://eastus1-mediap.svc.ms/transform/thumbnail?tempauth=ok";
+    let redirect = Response::new(302, "").with_header("Location", thumb_redirect);
+    let image = Response::new(200, png).with_header("Content-Type", "image/png");
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/chats/c-dm/messages", Ok(Response::new(200, messages.to_string())))
+        .on(Method::Get, "driveItem?$select=", 200, &doc_item.to_string())
+        .once(Method::Get, "/driveItem/thumbnails/0/large/content", Ok(redirect.clone()))
+        .once(Method::Get, "/driveItem/thumbnails/0/large/content", Ok(redirect))
+        .once(Method::Get, "mediap.svc.ms", Ok(image.clone()))
+        .once(Method::Get, "mediap.svc.ms", Ok(image));
+    let _ = file_item;
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    let m = r
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            TimelineRow::Message(m) if m.id.as_str() == "p1" => Some(m),
+            _ => None,
+        })
+        .expect("the message");
+    assert_eq!(m.previews.len(), 1, "pasted SharePoint link resolves a preview card: {:?}", m.previews);
+    let lp = &m.previews[0];
+    assert_eq!(lp.title, "Architecture Plan.pdf");
+    assert_eq!(lp.site.as_deref(), Some("SharePoint"));
+    assert!(lp.subtitle.as_deref().is_some_and(|s| s.contains("1.5 MB") && s.contains("Ada Lovelace")), "{:?}", lp.subtitle);
+    assert!(
+        lp.image.as_ref().is_some_and(|i| matches!(i.state, hallway_engine::ImageState::Ready { pixels: [8, 10] })),
+        "preview thumbnail fetched through Graph: {:?}",
+        lp.image
+    );
+    assert!(
+        m.attachments.iter().any(|a| matches!(a, hallway_model::Attachment::File { name, size: Some(1_572_864), .. } if name == "spec.pdf")),
+        "file attachment size enriched from driveItem: {:?}",
+        m.attachments
+    );
+}
+
+#[test]
+fn teams_message_deep_links_resolve_inline_message_previews() {
+    let deep = "https://teams.microsoft.com/l/message/19%3Achan%40thread.tacv2/m-target?tenantId=t1&groupId=team-1";
+    let messages = json!({"value": [
+        {"id": "p2", "createdDateTime": "2026-11-24T15:00:00Z", "messageType": "message",
+         "from": {"user": {"id": ME, "displayName": "Rosa Quill"}},
+         "body": {"contentType": "html", "content": format!("<p>See <a href=\"{deep}\">earlier note</a></p>")}}
+    ]});
+    let target = json!({
+        "id": "m-target",
+        "messageType": "message",
+        "subject": "Deploy checklist",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Chen"}},
+        "body": {"contentType": "html", "content": "<p>All <b>green</b> on staging.</p>"}
+    });
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/chats/c-dm/messages", Ok(Response::new(200, messages.to_string())))
+        .once(Method::Get, "/teams/team-1/channels/19:chan@thread.tacv2/messages/m-target", Ok(Response::new(200, target.to_string())));
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    let m = r
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            TimelineRow::Message(m) if m.id.as_str() == "p2" => Some(m),
+            _ => None,
+        })
+        .expect("the message");
+    assert_eq!(m.previews.len(), 1, "Teams message link resolved: {:?}", m.previews);
+    assert_eq!(m.previews[0].title, "Bo Chen: Deploy checklist");
+    assert_eq!(m.previews[0].subtitle.as_deref(), Some("All green on staging."));
+    assert_eq!(m.previews[0].site.as_deref(), Some("Teams message"));
+}
+
+#[test]
+fn chat_hide_posts_hide_for_user_to_graph() {
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/chats/c-dm/hideForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    r.run("chat.hide", json!({"conversation": "c-dm"}));
+    let req = r.requests_to("/chats/c-dm/hideForUser").into_iter().find(|q| q.method == Method::Post).expect("POST hideForUser");
+    let body: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
+    assert_eq!(body["user"]["id"], ME);
+    assert_eq!(body["user"]["tenantId"], "tenant-1");
+}
+
+#[test]
+fn profile_card_and_pinned_messages_load_from_graph() {
+    let profile = json!({
+        "id": "u-bo",
+        "displayName": "Bo Lindqvist",
+        "jobTitle": "Kiln Engineer",
+        "department": "Ceramics",
+        "officeLocation": "Studio 4",
+        "mail": "bo@pottery.example"
+    });
+    let pinned = json!({
+        "value": [{
+            "id": "pin-1",
+            "message": {
+                "id": "m-pinned",
+                "messageType": "message",
+                "createdDateTime": "2026-11-24T12:00:00Z",
+                "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+                "body": {"contentType": "html", "content": "<p>Glaze recipe v3</p>"}
+            }
+        }]
+    });
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Get, "/users/u-bo?$select=", 200, &profile.to_string()).on(
+        Method::Get,
+        "/chats/c-dm/pinnedMessages?$expand=message",
+        200,
+        &pinned.to_string(),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+
+    // Pinned messages load automatically when a chat opens.
+    assert_eq!(r.view().timeline.unwrap().pinned_count, 1);
+    r.run("pinned.open", json!({}));
+    let pv = r.view().pinned.expect("pinned view");
+    assert_eq!(pv.items.len(), 1);
+    assert_eq!(pv.items[0].body, "Glaze recipe v3");
+    r.run("pinned.close", json!({}));
+
+    // Opening Bo's profile fetches extended Graph directory fields.
+    r.run("profile.open", json!({"person": "u-bo"}));
+    let prof = r.view().profile.expect("profile view");
+    assert_eq!(prof.name, "Bo Lindqvist");
+    assert_eq!(prof.job_title.as_deref(), Some("Kiln Engineer"));
+    assert_eq!(prof.department.as_deref(), Some("Ceramics"));
+    assert_eq!(prof.office_location.as_deref(), Some("Studio 4"));
+    assert_eq!(prof.email.as_deref(), Some("bo@pottery.example"));
+}
+
+#[test]
+fn graph_presence_reads_status_messages_and_activity_and_sends_native_utf8_status() {
+    let presences = json!({
+        "value": [
+            {
+                "id": ME,
+                "availability": "Available",
+                "activity": "Available",
+                "statusMessage": {
+                    "message": {"content": "🏡 Working from studio", "contentType": "text"},
+                    "expiryDateTime": {"dateTime": "2026-11-24T23:59:00", "timeZone": "UTC"}
+                }
+            },
+            {
+                "id": "u-bo",
+                "availability": "Busy",
+                "activity": "InAMeeting",
+                "statusMessage": {
+                    "message": {"content": "<p>🎧 Mixing glazes</p>", "contentType": "html"},
+                    "expiryDateTime": {"dateTime": "9999-12-30T23:59:59", "timeZone": "UTC"}
+                }
+            }
+        ]
+    });
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .instead(Method::Post, "/communications/getPresencesByUserId", 200, &presences.to_string())
+        .on(Method::Post, "/me/presence/setUserPreferredPresence", 200, "")
+        .on(Method::Post, "/me/presence/clearUserPreferredPresence", 200, "")
+        .on(Method::Post, "/me/presence/setStatusMessage", 200, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    let v = r.view();
+    // My existing status from Teams was read on startup.
+    assert_eq!(v.my_status.as_deref(), Some("🏡 Working from studio"));
+    assert_eq!(v.my_status_emoji.as_deref(), Some("🏡"));
+    assert!(v.my_status_until.is_some());
+
+    // Bo's HTML status was cleaned, emoji extracted for sidebar & authors, year-9999 expiry ignored.
+    let bo_row = row(&v, "c-dm").expect("Bo DM row");
+    assert_eq!(bo_row.status_emoji.as_deref(), Some("🎧"));
+    assert_eq!(bo_row.status_text.as_deref(), Some("🎧 Mixing glazes"));
+
+    // DM header shows both Graph activity and cleaned status.
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    let tl = r.view().timeline.expect("DM timeline");
+    assert_eq!(tl.subtitle.as_deref(), Some("In a meeting · 🎧 Mixing glazes"));
+
+    // Message authors carry their status emoji badge in timelines too (Bo posted in General).
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+    let ch_tl = r.view().timeline.expect("channel timeline");
+    assert!(
+        ch_tl
+            .rows
+            .iter()
+            .any(|row| matches!(row, hallway_engine::TimelineRow::Message(m) if m.author == "Bo Lindqvist" && m.author_status_emoji.as_deref() == Some("🎧"))),
+        "author line carries Bo's status emoji badge"
+    );
+
+    // Applying a paired preset sends clean UTF-8 to setStatusMessage AND BeRightBack to setUserPreferredPresence.
+    r.run("status.open", json!({}));
+    r.run("status.usePreset", json!({"id": "builtin-coffee"}));
+    r.run("status.apply", json!({}));
+    let sent_status: serde_json::Value = serde_json::from_str(&r.requests_to("setStatusMessage")[0].body_text()).unwrap();
+    assert_eq!(sent_status["statusMessage"]["message"]["content"], "☕ Coffee break");
+    assert_eq!(sent_status["statusMessage"]["message"]["contentType"], "text");
+    let sent_pres: serde_json::Value = serde_json::from_str(&r.requests_to("setUserPreferredPresence")[0].body_text()).unwrap();
+    assert_eq!(sent_pres["availability"], "BeRightBack");
+    assert_eq!(sent_pres["activity"], "BeRightBack");
+    assert_eq!(sent_pres["expirationDuration"], "PT30M");
+
+    // Clearing status clears both statusMessage and user preferred presence (back to automatic).
+    r.run("status.clear", json!({}));
+    assert_eq!(r.requests_to("clearUserPreferredPresence").len(), 1);
+    let cleared: serde_json::Value = serde_json::from_str(&r.requests_to("setStatusMessage")[1].body_text()).unwrap();
+    assert_eq!(cleared["statusMessage"]["message"]["content"], "");
+}
+
+#[test]
+fn open_channel_watches_presence_for_its_message_authors() {
+    let ch_msgs = json!({"value": [{
+        "id": "cm-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T14:00:00Z",
+        "from": {"user": {"id": "u-chan-only", "displayName": "Tessa Kiln"}},
+        "body": {"contentType": "html", "content": "<p>Glaze test ready.</p>"},
+        "replies": []
+    }]});
+    let presences = json!({"value": [
+        {
+            "id": "u-chan-only",
+            "availability": "DoNotDisturb",
+            "activity": "Focusing",
+            "statusMessage": {"message": {"content": "🎯 Deep work", "contentType": "text"}}
+        }
+    ]});
+    let transport = tenant().instead(Method::Get, "/channels/ch-glaze/messages?$top", 200, &ch_msgs.to_string()).instead(
+        Method::Post,
+        "/communications/getPresencesByUserId",
+        200,
+        &presences.to_string(),
+    );
+    let mut r = Run::new(transport, Some(tokens(60)));
+    // Before opening Glazes, its author is not watched.
+    let before_bodies: String = r.requests_to("getPresencesByUserId").iter().map(hallway_http::Request::body_text).collect();
+    assert!(!before_bodies.contains("u-chan-only"));
+
+    // Opening the channel polls presence for its loaded authors and surfaces their status emoji.
+    r.run("nav.select", json!({"conversation": "t-1/ch-glaze"}));
+    let after_bodies: String = r.requests_to("getPresencesByUserId").iter().map(hallway_http::Request::body_text).collect();
+    assert!(after_bodies.contains("u-chan-only"), "open channel author watched: {after_bodies}");
+    let tl = r.view().timeline.expect("channel timeline");
+    assert!(
+        tl.rows.iter().any(
+            |row| matches!(row, hallway_engine::TimelineRow::Message(m) if m.author == "Tessa Kiln" && m.author_status_emoji.as_deref() == Some("🎯"))
+        ),
+        "channel author gets status emoji badge"
+    );
+
+    // Switching away stops watching closed-channel authors on the next poll.
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    r.clock.advance(Duration::seconds(61));
+    r.settle();
+    let latest = r.requests_to("getPresencesByUserId").last().unwrap().body_text();
+    assert!(!latest.contains("u-chan-only"), "closed channel author is no longer watched: {latest}");
+}

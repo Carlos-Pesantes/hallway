@@ -1,0 +1,20 @@
+[package]
+name = "hallway-fixtures"
+description = "Synthetic scenarios (personas), their loader, and the fixture provider behaviour tests and headless runs use. No network."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-png = { workspace = true }
+hallway-model = { workspace = true }
+hallway-provider = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+

@@ -1,0 +1,338 @@
+//! The desktop front-end. [`ChatApp`] draws [`hallway_engine::View`] with egui and turns
+//! keys and clicks into commands; every decision (order, wording, what is unread) is the
+//! engine's, exactly as in the terminal. Keys go through the shared keymap
+//! (`hallway_automation::keys`), so a shortcut works the same in both front-ends and over
+//! the control channel.
+//!
+//! Panels change nothing themselves: a click becomes a command run through the session
+//! (AGENTS.md rule 14). The focused pane holds egui's focus, so screen readers follow it.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+mod draw;
+pub mod fonts;
+mod keys;
+mod markup;
+mod theme;
+
+use base64::Engine;
+use hallway_automation::keys::{KeyEvent, press};
+use hallway_automation::{Host, dispatch};
+use hallway_engine::Focus;
+use serde_json::{Value, json};
+
+pub use draw::{Actions, draw};
+pub use keys::key_of;
+pub use theme::{Theme, contrast};
+
+/// The app: a host, and how it looks.
+pub struct ChatApp {
+    pub host: Host,
+    pub dark: bool,
+    /// The theme egui's own widgets were last given.
+    applied: Option<&'static str>,
+    /// Set when a key asked to quit.
+    pub quit: bool,
+    /// Pictures uploaded to the GPU, by image id.
+    /// Uploaded pictures, by id, with which picture each is (a photo asked for again comes
+    /// back as a new one, uploaded again).
+    textures: std::collections::HashMap<String, (usize, egui::TextureHandle)>,
+    /// Files dropped on a browser window, waiting to be read.
+    #[cfg(target_arch = "wasm32")]
+    dropped: Vec<egui::DroppedFileHandle>,
+    /// Whether the window had focus and showed, as last told to the engine (`app.window`).
+    window: Option<(bool, bool)>,
+    /// Where notifications show (`set_notifier`); none until the app says.
+    notifier: Option<Box<dyn hallway_notify::Notifier>>,
+    /// Whether the last notification showed, so a change is said once.
+    delivered: Option<bool>,
+    /// The window's own title, and the badge last put in front of it.
+    pub title: String,
+    badge: Option<usize>,
+}
+
+impl ChatApp {
+    pub fn new(host: Host) -> Self {
+        Self {
+            host,
+            dark: false,
+            applied: None,
+            quit: false,
+            textures: std::collections::HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            dropped: Vec::new(),
+            window: None,
+            notifier: None,
+            delivered: None,
+            title: "Hallway".into(),
+            badge: None,
+        }
+    }
+
+    /// The colours: the theme the person chose, or ours, light or dark as `dark` says (the
+    /// system's preference or `--dark`).
+    pub fn theme(&self) -> Theme {
+        Theme::from_palette(self.host.session.appearance().palette(self.dark))
+    }
+
+    /// Input and the provider, before drawing.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        let id = self.host.session.appearance().palette(self.dark).id;
+        if self.applied != Some(id) {
+            self.theme().apply(ctx);
+            self.applied = Some(id);
+        }
+        // Files dropped on the window are shared in the open conversation (or thread). A desktop
+        // window gives the path; a browser reads files only asynchronously, so the web app reads
+        // them (`take_dropped`) and hands the bytes back (`share_bytes`).
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for f in dropped {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let params = hallway_automation::file_params(f.path());
+                self.share(params);
+            }
+            #[cfg(target_arch = "wasm32")]
+            self.dropped.push(f);
+        }
+        // Away from the window, messages wait unread and checks for new ones slow down.
+        let window = ctx.input(|i| (i.focused, !i.viewport().minimized.unwrap_or(false)));
+        if self.window != Some(window) {
+            self.window = Some(window);
+            let _ = self.host.execute("app.window", &json!({"focused": window.0, "visible": window.1}));
+        }
+        let events = ctx.input(|i| i.events.clone());
+        for e in events {
+            match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    if let Some(k) = key_of(key, modifiers)
+                        && press(&mut self.host, k) == Ok(true)
+                    {
+                        self.quit = true;
+                    }
+                }
+                egui::Event::Text(t) => {
+                    for c in t.chars() {
+                        let _ = press(&mut self.host, KeyEvent::char(c));
+                    }
+                }
+                egui::Event::Paste(t) => self.paste(&t),
+                _ => {}
+            }
+        }
+        self.host.settle();
+        for url in self.host.session.take_opened() {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        for text in self.host.session.take_copied() {
+            ctx.copy_text(text);
+        }
+        self.deliver(ctx);
+    }
+
+    /// Show notifications here: the desktop's or the browser's, or why there are none.
+    pub fn set_notifier(&mut self, notifier: Result<Box<dyn hallway_notify::Notifier>, String>) {
+        let delivery = notifier.as_ref().map(|n| n.name()).map_err(Clone::clone);
+        self.host.session.set_notification_delivery(delivery);
+        self.notifier = notifier.ok();
+    }
+
+    /// Hand the engine's notifications to the notifier, open what the person clicked, and keep
+    /// the unread badge in the window title.
+    fn deliver(&mut self, ctx: &egui::Context) {
+        let waiting = self.host.session.take_notifications();
+        if let Some(n) = self.notifier.as_mut() {
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::PointerButton { .. }))) {
+                n.on_input();
+            }
+            for w in waiting {
+                let note = hallway_notify::Note { key: w.conversation.to_string(), title: w.title, body: w.body, sound: w.sound };
+                let outcome = n.show(&note);
+                if self.delivered != Some(outcome.is_ok()) {
+                    self.delivered = Some(outcome.is_ok());
+                    self.host.session.set_notification_delivery(outcome.map(|()| n.name()));
+                }
+            }
+            for conversation in n.clicked() {
+                let _ = self.host.execute("nav.select", &json!({"conversation": conversation}));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        let badge = self.host.session.view().badge;
+        if self.badge != Some(badge) {
+            self.badge = Some(badge);
+            let title = if badge > 0 { format!("({badge}) {}", self.title) } else { self.title.clone() };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    /// The window title with the unread badge, as `deliver` last set it.
+    pub fn badge(&self) -> usize {
+        self.badge.unwrap_or(0)
+    }
+
+    /// Upload the pictures the view says are ready and the GPU doesn't have yet, and leave the
+    /// textures where drawing finds them (`draw::Pictures`).
+    fn upload_pictures(&mut self, ctx: &egui::Context, view: &hallway_engine::View) {
+        let mut found = std::collections::HashMap::new();
+        let mut ready: Vec<String> = Vec::new();
+        for m in draw::messages_of(view) {
+            ready.extend(m.images.iter().filter(|i| matches!(i.state, hallway_engine::ImageState::Ready { .. })).map(|i| i.id.to_string()));
+            ready.extend(
+                m.previews
+                    .iter()
+                    .filter_map(|p| p.image.as_ref())
+                    .filter(|i| matches!(i.state, hallway_engine::ImageState::Ready { .. }))
+                    .map(|i| i.id.to_string()),
+            );
+            ready.extend(m.reactions.iter().filter_map(|r| r.picture.as_ref()).map(ToString::to_string));
+            ready.extend(m.avatar.photo.iter().map(ToString::to_string));
+        }
+        ready.extend(view.sidebar.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.avatar.as_ref()?.photo.as_ref()).map(ToString::to_string));
+        if let Some(b) = &view.browser {
+            ready.extend(b.rows.iter().filter_map(|r| r.avatar.as_ref()?.photo.as_ref()).map(ToString::to_string));
+        }
+        ready.extend(view.viewer.iter().map(|i| i.id.to_string()));
+        {
+            for id in ready {
+                if let Some(p) = self.host.session.image(&id) {
+                    let which = std::sync::Arc::as_ptr(&p).addr();
+                    if self.textures.get(&id).is_none_or(|(w, _)| *w != which) {
+                        let size = [usize::try_from(p.width).unwrap_or(0), usize::try_from(p.height).unwrap_or(0)];
+                        let color = egui::ColorImage::from_rgba_unmultiplied(size, &p.rgba);
+                        self.textures.insert(id.clone(), (which, ctx.load_texture(format!("picture:{id}"), color, egui::TextureOptions::LINEAR)));
+                    }
+                }
+                if let Some((_, t)) = self.textures.get(&id) {
+                    found.insert(id, (t.id(), t.size_vec2()));
+                }
+            }
+        }
+        // A picture no longer shown gives its texture back; shown again, it is uploaded again.
+        // Kept, every picture of every conversation opened stays on the GPU.
+        self.textures.retain(|id, _| found.contains_key(id));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(draw::PICTURES), std::sync::Arc::new(found)));
+    }
+
+    /// Share a file in the open conversation, or the open thread when it has the keyboard; a
+    /// refusal goes to the notice line.
+    fn share(&mut self, params: Result<Value, String>) {
+        let outcome = params.and_then(|mut p| {
+            if let Some(root) = self.host.session.view().thread.map(|t| t.root.id)
+                && self.host.session.focus() == Focus::Thread
+            {
+                p["replyTo"] = json!(root);
+            }
+            self.host.execute("chat.sendFile", &p)
+        });
+        if let Err(e) = outcome {
+            let _ = self.host.execute("notice.show", &json!({"text": e}));
+        }
+    }
+
+    /// Files dropped on a browser window since the last call, for the web app to read.
+    #[cfg(target_arch = "wasm32")]
+    pub fn take_dropped(&mut self) -> Vec<egui::DroppedFileHandle> {
+        std::mem::take(&mut self.dropped)
+    }
+
+    /// Share a file the web app read: its name and bytes.
+    pub fn share_bytes(&mut self, name: &str, bytes: &[u8]) {
+        self.share(Ok(json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})));
+    }
+
+    /// Pasted text goes where typing would: the switcher's query, or a composer (the main one
+    /// when the sidebar or timeline has focus). Ctrl+C is copy here, not quit as in the
+    /// terminal: egui turns it into `Event::Copy`, and Ctrl+Q quits.
+    fn paste(&mut self, text: &str) {
+        let outcome = match self.host.session.focus() {
+            Focus::QuickSwitcher => {
+                let query = self.host.session.view().quick_switcher.map(|s| s.query).unwrap_or_default();
+                self.host.execute("quickSwitch.setQuery", &json!({"query": query + text}))
+            }
+            Focus::Search => {
+                let query = self.host.session.view().search.map(|s| s.query).unwrap_or_default();
+                self.host.execute("search.setQuery", &json!({"query": query + text}))
+            }
+            Focus::Browser => {
+                let query = self.host.session.view().browser.map(|b| b.query).unwrap_or_default();
+                self.host.execute("browse.setQuery", &json!({"query": query + text}))
+            }
+            Focus::Composer | Focus::Thread => self.host.execute("composer.insert", &json!({"text": text})),
+            // Nothing to paste into over a picture, profile card, or pinned list.
+            Focus::Viewer | Focus::Profile | Focus::Pinned => Ok(Value::Null),
+            Focus::Picker => {
+                let query = self.host.session.view().picker.map(|p| p.query).unwrap_or_default();
+                self.host.execute("picker.setQuery", &json!({"query": query + text}))
+            }
+            Focus::Status => {
+                let draft = self.host.session.view().status_editor.map(|s| s.text).unwrap_or_default();
+                self.host.execute("status.setDraft", &json!({"text": draft + text}))
+            }
+            Focus::Sidebar | Focus::Timeline | Focus::Reader => self
+                .host
+                .execute("focus.set", &json!({"pane": "composer"}))
+                .and_then(|_| self.host.execute("composer.insert", &json!({"text": text}))),
+        };
+        if let Err(e) = outcome {
+            let _ = self.host.execute("notice.show", &json!({"text": e}));
+        }
+    }
+
+    /// Draw, then run what the pointer asked for.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let view = self.host.session.view();
+        self.upload_pictures(ui.ctx(), &view);
+        let mut actions = Actions::new();
+        draw(ui, &view, &self.theme(), &mut actions);
+        if ui.ctx().will_discard() {
+            return;
+        }
+        let any = !actions.is_empty();
+        for (id, params) in actions {
+            if let Err(e) = self.host.execute(&id, &params) {
+                let _ = self.host.execute("notice.show", &json!({"text": e}));
+            }
+        }
+        // Open links right on the click frame so browsers treat them as user gestures.
+        for url in self.host.session.take_opened() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        for text in self.host.session.take_copied() {
+            ui.ctx().copy_text(text);
+        }
+        if any {
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+/// Answer an automation method the desktop answers without a frame: everything but
+/// `ui.screenshot` (the app takes that from its next frame). `ui.render` gives the terminal
+/// rendering of the same view, for agents that read text.
+///
+/// # Errors
+/// As [`dispatch`].
+pub fn answer(host: &mut Host, method: &str, params: &Value) -> Result<Value, String> {
+    match method {
+        #[cfg(not(target_arch = "wasm32"))]
+        "ui.render" => hallway_tui::answer(host, method, params, (120, 32)),
+        _ => dispatch(host, method, params),
+    }
+}
+
+/// A screenshot as the control channel returns it: PNG in base64, with its size.
+///
+/// # Errors
+/// When the image cannot be encoded.
+pub fn screenshot_reply(image: &egui::ColorImage, revision: u64) -> Result<Value, String> {
+    let [w, h] = image.size;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for p in &image.pixels {
+        rgba.extend_from_slice(&p.to_srgba_unmultiplied());
+    }
+    let mut png = Vec::new();
+    let (w32, h32) = (u32::try_from(w).map_err(|e| e.to_string())?, u32::try_from(h).map_err(|e| e.to_string())?);
+    craft_png::write_8bit(&mut png, w32, h32, craft_png::Layout::Rgba, &rgba).map_err(|e| format!("{e:?}"))?;
+    Ok(json!({"width": w, "height": h, "revision": revision, "png": base64::engine::general_purpose::STANDARD.encode(png)}))
+}

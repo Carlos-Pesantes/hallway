@@ -1,0 +1,22 @@
+[package]
+name = "hallway-automation"
+description = "The automation interface: control-channel methods answered by the headless host and the running app alike. No UI toolkit, no I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-model = { workspace = true }
+hallway-provider = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-fixtures = { workspace = true }
+serde_json = { workspace = true }
+serde = { workspace = true }
+craft-keymap = { workspace = true }
+base64 = { workspace = true }
+

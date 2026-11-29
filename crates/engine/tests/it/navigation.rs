@@ -1,0 +1,164 @@
+use hallway_engine::{Focus, TimelineRow};
+use serde_json::json;
+
+use crate::support::{Harness, unread_of};
+
+#[test]
+fn opening_a_conversation_marks_it_read_and_places_the_new_line() {
+    let mut h = Harness::new("busy-org");
+    let target = h
+        .view()
+        .sidebar
+        .sections
+        .iter()
+        .flat_map(|s| s.rows.clone())
+        .find(|r| r.unread > 1 && !r.selected)
+        .map(|r| r.conversation.to_string())
+        .unwrap();
+    h.open(&target);
+    let v = h.view();
+    assert_eq!(unread_of(&v, &target), 0);
+    let rows = &v.timeline.unwrap().rows;
+    let new_at = rows.iter().position(|r| matches!(r, TimelineRow::New { .. } | TimelineRow::Day { new: true, .. })).expect("a New line");
+    let rules = rows.windows(2).filter(|w| matches!(w[0], TimelineRow::Day { .. }) && matches!(w[1], TimelineRow::New { .. })).count();
+    assert_eq!(rules, 0, "a New line on a day's first message shares the day's rule");
+    assert!(rows.iter().skip(new_at).any(|r| matches!(r, TimelineRow::Message(_))), "messages follow the New line");
+}
+
+#[test]
+fn next_unread_visits_only_unread_conversations_until_none_are_left() {
+    let mut h = Harness::new("busy-org");
+    let unread_before = h.view().sidebar.sections.iter().flat_map(|s| &s.rows).filter(|r| r.unread > 0 && !r.muted).count();
+    assert!(unread_before > 3);
+    let mut visits = 0;
+    while h.try_run("nav.nextUnread", json!({})).is_ok() {
+        visits += 1;
+        assert!(visits <= unread_before, "nextUnread must not loop");
+    }
+    assert_eq!(visits, unread_before);
+    let left = h.view().sidebar.sections.iter().flat_map(|s| &s.rows).filter(|r| r.unread > 0 && !r.muted).count();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn quick_switcher_finds_by_partial_name_and_opens_it() {
+    let mut h = Harness::new("busy-org");
+    h.run("nav.quickSwitch", json!({}));
+    assert_eq!(h.view().focus, Focus::QuickSwitcher);
+    h.run("quickSwitch.setQuery", json!({"query": "incid"}));
+    let results = h.view().quick_switcher.unwrap().results;
+    assert!(!results.is_empty());
+    assert!(results.iter().all(|r| r.label.contains("incid") || r.detail.as_deref().unwrap_or("").to_lowercase().contains("incid")));
+    let chosen = results[0].conversation.clone();
+    h.run("quickSwitch.accept", json!({}));
+    let v = h.view();
+    assert!(v.quick_switcher.is_none());
+    assert_eq!(v.timeline.unwrap().conversation, chosen);
+    assert_eq!(v.focus, Focus::Composer);
+}
+
+#[test]
+fn switcher_with_no_match_says_so() {
+    let mut h = Harness::new("new-user");
+    h.run("nav.quickSwitch", json!({"query": "zzzzqqq"}));
+    let sw = h.view().quick_switcher.unwrap();
+    assert!(sw.results.is_empty());
+    assert!(sw.empty.is_some());
+}
+
+#[test]
+fn unknown_commands_and_bad_params_change_nothing() {
+    let mut h = Harness::new("new-user");
+    let before = h.session.revision();
+    let err = h.try_run("nav.selekt", json!({})).unwrap_err();
+    assert!(err.contains("did you mean"));
+    assert!(h.try_run("nav.select", json!({"conversation": 5})).is_err());
+    assert!(h.try_run("nav.select", json!({"conversation": "nope"})).is_err());
+    assert_eq!(h.session.revision(), before);
+}
+
+#[test]
+fn journal_replays_to_the_same_view() {
+    let mut a = Harness::new("busy-org");
+    a.run("nav.nextUnread", json!({}));
+    a.run("nav.quickSwitch", json!({"query": "design"}));
+    a.run("quickSwitch.accept", json!({}));
+    a.run("composer.setText", json!({"text": "hello"}));
+    a.run("composer.send", json!({}));
+    let mut b = Harness::new("busy-org");
+    for e in a.session.journal(false) {
+        b.run(&e.command, e.params);
+    }
+    let (va, vb) = (serde_json::to_value(a.view()).unwrap(), serde_json::to_value(b.view()).unwrap());
+    assert_eq!(va, vb);
+}
+
+#[test]
+fn redacted_journal_hides_text_but_keeps_commands() {
+    let mut h = Harness::new("new-user");
+    h.run("composer.setText", json!({"text": "secret plans"}));
+    let j = h.session.journal(true);
+    let text = serde_json::to_string(&j).unwrap();
+    assert!(!text.contains("secret plans"));
+    assert!(text.contains("composer.setText"));
+}
+
+#[test]
+fn searching_chats_by_name_puts_the_person_first_and_groups_the_rest() {
+    use hallway_model::ConversationKind;
+    let mut h = Harness::new("busy-org");
+    let s = h.provider.scenario().clone();
+    // Someone with a one-to-one chat who is also in group chats.
+    let (person, dm) = s
+        .conversations
+        .iter()
+        .filter(|c| matches!(c.kind, ConversationKind::Direct))
+        .filter_map(|c| c.members.iter().find(|m| **m != s.me).map(|p| (p.clone(), c.id.clone())))
+        .find(|(p, _)| s.conversations.iter().any(|c| matches!(c.kind, ConversationKind::Group) && c.members.contains(p)))
+        .expect("busy-org has such a person");
+    let name = s.people.iter().find(|p| p.id == person).unwrap().display_name.clone();
+    h.run("browse.open", json!({"kind": "chats"}));
+    h.run("browse.setQuery", json!({"query": name.split_whitespace().next().unwrap()}));
+    let b = h.view().browser.unwrap();
+    assert_eq!(b.groups.first().map(|g| g.label.as_str()), Some("People"), "people first: {:?}", b.groups);
+    assert!(b.groups.iter().any(|g| g.label == "Group chats"), "the chats they're in follow, as a group");
+    assert_eq!(b.rows[0].conversation, dm, "their own chat is the first result");
+    assert_eq!(b.rows[0].group.as_deref(), Some("People"), "a heading starts each group");
+    // Tab jumps to the next group.
+    let next = b.groups[1].start;
+    h.run("browse.group", json!({"delta": 1}));
+    assert!(h.view().browser.unwrap().rows.iter().any(|r| r.selected && r.group.is_some()), "the cursor is on the next group's first row");
+    assert_eq!(h.view().browser.unwrap().groups.iter().position(|g| g.current), Some(1), "{next}");
+    h.run("browse.group", json!({"delta": -1}));
+    assert!(h.view().browser.unwrap().rows[0].selected, "and back");
+}
+
+#[test]
+fn someone_never_chatted_with_is_found_by_name_and_a_chat_with_them_starts_there() {
+    use hallway_model::ConversationKind;
+    let mut h = Harness::new("busy-org");
+    let s = h.provider.scenario().clone();
+    let with_chat: Vec<_> = s.conversations.iter().filter(|c| matches!(c.kind, ConversationKind::Direct)).flat_map(|c| c.members.clone()).collect();
+    let stranger = s.people.iter().find(|p| p.id != s.me && !with_chat.contains(&p.id)).expect("someone without a one-to-one chat").clone();
+    let first = stranger.display_name.split_whitespace().next().unwrap().to_string();
+    h.run("nav.quickSwitch", json!({}));
+    h.run("quickSwitch.setQuery", json!({"query": first}));
+    let sw = h.view().quick_switcher.unwrap();
+    let i = sw.results.iter().position(|r| r.person.as_ref() == Some(&stranger.id)).expect("offered by name");
+    assert_eq!(sw.results[i].detail.as_deref(), Some("Start a chat"));
+    let people = sw.groups.iter().find(|g| g.label == "People").expect("under People");
+    assert!((people.start..people.start + people.count).contains(&i));
+
+    h.run("quickSwitch.accept", json!({"index": i}));
+    let v = h.view();
+    let open = v.timeline.expect("the new chat opens").conversation;
+    let chat = h.provider.scenario().conversations.iter().find(|c| c.id == open).unwrap().clone();
+    assert!(matches!(chat.kind, ConversationKind::Direct) && chat.members.contains(&stranger.id), "a one-to-one chat with them");
+    assert_eq!(v.focus, Focus::Composer, "ready to write");
+
+    // Asked again, the same chat opens: no second one.
+    let count = h.provider.scenario().conversations.len();
+    h.run("chat.start", json!({"people": [stranger.id]}));
+    assert_eq!(h.view().timeline.unwrap().conversation, open);
+    assert_eq!(h.provider.scenario().conversations.len(), count);
+}

@@ -1,0 +1,21 @@
+{
+  "name": "Next unread, reply",
+  "scenario": "busy-org",
+  "description": "Go to the next unread conversation and answer it.",
+  "budget": 3,
+  "keys": [
+    "Alt+Shift+Down",
+    "text:On it",
+    "Enter"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/timeline",
+      "contains": "On it"
+    },
+    {
+      "pointer": "/view/composer/draft",
+      "equals": ""
+    }
+  ]
+}

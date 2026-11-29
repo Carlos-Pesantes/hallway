@@ -1,0 +1,18 @@
+[package]
+name = "hallway-provider"
+description = "The provider contract: capabilities, requests and events every data source speaks (Graph in-process, plug-ins over IPC, fixtures)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+hallway-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+

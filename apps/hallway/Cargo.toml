@@ -1,0 +1,29 @@
+[package]
+name = "hallway-desktop"
+description = "Hallway on the desktop (egui), with an optional control channel for agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "hallway"
+path = "src/main.rs"
+
+[dependencies]
+hallway-automation = { workspace = true }
+hallway-notify = { workspace = true }
+hallway-settings = { workspace = true }
+hallway-engine = { workspace = true }
+hallway-ui-egui = { workspace = true, features = ["system_fonts"] }
+hallway-control = { workspace = true }
+hallway-auth = { workspace = true }
+hallway-net = { workspace = true }
+egui = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+clap = { workspace = true }
+serde_json = { workspace = true }

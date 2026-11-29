@@ -1,0 +1,16 @@
+{
+  "name": "First message on day one",
+  "scenario": "new-user",
+  "description": "Say hi in #general.",
+  "budget": 2,
+  "keys": [
+    "text:Hi all!",
+    "Enter"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/timeline",
+      "contains": "Hi all!"
+    }
+  ]
+}

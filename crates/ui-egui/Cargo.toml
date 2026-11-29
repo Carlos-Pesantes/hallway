@@ -1,0 +1,46 @@
+[package]
+name = "hallway-ui-egui"
+description = "The desktop front-end: egui drawing the engine view, keys through the shared keymap, screenshots for agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-engine = { workspace = true }
+hallway-model = { workspace = true }
+hallway-automation = { workspace = true }
+hallway-notify = { workspace = true }
+craft-png = { workspace = true }
+craft-ui = { workspace = true }
+craft-fonts-build = { workspace = true }
+# monochrome_emoji_fonts: reactions and presence marks are emoji; without these faces they are tofu.
+egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
+# color_fonts: emoji draw from the colour emoji face (COLR), not as blanks.
+epaint = { version = "0.37", default-features = false, features = ["color_fonts"] }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+
+# `ui.render` answers with the terminal's text rendering; the terminal crate isn't built for the web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+hallway-tui = { workspace = true }
+
+[build-dependencies]
+craft-fonts-build = { workspace = true }
+
+[features]
+# Ask the installed fonts for characters the stack's own faces lack (the desktop app turns it on).
+system_fonts = ["craft-ui/system_fonts"]
+
+[dev-dependencies]
+hallway-fixtures = { workspace = true }
+# wgpu: the shots example renders offscreen, with no window.
+egui_kittest = { workspace = true, features = ["wgpu"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

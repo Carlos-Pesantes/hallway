@@ -1,0 +1,22 @@
+[package]
+name = "hallway-notify"
+description = "Showing notifications where the app runs: the Linux desktop (D-Bus), the browser (the Notification API) and terminals (OSC 9, 777 and 99, or the bell). What notifies is the engine's to decide."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
+zbus = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = ["Window", "Notification", "NotificationOptions", "NotificationPermission"] }

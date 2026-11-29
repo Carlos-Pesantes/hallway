@@ -1,0 +1,21 @@
+{
+  "name": "Jump to a channel by name",
+  "scenario": "busy-org",
+  "description": "Open #incidents from anywhere with the quick switcher.",
+  "budget": 3,
+  "keys": [
+    "Ctrl+K",
+    "text:incid",
+    "Enter"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/timeline/title",
+      "contains": "incidents"
+    },
+    {
+      "pointer": "/focus",
+      "equals": "composer"
+    }
+  ]
+}

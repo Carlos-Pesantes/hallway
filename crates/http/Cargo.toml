@@ -1,0 +1,14 @@
+[package]
+name = "hallway-http"
+description = "HTTP requests and answers as data, the transport seam every network provider goes through, and a scripted transport for tests. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "hallway-model"
+description = "Domain types: people, teams, channels, chats, messages, reactions, presence. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+chrono = { workspace = true }
+

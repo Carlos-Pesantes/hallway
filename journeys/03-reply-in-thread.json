@@ -1,0 +1,23 @@
+{
+  "name": "Reply in a thread",
+  "scenario": "rtl-long-names",
+  "description": "Open the thread of an older post and reply there.",
+  "budget": 5,
+  "keys": [
+    "Up",
+    "Up",
+    "Enter",
+    "text:شكرا",
+    "Enter"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/thread",
+      "contains": "شكرا"
+    },
+    {
+      "pointer": "/view/timeline",
+      "notContains": "شكرا"
+    }
+  ]
+}

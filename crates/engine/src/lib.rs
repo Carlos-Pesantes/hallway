@@ -1,0 +1,485 @@
+//! The headless engine (`docs/architecture.md`).
+//!
+//! A [`Session`] holds everything the person sees and does. Every action is a registered command
+//! ([`COMMANDS`]) run through [`Session::execute`]; the terminal UI, the desktop UI, the CLI, the
+//! control channel and MCP all go through it, so anything a panel can do an agent can do too.
+//! Commands never touch a service: they queue provider requests, and [`Session::settle`] hands
+//! those to a [`Provider`] and applies the events it reports until nothing is left (effects as
+//! data). Everything a person can see is in [`Session::view`]: if it is on screen, it is in the
+//! view, with its final wording and order.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+mod commands;
+mod data;
+mod emoji;
+pub mod images;
+mod mentions;
+pub use hallway_model::markup;
+pub mod appearance;
+pub mod notify;
+mod params;
+pub mod saved;
+mod search;
+mod settings;
+mod slash;
+pub mod status;
+mod switcher;
+pub mod time;
+mod ui;
+mod view;
+
+use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use hallway_model::Clock;
+use hallway_provider::{Provider, ProviderEvent, ProviderRequest};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+pub use commands::{COMMANDS, CommandInfo, CommandSpec, Effect, command};
+pub use hallway_model::Presence;
+pub use notify::{Notification, NotifyPrefs};
+pub use status::{StatusExpiry, StatusPreset};
+pub use ui::{BrowseKind, Focus, ReaderKind};
+pub use view::{
+    Avatar, BrowserRow, BrowserView, ChannelSuggestion, ComposerView, ConfirmView, EmojiSuggestion, ImageState, ImageView, LinkPreviewView,
+    MentionSuggestion, MessageAction, MessageRow, PickerItem, PickerView, PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock,
+    ReaderView, ResultGroup, SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StatusEditorView,
+    StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable,
+    View,
+};
+
+use data::Data;
+use ui::Ui;
+
+/// How many rounds of requests and events [`Session::settle`] runs at most.
+const MAX_SETTLE_ROUNDS: usize = 1000;
+/// Journal entries kept; past this the oldest go.
+const MAX_JOURNAL: usize = 10_000;
+
+/// Why a command did not run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CommandError(pub String);
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// Everything that a command may change and that a failed command must leave as it was.
+#[derive(Clone, Default)]
+pub(crate) struct State {
+    pub(crate) data: Data,
+    pub(crate) ui: Ui,
+    pub(crate) queue: VecDeque<ProviderRequest>,
+    /// The clock's time when the last command or event came in (what "recent" is measured from).
+    pub(crate) now: chrono::DateTime<chrono::Utc>,
+}
+
+impl State {
+    /// Whether `conv` is muted either by the provider or locally in this app's roamed settings.
+    pub(crate) fn is_muted(&self, conv: &hallway_model::Conversation) -> bool {
+        conv.muted || self.ui.muted.contains(&conv.id)
+    }
+
+    /// Whether `conv` asks for attention: unread and not muted; a meeting chat only when it
+    /// mentions the person.
+    pub(crate) fn wants_attention(&self, conv: &hallway_model::Conversation) -> bool {
+        let (unread, mentions) = self.data.unread(conv);
+        unread > 0 && !self.is_muted(conv) && (!conv.meeting || mentions > 0)
+    }
+}
+
+/// One command that ran, as `engine.journal` reports it and `run --script` replays it.
+#[derive(Clone, Debug, Serialize)]
+pub struct JournalEntry {
+    pub seq: u64,
+    pub command: String,
+    pub params: Value,
+}
+
+/// A person's session: their data, what they see, and the commands that change it.
+pub struct Session {
+    state: State,
+    clock: Box<dyn Clock + Send>,
+    journal: VecDeque<JournalEntry>,
+    next_seq: u64,
+    revision: u64,
+    /// The last view built: for this revision and minute, it is the view (building it sorts
+    /// every conversation, and front-ends ask for it each frame).
+    view_cache: std::sync::Mutex<Option<(u64, i64, View)>>,
+}
+
+impl Session {
+    /// A session that has not heard from a provider yet; its first [`Session::settle`] loads
+    /// the snapshot.
+    pub fn new(clock: impl Clock + Send + 'static) -> Self {
+        let mut state = State { now: clock.now(), ..State::default() };
+        state.ui.last_input = state.now;
+        state.queue.push_back(ProviderRequest::Snapshot);
+        Self { state, clock: Box::new(clock), journal: VecDeque::new(), next_seq: 1, revision: 0, view_cache: std::sync::Mutex::new(None) }
+    }
+
+    /// Run command `id` with `params` (an object; `null` means none).
+    ///
+    /// A command that is unknown, unavailable or refuses its parameters changes nothing. A
+    /// command that fails unexpectedly is rolled back (never-crash guard).
+    ///
+    /// # Errors
+    /// Why the command did not run, in words a person or an agent can act on.
+    pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let Some(spec) = command(id) else {
+            return Err(CommandError(commands::unknown_message(id)));
+        };
+        if let Err(reason) = commands::check_enabled(spec, self) {
+            return Err(CommandError(format!("{} is unavailable: {reason}", spec.id)));
+        }
+        let params = if params.is_null() { json!({}) } else { params.clone() };
+        if !params.is_object() {
+            return Err(CommandError(format!("{}: params must be an object", spec.id)));
+        }
+        self.state.now = self.clock.now();
+        let before = self.state.clone();
+        let outcome = catch_unwind(AssertUnwindSafe(|| (spec.run)(self, &params)));
+        // Anything the person does counts as being here; the window reporting itself does not.
+        let input = spec.id != "app.window";
+        let result = self.finish(spec, params, before, outcome);
+        if input {
+            self.state.ui.last_input = self.state.now;
+        }
+        result
+    }
+
+    fn finish(
+        &mut self,
+        spec: &CommandSpec,
+        params: Value,
+        before: State,
+        outcome: std::thread::Result<Result<Value, CommandError>>,
+    ) -> Result<Value, CommandError> {
+        match outcome {
+            Ok(Ok(result)) => {
+                if spec.effect == Effect::Edits {
+                    self.revision += 1;
+                }
+                if spec.id.starts_with("sidebar.") {
+                    self.state.ui.settings_dirty = true;
+                }
+                if spec.journal {
+                    self.record(spec.id, params);
+                }
+                Ok(result)
+            }
+            Ok(Err(e)) => {
+                self.state = before;
+                Err(e)
+            }
+            Err(_) => {
+                self.state = before;
+                Err(CommandError(format!("{} failed unexpectedly; nothing changed", spec.id)))
+            }
+        }
+    }
+
+    fn record(&mut self, command: &str, params: Value) {
+        self.journal.push_back(JournalEntry { seq: self.next_seq, command: command.into(), params });
+        self.next_seq += 1;
+        while self.journal.len() > MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+    }
+
+    /// Hand queued requests to `provider` and apply what it reports, until both are quiet.
+    /// Returns the number of events applied.
+    pub fn settle(&mut self, provider: &mut dyn Provider) -> usize {
+        let info = provider.info();
+        if self.state.data.provider.as_ref() != Some(&info) {
+            self.state.data.provider = Some(info.clone());
+            self.revision += 1;
+        }
+        let mut applied = 0;
+        self.state.now = self.clock.now();
+        for _ in 0..MAX_SETTLE_ROUNDS {
+            data::request_previews(&mut self.state);
+            data::request_images(&mut self.state);
+            data::sync_settings(&mut self.state);
+            data::request_listing(&mut self.state);
+            data::request_people(&mut self.state);
+            data::watch_presence(&mut self.state);
+            data::watch_conversations(&mut self.state);
+            let mut events = Vec::new();
+            if !self.state.queue.is_empty() {
+                // Asking changes what shows (pictures loading, earlier messages on their way).
+                self.revision += 1;
+            }
+            while let Some(request) = self.state.queue.pop_front() {
+                if info.capabilities.has(request.capability()) {
+                    events.extend(provider.handle(&request));
+                } else {
+                    events.push(ProviderEvent::Unsupported { request: request.name().into(), capability: request.capability() });
+                }
+            }
+            events.extend(provider.poll());
+            if events.is_empty() && self.state.queue.is_empty() {
+                break;
+            }
+            for event in events {
+                self.apply(event);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Apply one provider event.
+    pub fn apply(&mut self, event: ProviderEvent) {
+        self.state.now = self.clock.now();
+        if data::apply(&mut self.state, event) {
+            self.revision += 1;
+        }
+    }
+
+    /// Whether `conversation`'s messages have arrived. When they have not, ask for them: the next
+    /// settle loads them. False for an unknown conversation.
+    pub fn ensure_loaded(&mut self, conversation: &str) -> bool {
+        let Some(id) = self.state.data.find_conversation(conversation).map(|c| c.id.clone()) else { return false };
+        if self.state.data.loaded.contains(&id) {
+            return true;
+        }
+        data::request_load(&mut self.state, id);
+        false
+    }
+
+    /// A picture's pixels, once it has arrived and been decoded (`ImageState::Ready` in the view).
+    pub fn image(&self, id: &str) -> Option<std::sync::Arc<images::Picture>> {
+        match self.state.data.images.get(&hallway_model::ImageId::new(id)) {
+            Some(data::Pic::Ready(p)) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// The pictures kept: how many have arrived, and the memory their pixels and downloaded
+    /// bytes take.
+    pub fn picture_memory(&self) -> (usize, usize) {
+        let data = &self.state.data;
+        let ready: Vec<_> = data.images.iter().filter(|(_, p)| matches!(p, data::Pic::Ready(_))).map(|(id, _)| id).collect();
+        (ready.len(), ready.iter().map(|id| data::picture_bytes(data, id)).sum())
+    }
+
+    /// The most memory pictures off screen may keep (48 MB unless set); those off screen longest
+    /// are let go first, and fetched again when shown.
+    pub fn set_picture_memory(&mut self, bytes: usize) {
+        self.state.data.picture_memory = Some(bytes);
+    }
+
+    /// Links the person asked to open since the last call, oldest first. The front-end hands
+    /// them to the browser or the app that owns them; headless hosts report them.
+    pub fn take_opened(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.ui.opened)
+    }
+
+    /// Strings the person asked to copy to the clipboard since the last call, oldest first.
+    pub fn take_copied(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.ui.copied)
+    }
+
+    /// Notifications to show now, oldest first (`docs/notifications.md`). A notification for a
+    /// conversation replaces the one before it for that conversation.
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.state.ui.outbox.waiting)
+    }
+
+    /// What notifies (`notifications.set` changes it; the apps keep it in the settings file).
+    pub fn notify_prefs(&self) -> &NotifyPrefs {
+        &self.state.ui.notify
+    }
+
+    /// Start with these choices, as the settings file holds them.
+    pub fn set_notify_prefs(&mut self, prefs: NotifyPrefs) {
+        self.state.ui.notify = prefs;
+        self.revision += 1;
+    }
+
+    /// Whether external (non-Microsoft) `https://` links fetch OpenGraph previews (`previews.external`).
+    pub fn external_previews(&self) -> bool {
+        !self.state.ui.external_previews_off
+    }
+
+    /// Enable or disable external (non-Microsoft) web link previews.
+    pub fn set_external_previews(&mut self, on: bool) {
+        self.state.ui.external_previews_off = !on;
+        self.revision += 1;
+    }
+
+    /// Whether channel names are normalized to lowercase `#slug-names` (`channels.slugNames`).
+    pub fn channel_slugs(&self) -> bool {
+        !self.state.ui.channel_slugs_off
+    }
+
+    /// Enable or disable lowercase `#slug-names` formatting for channels.
+    pub fn set_channel_slugs(&mut self, on: bool) {
+        self.state.ui.channel_slugs_off = !on;
+        self.revision += 1;
+    }
+
+    /// How this front-end shows notifications ("desktop notifications", "terminal"), or why it
+    /// can't; the view says which.
+    pub fn set_notification_delivery(&mut self, delivery: Result<String, String>) {
+        self.state.ui.outbox.delivery = Some(delivery);
+        self.revision += 1;
+    }
+
+    /// Files the person asked to share by path (`/upload`) since the last call. Only a host that
+    /// may read the computer's files acts on them (the apps); others say it can't.
+    pub fn take_file_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.ui.file_requests)
+    }
+
+    /// Requests waiting for a provider.
+    pub fn queued(&self) -> usize {
+        self.state.queue.len()
+    }
+
+    /// Everything the person can see, as it is now.
+    pub fn view(&self) -> View {
+        let now = self.clock.now();
+        let minute = now.timestamp().div_euclid(60);
+        if let Ok(cache) = self.view_cache.lock()
+            && let Some((revision, at, view)) = cache.as_ref()
+            && *revision == self.revision
+            && *at == minute
+        {
+            return view.clone();
+        }
+        let view = view::build(&self.state, now);
+        if let Ok(mut cache) = self.view_cache.lock() {
+            *cache = Some((self.revision, minute, view.clone()));
+        }
+        view
+    }
+
+    /// The focused pane.
+    pub fn focus(&self) -> Focus {
+        self.state.ui.focus
+    }
+
+    /// Every command with whether it can run now.
+    pub fn commands(&self) -> Vec<CommandInfo> {
+        COMMANDS.iter().map(|c| c.info(self)).collect()
+    }
+
+    /// Whether the command `id` can run now (it exists and is enabled).
+    pub fn can_run(&self, id: &str) -> bool {
+        COMMANDS.iter().find(|c| c.id == id).is_some_and(|c| c.info(self).enabled)
+    }
+
+    /// What `ui.inspect` answers: the revision, the focus, the view, and the commands that can
+    /// run now (with their parameter schemas).
+    pub fn inspect(&self) -> Value {
+        let available: Vec<Value> =
+            self.commands().into_iter().filter(|c| c.enabled).map(|c| json!({"id": c.id, "label": c.label, "params": c.params})).collect();
+        json!({
+            "revision": self.revision,
+            "focus": self.state.ui.focus,
+            "view": self.view(),
+            "commands": available,
+        })
+    }
+
+    /// Messages of a conversation as the timeline shows them (newest last), whether or not it is
+    /// open. `None` when there is no such conversation.
+    pub fn messages(&self, conversation: &str, limit: usize) -> Option<Vec<MessageRow>> {
+        view::messages_of(&self.state, self.clock.now(), conversation, limit)
+    }
+
+    /// The commands run so far, oldest first. `redact` replaces message text, drafts and
+    /// queries with their length, so a journal can be shared.
+    pub fn journal(&self, redact: bool) -> Vec<JournalEntry> {
+        self.journal
+            .iter()
+            .map(|e| {
+                let mut e = e.clone();
+                if redact {
+                    redact_params(&mut e.params);
+                }
+                e
+            })
+            .collect()
+    }
+
+    /// The colour theme the person chose (`appearance.set`; the apps keep it in the settings file).
+    pub fn appearance(&self) -> &appearance::Appearance {
+        &self.state.ui.appearance
+    }
+
+    /// Start with this theme, as the settings file holds it. An id no theme has is dropped
+    /// (auto), and said on the notice line.
+    pub fn set_appearance(&mut self, mut a: appearance::Appearance) {
+        if let Some(id) = a.theme.as_deref()
+            && appearance::palette(id).is_none()
+        {
+            self.state.ui.notice = Some(format!("No colour theme \"{id}\"; using the default."));
+            a.theme = None;
+        }
+        self.state.ui.appearance = a;
+        self.revision += 1;
+    }
+
+    /// How the system reads times: what "auto" means for the zone, clock and date order.
+    pub fn set_system_time(&mut self, system: time::Local) {
+        self.state.ui.system_time = system;
+        self.revision += 1;
+    }
+
+    /// The person's time choices (`time.set` changes them; the apps keep them in the settings
+    /// file).
+    pub fn time_choices(&self) -> &time::TimeChoices {
+        &self.state.ui.time
+    }
+
+    /// Start with these choices, as the settings file holds them. A zone that isn't one is
+    /// dropped (auto), and said on the notice line.
+    pub fn set_time_choices(&mut self, mut choices: time::TimeChoices) {
+        if let Some(z) = choices.zone.as_deref()
+            && time::Zone::parse(z).is_none()
+        {
+            self.state.ui.notice = Some(format!("Time zone \"{z}\" isn't one; times follow the system's."));
+            choices.zone = None;
+        }
+        self.state.ui.time = choices;
+        self.revision += 1;
+    }
+
+    /// Changes every time something visible may have changed.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub(crate) fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+const REDACTED_KEYS: [&str; 4] = ["text", "body", "query", "name"];
+
+fn redact_params(v: &mut Value) {
+    if let Value::Object(map) = v {
+        for (k, val) in map.iter_mut() {
+            if let Value::String(s) = val
+                && REDACTED_KEYS.contains(&k.as_str())
+            {
+                *val = Value::String(format!("<redacted: {} characters>", s.chars().count()));
+            } else {
+                redact_params(val);
+            }
+        }
+    }
+}

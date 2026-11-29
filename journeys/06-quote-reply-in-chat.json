@@ -1,0 +1,30 @@
+{
+  "name": "Reply to a chat message",
+  "scenario": "rtl-long-names",
+  "description": "In a direct message, reply to their message (chats quote it).",
+  "budget": 5,
+  "setup": [
+    {
+      "command": "nav.select",
+      "params": {
+        "conversation": "d0"
+      }
+    }
+  ],
+  "keys": [
+    "Up",
+    "Enter",
+    "text:Thanks!",
+    "Enter"
+  ],
+  "expect": [
+    {
+      "pointer": "/view/timeline",
+      "contains": "Thanks!"
+    },
+    {
+      "pointer": "/view/timeline",
+      "contains": "\"quote\":\"Maximiliana"
+    }
+  ]
+}

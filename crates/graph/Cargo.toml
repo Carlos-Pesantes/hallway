@@ -1,0 +1,31 @@
+[package]
+name = "hallway-graph"
+description = "The Microsoft Graph provider: chats, channels, messages, reactions, read state and presence through the documented Graph v1.0 API, over any HTTP transport. No I/O of its own."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hallway-model = { workspace = true }
+hallway-provider = { workspace = true }
+hallway-http = { workspace = true }
+hallway-auth = { workspace = true }
+craft-html = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+# Pictures come back base64-encoded inside a `$batch` answer.
+base64 = { workspace = true }
+
+[dev-dependencies]
+hallway-engine = { workspace = true }
+craft-png = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

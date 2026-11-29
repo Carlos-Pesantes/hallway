@@ -1,0 +1,124 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+# internal
+hallway-model = { path = "crates/model" }
+hallway-provider = { path = "crates/provider" }
+hallway-fixtures = { path = "crates/fixtures" }
+hallway-engine = { path = "crates/engine" }
+hallway-automation = { path = "crates/automation" }
+hallway-tui = { path = "crates/tui" }
+hallway-control = { path = "crates/control" }
+hallway-mcp = { path = "crates/mcp" }
+hallway-http = { path = "crates/http" }
+hallway-auth = { path = "crates/auth" }
+hallway-graph = { path = "crates/graph" }
+hallway-net = { path = "crates/net" }
+hallway-ui-egui = { path = "crates/ui-egui" }
+hallway-settings = { path = "crates/settings" }
+hallway-web = { path = "crates/web" }
+hallway-notify = { path = "crates/notify" }
+
+# Every craft-libs crate comes from one craft-libs revision (AGENTS.md rule 10).
+# The control channel: token files, the loopback server, its client.
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# MCP over stdio: lifecycle, tool schemas and argument checks, results.
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# Desktop screenshots over the control channel: plain 8-bit PNG.
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# Message bodies from Graph are HTML: the tokenizer and character references.
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+craft-html = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# The desktop's UI font stack (system fonts, craft-fonts faces, emoji) and widget styling.
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# Key bindings: the catalog, scopes, user overrides and conflicts (no UI feature).
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# Atomic file writes (the saved copy).
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# The settings file (config.toml): shortcuts, time zone and clock.
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+# Embeds craft-fonts faces from a local checkout (CRAFT_FONTS_DIR); empty without one.
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "fab457094ad7dd7e078780f53ed9285a2d194be5", version = "0.1.0" }
+
+# foundation
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+# All date/time handling goes through chrono (AGENTS.md rule 12).
+chrono = { version = "0.4.45", default-features = false, features = ["std", "serde"] }
+# IANA time zones for chrono (data public domain): times right across daylight saving.
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# The system's IANA time zone name, for "auto" (the apps).
+iana-time-zone = "0.1"
+
+# terminal UI
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = "0.28"
+unicode-width = "0.2"
+
+# sign-in (PKCE): MIT OR Apache-2.0 both
+sha2 = "0.10"
+base64 = "0.22"
+
+# native network: HTTPS (rustls), OS randomness, the OS keychain. MIT OR Apache-2.0 each.
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+getrandom = "0.3"
+keyring = "4.2"
+
+# desktop UI: egui 0.37 from the storytold fork (patched below), as every Craft app. MIT OR Apache-2.0.
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.37", default-features = false }
+egui_kittest = "0.37"
+
+# web build: the browser's fetch, storage and crypto, and the page that runs the app. MIT OR Apache-2.0.
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+# The Linux desktop's notification service (D-Bus); the same zbus craft-platform uses.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+# command line
+clap = { version = "4", features = ["derive", "env"] }
+
+# tests
+insta = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+cognitive_complexity = "deny"
+too_many_arguments = "deny"
+wildcard_imports = "deny"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+# The egui family and winit on the reviewed storytold fork commits, the same as craft-libs.
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }

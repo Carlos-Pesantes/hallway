@@ -1,0 +1,364 @@
+//! Keeping conversations current without live updates (`watchConversations`): checking the
+//! open conversation often, the chat list now and then and loaded channels rarely, each more
+//! slowly the less present the person is. Graph sends changes only to a public webhook; the
+//! relay (phase 4) will receive them, and these checks remain the fallback.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use hallway_http::Request;
+use hallway_model::{ConversationId, Message};
+use hallway_provider::{Activity, ProviderEvent};
+
+use super::{ChatList, GraphProvider, Job, Target, seg};
+use crate::{map, wire};
+
+/// Loaded channels checked in turns, and how many per round.
+const MAX_CHANNELS: usize = 20;
+const CHANNELS_PER_ROUND: usize = 3;
+/// Messages per check: changes since the last one (chats), or the threads that moved last
+/// (channels list theirs by their newest reply).
+const CHANGES_PAGE: u32 = 50;
+const CHANNEL_PAGE: u32 = 10;
+const NEWEST_PAGE: u32 = 20;
+/// After Graph asks to slow down, checks are this much further apart, for this long.
+const SLOWER: i32 = 2;
+const SLOW_MINUTES: i64 = 10;
+/// While checks fail (no network), at most one a minute.
+const FAILING_SECONDS: i64 = 60;
+
+/// Seconds between checks of the open conversation: often while the person is here and the
+/// conversation is lively, rarely while the window is hidden.
+pub(super) fn open_every(activity: Activity, quiet: Option<Duration>) -> i64 {
+    let quiet = quiet.unwrap_or(Duration::MAX);
+    match activity {
+        Activity::Active if quiet < Duration::minutes(2) => 5,
+        Activity::Active if quiet < Duration::minutes(10) => 15,
+        Activity::Active => 30,
+        Activity::Idle if quiet < Duration::minutes(10) => 30,
+        Activity::Idle => 60,
+        Activity::Away => 120,
+    }
+}
+
+/// Seconds between checks of the chat list (every other chat's newest message).
+pub(super) fn chats_every(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 30,
+        Activity::Idle => 60,
+        Activity::Away => 120,
+    }
+}
+
+/// Seconds between rounds of loaded channels (Graph keeps no summary of them).
+pub(super) fn channels_every(activity: Activity) -> i64 {
+    match activity {
+        Activity::Active => 120,
+        Activity::Idle => 300,
+        Activity::Away => 600,
+    }
+}
+
+fn presence_rank(a: Activity) -> u8 {
+    match a {
+        Activity::Active => 0,
+        Activity::Idle => 1,
+        Activity::Away => 2,
+    }
+}
+
+/// What is kept current, and when each part was last checked.
+#[derive(Default)]
+pub(super) struct Live {
+    /// Told what to keep current: no checks before the first `watchConversations`.
+    watching: bool,
+    open: Option<ConversationId>,
+    activity: Activity,
+    open_at: Option<DateTime<Utc>>,
+    /// When a message last arrived in the open conversation (or was sent there).
+    lively_at: Option<DateTime<Utc>>,
+    chats_at: Option<DateTime<Utc>>,
+    channels_at: Option<DateTime<Utc>>,
+    /// Conversations whose newest messages were loaded: a check reports only what is new.
+    loaded: HashSet<ConversationId>,
+    /// Per chat, the newest change seen (`lastModifiedDateTime`): the next check asks after it.
+    since: HashMap<ConversationId, DateTime<Utc>>,
+    /// Loaded channels, in the order they are checked.
+    channels: VecDeque<ConversationId>,
+    /// Graph asked to slow down: checks are further apart until then.
+    slow_until: Option<DateTime<Utc>>,
+    /// A check failed and none has worked since (said once).
+    failing: bool,
+    /// Graph refused the filter on when messages changed: chats are checked by their newest page.
+    no_filter: bool,
+}
+
+/// The newest change among a page's messages and their replies.
+fn newest_change(page: &[wire::ChatMessage]) -> Option<DateTime<Utc>> {
+    page.iter().flat_map(|m| std::iter::once(m).chain(m.replies.iter())).filter_map(|m| m.last_modified_date_time.or(m.created_date_time)).max()
+}
+
+impl GraphProvider {
+    /// `watchConversations`: what is open and how present the person is.
+    pub(super) fn watch(&mut self, open: Option<&ConversationId>, activity: Activity) {
+        let live = &mut self.live;
+        live.watching = true;
+        // Leaving the chat or the window: what was read there is reported at once.
+        let left = live.open.as_ref() != open || presence_rank(activity) > presence_rank(live.activity);
+        if live.open.as_ref() != open {
+            live.open = open.cloned();
+            // A conversation opened again is checked at once; its pace starts from its newest message.
+            live.open_at = None;
+            live.lively_at = open.and_then(|o| self.cache.iter().filter(|((c, _), _)| c == o).map(|(_, m)| m.sent).max());
+        }
+        // Back at the window: check now rather than at the slower pace.
+        if presence_rank(activity) < presence_rank(live.activity) {
+            live.open_at = None;
+            live.chats_at = None;
+        }
+        live.activity = activity;
+        if left {
+            self.flush_reads(true);
+        }
+        self.check_live();
+    }
+
+    /// A conversation's newest messages arrived: from now on a check reports only what changed.
+    pub(super) fn note_loaded(&mut self, conversation: &ConversationId, page: &[wire::ChatMessage]) {
+        let now = self.clock.now();
+        let live = &mut self.live;
+        live.loaded.insert(conversation.clone());
+        if let Some(at) = newest_change(page) {
+            let since = live.since.entry(conversation.clone()).or_insert(at);
+            *since = (*since).max(at);
+        }
+        if live.open.as_ref() == Some(conversation) {
+            live.open_at = Some(now);
+        }
+        if matches!(self.targets.get(conversation), Some(Target::Channel { .. })) || conversation.as_str().contains('/') {
+            live.channels.retain(|c| c != conversation);
+            live.channels.push_front(conversation.clone());
+            live.channels.truncate(MAX_CHANNELS);
+        }
+    }
+
+    /// Graph asked to wait (429, 503, 504): check less often for a while.
+    pub(super) fn slow_down(&mut self) {
+        self.live.slow_until = Some(self.clock.now() + Duration::minutes(SLOW_MINUTES));
+    }
+
+    /// The chat list was just read (with the snapshot): its next check can wait its turn.
+    pub(super) fn chats_read(&mut self) {
+        self.live.chats_at = Some(self.clock.now());
+    }
+
+    /// The person sent something in `conversation`: it is lively.
+    pub(super) fn note_sent(&mut self, conversation: &ConversationId) {
+        if self.live.open.as_ref() == Some(conversation) {
+            self.live.lively_at = Some(self.clock.now());
+        }
+    }
+
+    /// Start whatever checks are due.
+    pub(super) fn check_live(&mut self) {
+        if !self.live.watching || self.tokens.is_none() || self.build.is_some() || self.me.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let slow = if self.live.slow_until.is_some_and(|t| t > now) { SLOWER } else { 1 };
+        let floor = if self.live.failing { FAILING_SECONDS } else { 0 };
+        let every = |s: i64| Duration::seconds((s * i64::from(slow)).max(floor));
+        let due = |at: Option<DateTime<Utc>>, gap: Duration| at.is_none_or(|t| now - t >= gap);
+        let activity = self.live.activity;
+
+        if let Some(open) = self.live.open.clone()
+            && self.live.loaded.contains(&open)
+            && due(self.live.open_at, every(open_every(activity, self.live.lively_at.map(|t| now - t))))
+            && !self.checking(&open)
+        {
+            self.live.open_at = Some(now);
+            self.check(&open);
+        }
+        if due(self.live.chats_at, every(chats_every(activity))) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+            self.live.chats_at = Some(now);
+            let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
+            let url = self.url(list.path());
+            self.start(Job::CheckChats { list }, Request::get(url));
+        }
+        if due(self.live.channels_at, every(channels_every(activity))) {
+            self.live.channels_at = Some(now);
+            let mut turn = 0;
+            for _ in 0..self.live.channels.len() {
+                if turn == CHANNELS_PER_ROUND {
+                    break;
+                }
+                let Some(c) = self.live.channels.pop_front() else { break };
+                self.live.channels.push_back(c.clone());
+                if self.live.open.as_ref() != Some(&c) && !self.checking(&c) {
+                    self.check(&c);
+                    turn += 1;
+                }
+            }
+        }
+    }
+
+    /// Whether a request for `job` is in flight, waiting for tokens or waiting to retry.
+    pub(super) fn pending(&self, job: impl Fn(&Job) -> bool) -> bool {
+        self.inflight.values().map(|c| &c.job).chain(self.parked.iter().map(|c| &c.job)).chain(self.delayed.iter().map(|(_, c)| &c.job)).any(job)
+    }
+
+    fn checking(&self, conversation: &ConversationId) -> bool {
+        self.pending(|j| matches!(j, Job::Check { conversation: c, .. } if c == conversation))
+    }
+
+    /// Whether this client is sending into `conversation`: its own message comes back with the send.
+    fn sending(&self, conversation: &ConversationId) -> bool {
+        self.pending(|j| match j {
+            Job::Send { conversation: c, .. } => c == conversation,
+            Job::FilesFolder { share } | Job::Upload { share } | Job::Invite { share, .. } => &share.conversation == conversation,
+            _ => false,
+        })
+    }
+
+    /// Ask what changed in a loaded conversation.
+    pub(super) fn check(&mut self, conversation: &ConversationId) {
+        let target =
+            self.targets.get(conversation).cloned().or_else(|| {
+                conversation.as_str().split_once('/').map(|(team, channel)| Target::Channel { team: team.into(), channel: channel.into() })
+            });
+        let Some(target) = target else { return };
+        let (path, filtered) = match target {
+            Target::Chat(id) => match self.live.since.get(conversation).filter(|_| !self.live.no_filter) {
+                // Graph filters on when a message last changed only when it also orders by it.
+                Some(since) => (
+                    format!(
+                        "/chats/{}/messages?$top={CHANGES_PAGE}&$orderby=lastModifiedDateTime%20desc&$filter=lastModifiedDateTime%20gt%20{}",
+                        seg(&id),
+                        since.to_rfc3339_opts(SecondsFormat::Millis, true)
+                    ),
+                    true,
+                ),
+                None => (format!("/chats/{}/messages?$top={NEWEST_PAGE}&$orderby=lastModifiedDateTime%20desc", seg(&id)), false),
+            },
+            // A channel lists its threads by their newest reply: new posts and replies come first.
+            Target::Channel { team, channel } => {
+                (format!("/teams/{}/channels/{}/messages?$top={CHANNEL_PAGE}&$expand=replies", seg(&team), seg(&channel)), false)
+            }
+        };
+        let url = self.url(&path);
+        self.start(Job::Check { conversation: conversation.clone(), filtered }, Request::get(url));
+    }
+
+    /// Graph refused the filter on when messages changed: check by the newest page from now on.
+    pub(super) fn unfiltered(&mut self, conversation: &ConversationId) {
+        self.live.no_filter = true;
+        self.check(conversation);
+    }
+
+    /// What a check found: messages not seen before are posted, changed ones changed.
+    pub(super) fn on_check(&mut self, conversation: &ConversationId, page: &wire::Page<wire::ChatMessage>) {
+        self.recovered();
+        let sending = self.sending(conversation);
+        let mut posted: Vec<Message> = Vec::new();
+        let mut changed: Vec<Message> = Vec::new();
+        let mut people = Vec::new();
+        for m in &page.value {
+            let root = std::iter::once((m, None));
+            let replies = m.replies.iter().map(|r| (r, Some(m.id.as_str())));
+            for (w, root) in root.chain(replies) {
+                let Some((msg, who)) = map::message(conversation, w, root) else { continue };
+                people.extend(who);
+                match self.cache.get(&(conversation.clone(), msg.id.clone())) {
+                    // The send in flight reports this client's own message.
+                    None if sending && self.me.as_ref() == Some(&msg.author) => {}
+                    None => posted.push(msg),
+                    Some(old) if *old != msg => changed.push(msg),
+                    Some(_) => {}
+                }
+            }
+        }
+        if let Some(at) = newest_change(&page.value) {
+            let since = self.live.since.entry(conversation.clone()).or_insert(at);
+            *since = (*since).max(at);
+        }
+        if !posted.is_empty() && self.live.open.as_ref() == Some(conversation) {
+            self.live.lively_at = Some(self.clock.now());
+        }
+        self.learn(people);
+        posted.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.id.cmp(&b.id)));
+        for message in posted {
+            self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
+            self.out.push(ProviderEvent::MessagePosted { message, client_ref: None });
+        }
+        for message in changed {
+            self.cache.insert((conversation.clone(), message.id.clone()), message.clone());
+            self.out.push(ProviderEvent::MessageChanged { message });
+        }
+    }
+
+    /// The chat list's first page: chats whose newest message moved are reported (the engine
+    /// loads those that are unread), and the open one is checked at once.
+    pub(super) fn on_check_chats(&mut self, page: wire::Page<wire::Chat>, list: ChatList) {
+        self.recovered();
+        let created = |c: &wire::Chat| c.last_message_preview.as_ref().and_then(|p| p.created_date_time);
+        let mut moved = Vec::new();
+        for c in page.value {
+            let before = self.previews.get(&c.id).and_then(created);
+            let known = self.chats.contains_key(&c.id);
+            if !known || created(&c) != before {
+                moved.push(c.id.clone());
+            }
+            if list != ChatList::Previews {
+                self.chats.insert(c.id.clone(), c.clone());
+            }
+            self.previews.insert(c.id.clone(), c);
+        }
+        let mut people = Vec::new();
+        let mut conversations = Vec::new();
+        for id in &moved {
+            if let Some((c, who)) = self.chat_conversation(id) {
+                conversations.push(c);
+                people.extend(who);
+            }
+        }
+        self.learn(people);
+        let ids: Vec<ConversationId> = conversations.iter().map(|c| c.id.clone()).collect();
+        if !conversations.is_empty() {
+            self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
+        }
+        if let Some(open) = self.live.open.clone()
+            && ids.contains(&open)
+            && self.live.loaded.contains(&open)
+            && !self.checking(&open)
+        {
+            self.live.open_at = Some(self.clock.now());
+            self.check(&open);
+        }
+    }
+
+    /// A check failed: said once, then checks wait a minute until one works.
+    pub(super) fn check_failed(&mut self, error: String) {
+        if !self.live.failing {
+            self.live.failing = true;
+            self.out.push(ProviderEvent::Failed { request: "check for new messages".into(), client_ref: None, error });
+        }
+    }
+
+    /// Graph refused one conversation (403, 404): it is no longer checked, and only it says so.
+    pub(super) fn check_refused(&mut self, conversation: &ConversationId, error: String) {
+        let live = &mut self.live;
+        live.loaded.remove(conversation);
+        live.since.remove(conversation);
+        live.channels.retain(|c| c != conversation);
+        self.out.push(ProviderEvent::MessagesFailed { conversation: conversation.clone(), error });
+    }
+
+    fn recovered(&mut self) {
+        if std::mem::take(&mut self.live.failing) {
+            self.out.push(ProviderEvent::Confirmed {
+                request: "check for new messages".into(),
+                detail: "Connected again: new messages are arriving.".into(),
+            });
+        }
+    }
+}
