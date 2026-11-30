@@ -37,7 +37,7 @@ pub const ALLOWED_HOSTS: &[&str] = &["graph.microsoft.com", "login.microsoftonli
 /// Domains whose hosts serve the downloads Graph redirects to (OneDrive and SharePoint files,
 /// their previews): reached only by following Graph's redirect, with no token, since the address
 /// carries its own short-lived permission.
-const FILE_DOMAINS: &[&str] = &[".sharepoint.com", ".sharepoint.us", ".svc.ms"];
+const FILE_DOMAINS: &[&str] = &[".sharepoint.com", ".sharepoint.us", ".svc.ms", ".1drv.com", ".livefilestore.com"];
 
 /// Whether `host` is one of Microsoft's file hosts ([`FILE_DOMAINS`]): a name of letters, digits,
 /// dots and dashes under one of them.

@@ -251,6 +251,9 @@ pub struct LinkPreview {
     /// Formatted Markdown source fetched for a `.md` / `.markdown` file preview.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
+    /// Why Markdown content couldn't be loaded (transient; never saved to disk).
+    #[serde(skip)]
+    pub markdown_error: Option<String>,
 }
 
 /// Whether `name` (a filename or URL path) looks like a Markdown document.

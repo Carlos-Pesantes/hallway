@@ -525,6 +525,7 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
                     image: None,
                     size: None,
                     markdown: None,
+                    markdown_error: None,
                 },
             };
         }
@@ -572,6 +573,7 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
                 image,
                 size: Some(size),
                 markdown,
+                markdown_error: None,
             },
         };
     }

@@ -373,7 +373,7 @@ pub fn parse_html(original_url: &str, final_url: &str, html: &str) -> Option<Lin
             preview: true,
         });
 
-    Some(LinkPreview { url: original_url.to_string(), title, subtitle, site, image, size: None, markdown: None })
+    Some(LinkPreview { url: original_url.to_string(), title, subtitle, site, image, size: None, markdown: None, markdown_error: None })
 }
 
 fn clean_text(s: &str) -> String {

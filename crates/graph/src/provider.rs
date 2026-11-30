@@ -727,7 +727,11 @@ impl GraphProvider {
             }
             Job::Image { id } => self.out.push(ProviderEvent::ImageFailed { id, error }),
             Job::LinkPreview { url } | Job::MessagePreview { url } => self.out.push(ProviderEvent::LinkPreviewFailed { url }),
-            Job::MarkdownContent { preview } => self.out.push(ProviderEvent::LinkPreview { preview: *preview }),
+            Job::MarkdownContent { preview } => {
+                let mut preview = *preview;
+                preview.markdown_error = Some(format!("Couldn't load Markdown content ({error})."));
+                self.out.push(ProviderEvent::LinkPreview { preview });
+            }
             Job::Profile { person } => {
                 let display_name = self.people.get(&person).map_or_else(|| person.to_string(), |p| p.display_name.clone());
                 self.out.push(ProviderEvent::Profile {
@@ -853,18 +857,31 @@ impl GraphProvider {
                 Ok(())
             }
             Job::LinkPreview { url } => parse::<wire::DriveItem>(text).map(|item| {
-                let preview = crate::previews::from_drive_item(&url, &item);
-                if crate::previews::is_markdown_item(&url, &item)
-                    && let Some(path) = crate::previews::share_content_path(&url)
-                {
-                    self.start(Job::MarkdownContent { preview: Box::new(preview) }, Request::get(self.url(&path)));
+                let mut preview = crate::previews::from_drive_item(&url, &item);
+                if crate::previews::is_markdown_file(&url, &item) {
+                    if let Some(why) = crate::previews::markdown_size_error(&item) {
+                        preview.markdown_error = Some(why);
+                        self.out.push(ProviderEvent::LinkPreview { preview });
+                    } else if let Some(path) = crate::previews::item_content_path(&url, &item) {
+                        self.start(Job::MarkdownContent { preview: Box::new(preview) }, Request::get(self.url(&path)));
+                    } else {
+                        self.out.push(ProviderEvent::LinkPreview { preview });
+                    }
                 } else {
                     self.out.push(ProviderEvent::LinkPreview { preview });
                 }
             }),
             Job::MarkdownContent { preview } => {
                 let mut preview = *preview;
-                preview.markdown = crate::previews::decode_markdown(&response.body);
+                match crate::previews::decode_markdown(&response.body) {
+                    Ok(md) => {
+                        preview.markdown = Some(md);
+                        preview.markdown_error = None;
+                    }
+                    Err(why) => {
+                        preview.markdown_error = Some(why);
+                    }
+                }
                 self.out.push(ProviderEvent::LinkPreview { preview });
                 Ok(())
             }

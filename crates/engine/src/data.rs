@@ -272,9 +272,21 @@ pub(crate) fn request_previews(state: &mut State) {
         }
     }
     for url in urls {
-        if !state.data.previews.contains_key(&url) {
-            state.data.previews.insert(url.clone(), PreviewState::Loading);
-            state.queue.push_back(ProviderRequest::LoadPreview { url });
+        match state.data.previews.get(&url) {
+            None => {
+                state.data.previews.insert(url.clone(), PreviewState::Loading);
+                state.queue.push_back(ProviderRequest::LoadPreview { url });
+            }
+            Some(PreviewState::Ready(p))
+                if p.markdown.is_none()
+                    && p.markdown_error.is_none()
+                    && (hallway_model::is_markdown_name(&p.title) || hallway_model::is_markdown_name(&url))
+                    && state.data.markdown_tried.insert(url.clone()) =>
+            {
+                // Cached preview from an earlier saved copy before Markdown content was fetched.
+                state.queue.push_back(ProviderRequest::LoadPreview { url });
+            }
+            _ => {}
         }
     }
 }
@@ -527,6 +539,8 @@ pub(crate) struct Data {
     pub(crate) encoded: HashMap<ImageId, Arc<Vec<u8>>>,
     /// Photos shown from the saved copy, asked for again in the background in case they changed.
     pub(crate) stale: HashSet<ImageId>,
+    /// Markdown preview URLs already fetched (or retried after a stale saved copy) this session.
+    pub(crate) markdown_tried: HashSet<String>,
     /// The provider's answer to the latest search: its id and messages.
     pub(crate) search_hits: (u64, Vec<Message>),
     pub(crate) provider: Option<ProviderInfo>,
@@ -983,6 +997,7 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         }
         ProviderEvent::ImageFailed { id, error } => image_failed(state, id, error),
         ProviderEvent::LinkPreview { preview } => {
+            state.data.markdown_tried.insert(preview.url.clone());
             state.data.previews.insert(preview.url.clone(), PreviewState::Ready(Box::new(preview)));
         }
         ProviderEvent::LinkPreviewFailed { url } => preview_failed(state, url),

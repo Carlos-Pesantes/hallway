@@ -225,6 +225,7 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
             }),
             size: Some(120 * 1024),
             markdown: None,
+            markdown_error: None,
         },
     });
     session.settle(&mut provider);
@@ -249,4 +250,27 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
         )
     });
     assert!(has_preview, "restored timeline renders the link preview and its thumbnail immediately before any network answer");
+}
+
+#[test]
+fn stale_saved_markdown_preview_without_content_refetches_on_open() {
+    let url = "https://contoso.sharepoint.com/sites/eng/Shared%20Documents/notes.md";
+    let mut h = Harness::new("new-user");
+    h.run("chat.send", json!({"text": format!("See {url}")}));
+    // Simulate an older saved copy that cached file metadata before Markdown content existed.
+    let mut stale = h.session.saved_copy().expect("saved copy");
+    for p in &mut stale.previews {
+        if p.url == url {
+            p.markdown = None;
+        }
+    }
+    let scenario = Scenario::load("new-user").unwrap();
+    let mut provider = FixtureProvider::new(scenario.clone());
+    let mut reopened = Session::new(FixedClock(scenario.now));
+    assert!(reopened.restore(stale));
+    reopened.settle(&mut provider);
+    reopened.execute("document.open", &json!({"url": url, "title": "notes.md"})).unwrap();
+    reopened.settle(&mut provider);
+    let doc = reopened.view().document.expect("document viewer open");
+    assert!(doc.markdown.as_deref().is_some_and(|m| m.contains("notes")), "stale saved preview refetched Markdown: {doc:?}");
 }

@@ -1637,18 +1637,20 @@ fn markdown_file_attachment_fetches_content_and_opens_formatted_preview() {
         }]
     }]});
     let item = json!({
+        "id": "item-md-1",
         "name": "RUNBOOK.md",
         "size": 96,
         "file": {"mimeType": "text/markdown"},
+        "parentReference": {"driveId": "drive-studio"},
         "lastModifiedBy": {"user": {"displayName": "Rosa Diaz"}}
     });
     let md_body = "# Kiln Runbook\n\nCheck **cone 6** before opening.\n";
     let transport = tenant()
         .once(Method::Get, "/teams/t-1/channels/ch-gen/messages", Ok(Response::new(200, msgs.to_string())))
-        .on(Method::Get, "/driveItem?$select=name,size,file", 200, &item.to_string())
+        .on(Method::Get, "/driveItem?$select=id,name,size,file", 200, &item.to_string())
         .once(
             Method::Get,
-            "/driveItem/content",
+            "/drives/drive-studio/items/item-md-1/content",
             Ok(Response::new(302, "").with_header("Location", "https://contoso.sharepoint.com/download/runbook.md")),
         )
         .on(Method::Get, "https://contoso.sharepoint.com/download/runbook.md", 200, md_body);

@@ -201,6 +201,7 @@ fn external_previews_are_on_by_default_and_toggle_live_without_hiding_microsoft_
             image: None,
             size: None,
             markdown: None,
+            markdown_error: None,
         },
     });
     let previews = |h: &Harness| -> Vec<String> {

@@ -243,6 +243,7 @@ fn channel_mentions_render_with_slug_names_and_hash_autocomplete_notifies_curren
             image: None,
             size: None,
             markdown: None,
+            markdown_error: None,
         },
     });
     let sent_row_after = h

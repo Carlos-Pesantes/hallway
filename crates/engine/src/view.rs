@@ -1114,7 +1114,10 @@ fn document_view(state: &State) -> Option<DocumentView> {
             subtitle: p.subtitle.clone(),
             markdown: p.markdown.clone(),
             loading: false,
-            error: p.markdown.is_none().then(|| "Markdown preview isn't available for this file.".to_string()),
+            error: p
+                .markdown
+                .is_none()
+                .then(|| p.markdown_error.clone().unwrap_or_else(|| "Markdown preview isn't available for this file.".to_string())),
         }),
         Some(crate::data::PreviewState::Loading) => {
             Some(DocumentView { url: url.clone(), title: fallback_title.clone(), subtitle: None, markdown: None, loading: true, error: None })

@@ -2100,9 +2100,16 @@ fn run_document_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
     };
     state.ui.document = Some((url.to_string(), fallback, back));
     state.ui.focus = Focus::Document;
-    if state.data.has(Capability::Images) && !state.data.previews.contains_key(url) {
-        state.data.previews.insert(url.to_string(), crate::data::PreviewState::Loading);
-        state.queue.push_back(ProviderRequest::LoadPreview { url: url.to_string() });
+    if state.data.has(Capability::Images) {
+        let needs_fetch = match state.data.previews.get(url) {
+            None | Some(crate::data::PreviewState::Failed) => true,
+            Some(crate::data::PreviewState::Ready(p)) => p.markdown.is_none() && state.data.markdown_tried.insert(url.to_string()),
+            Some(crate::data::PreviewState::Loading) => false,
+        };
+        if needs_fetch {
+            state.data.previews.insert(url.to_string(), crate::data::PreviewState::Loading);
+            state.queue.push_back(ProviderRequest::LoadPreview { url: url.to_string() });
+        }
     }
     Ok(json!({"url": url}))
 }

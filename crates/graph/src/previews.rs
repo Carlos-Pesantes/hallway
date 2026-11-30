@@ -15,13 +15,24 @@ const MAX_MARKDOWN_CHARS: usize = 32_768;
 /// any other URL.
 pub(crate) fn share_item_path(url: &str) -> Option<String> {
     let encoded = encode_share_url(url)?;
-    Some(format!("/shares/u!{encoded}/driveItem?$select=name,size,file,folder,webUrl,lastModifiedBy&$expand=thumbnails"))
+    Some(format!("/shares/u!{encoded}/driveItem?$select=id,name,size,file,folder,webUrl,lastModifiedBy,parentReference&$expand=thumbnails"))
 }
 
-/// Graph path for downloading a shared OneDrive/SharePoint file's raw content.
-pub(crate) fn share_content_path(url: &str) -> Option<String> {
+/// Graph path for downloading a shared OneDrive/SharePoint file's raw content: prefers the
+/// canonical `/drives/{driveId}/items/{itemId}/content` path from the resolved `DriveItem`,
+/// falling back to `/shares/u!{encoded}/driveItem/content`.
+pub(crate) fn item_content_path(url: &str, item: &wire::DriveItem) -> Option<String> {
+    if !item.id.is_empty()
+        && let Some(drive) = item.parent_reference.as_ref().and_then(|p| p.drive_id.as_deref()).filter(|d| !d.is_empty())
+    {
+        return Some(format!("/drives/{}/items/{}/content", seg_part(drive), seg_part(&item.id)));
+    }
     let encoded = encode_share_url(url)?;
     Some(format!("/shares/u!{encoded}/driveItem/content"))
+}
+
+fn seg_part(s: &str) -> String {
+    s.replace('%', "%25").replace('/', "%2F").replace('?', "%3F").replace('#', "%23")
 }
 
 fn encode_share_url(url: &str) -> Option<String> {
@@ -33,10 +44,9 @@ fn encode_share_url(url: &str) -> Option<String> {
     Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(clean))
 }
 
-/// Whether `item` is a reasonably sized Markdown file whose content should be fetched for a
-/// formatted preview.
-pub(crate) fn is_markdown_item(url: &str, item: &wire::DriveItem) -> bool {
-    if item.folder.is_some() || item.size.is_some_and(|s| s > MAX_MARKDOWN_BYTES) {
+/// Whether `item` is a Markdown file (regardless of size).
+pub(crate) fn is_markdown_file(url: &str, item: &wire::DriveItem) -> bool {
+    if item.folder.is_some() {
         return false;
     }
     if item.name.as_deref().is_some_and(hallway_model::is_markdown_name) || hallway_model::is_markdown_name(url) {
@@ -48,24 +58,36 @@ pub(crate) fn is_markdown_item(url: &str, item: &wire::DriveItem) -> bool {
         .is_some_and(|m| m.eq_ignore_ascii_case("text/markdown") || m.eq_ignore_ascii_case("text/x-markdown"))
 }
 
+/// Reason a Markdown file shouldn't be fetched for preview (too large), or `None` when ok to fetch.
+pub(crate) fn markdown_size_error(item: &wire::DriveItem) -> Option<String> {
+    let size = item.size?;
+    (size > MAX_MARKDOWN_BYTES).then(|| format!("File is too large for preview ({}; limit 256 KB).", format_bytes(size)))
+}
+
 /// Decode raw UTF-8 Markdown bytes into clean normalized text, rejecting binary content and
 /// bounding length.
-pub(crate) fn decode_markdown(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_markdown(bytes: &[u8]) -> Result<String, String> {
     let limit = usize::try_from(MAX_MARKDOWN_BYTES).unwrap_or(usize::MAX);
-    if bytes.is_empty() || bytes.len() > limit || bytes.contains(&0) {
-        return None;
+    if bytes.is_empty() {
+        return Err("This Markdown file is empty.".into());
     }
-    let raw = std::str::from_utf8(bytes).ok()?;
+    if bytes.len() > limit {
+        return Err(format!("File is too large for preview ({}; limit 256 KB).", format_bytes(bytes.len() as u64)));
+    }
+    if bytes.contains(&0) {
+        return Err("File contains binary data instead of Markdown text.".into());
+    }
+    let raw = std::str::from_utf8(bytes).map_err(|_| "File isn't valid UTF-8 text.".to_string())?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n").replace('\r', "\n");
     let trimmed = trimmed.trim_end();
     if trimmed.trim().is_empty() {
-        return None;
+        return Err("This Markdown file is empty.".into());
     }
     if trimmed.chars().count() > MAX_MARKDOWN_CHARS {
         let cut: String = trimmed.chars().take(MAX_MARKDOWN_CHARS).collect();
-        Some(format!("{}\n\n…", cut.trim_end()))
+        Ok(format!("{}\n\n…", cut.trim_end()))
     } else {
-        Some(trimmed.to_string())
+        Ok(trimmed.to_string())
     }
 }
 
@@ -186,6 +208,7 @@ pub(crate) fn from_drive_item(url: &str, item: &wire::DriveItem) -> LinkPreview 
         image,
         size: item.size.filter(|&s| s > 0 && item.folder.is_none()),
         markdown: None,
+        markdown_error: None,
     }
 }
 
@@ -218,7 +241,16 @@ pub(crate) fn from_message(url: &str, m: &wire::ChatMessage) -> Option<LinkPrevi
         Some(subject) => format!("{author}: {subject}"),
         None => author.to_string(),
     };
-    Some(LinkPreview { url: url.to_string(), title, subtitle: snippet, site: Some("Teams message".into()), image: None, size: None, markdown: None })
+    Some(LinkPreview {
+        url: url.to_string(),
+        title,
+        subtitle: snippet,
+        site: Some("Teams message".into()),
+        image: None,
+        size: None,
+        markdown: None,
+        markdown_error: None,
+    })
 }
 
 fn share_site(url: &str) -> &'static str {
