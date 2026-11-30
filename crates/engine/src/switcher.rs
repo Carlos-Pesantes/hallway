@@ -5,10 +5,10 @@ use hallway_model::{ConversationId, MessageId};
 
 use crate::State;
 use crate::ui::BrowseKind;
-use crate::view::{conversation_label, conversation_label_for, current_chats, shown_in_sidebar};
+use crate::view::{conversation_label, conversation_label_for, current_chats, disambiguated_channel_label, full_name, shown_in_sidebar};
 
 /// Results offered at most.
-pub(crate) const MAX_RESULTS: usize = 10;
+pub(crate) const MAX_RESULTS: usize = 20;
 
 /// What a result is, for grouping results: people first (one-to-one chats), then channels,
 /// group chats and meetings.
@@ -138,12 +138,7 @@ pub(crate) fn rank(state: &State, query: &str) -> Vec<ConversationId> {
     let current = current_chats(state);
     let mut scored: Vec<(i64, bool, usize, usize, i64, ConversationId)> = Vec::new();
     for c in &data.conversations {
-        let (_, label, detail) = conversation_label_for(state, c);
-        let (_, raw, _) = conversation_label(data, c, false);
-        let label = label.to_lowercase();
-        let raw = raw.to_lowercase();
-        let detail = detail.unwrap_or_default().to_lowercase();
-        let score = if q.is_empty() { 0 } else { score(&q, &label, &detail).max(score(&q, &raw, &detail)) };
+        let score = if q.is_empty() { 0 } else { score_conversation(state, c, &q, false) };
         if !q.is_empty() && score == 0 {
             continue;
         }
@@ -153,7 +148,11 @@ pub(crate) fn rank(state: &State, query: &str) -> Vec<ConversationId> {
         scored.push((score, shown_in_sidebar(state, c, &current), mentions, unread, recent, c.id.clone()));
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then(b.3.cmp(&a.3)).then(b.4.cmp(&a.4)).then(a.5.cmp(&b.5)));
-    let mut best: Vec<ConversationId> = scored.into_iter().take(MAX_RESULTS).map(|s| s.5).collect();
+    // Keep up to MAX_RESULTS strong matches (prefix/word/substring/multi-token), and only pad
+    // with fuzzy subsequence matches (score < 100) while fewer than 10 results matched.
+    let strong = scored.iter().take_while(|s| s.0 >= 100).count();
+    let keep = if !q.is_empty() && strong >= 10 { strong.min(MAX_RESULTS) } else { MAX_RESULTS.min(scored.len()) };
+    let mut best: Vec<ConversationId> = scored.into_iter().take(keep).map(|s| s.5).collect();
     // The best matches, people first, then channels, group chats and meetings (each in order).
     if grouped(query) {
         best.sort_by_key(|id| data.conversation(id).map(Group::of));
@@ -177,17 +176,9 @@ pub(crate) fn browse(state: &State, kind: BrowseKind, query: &str) -> Vec<Conver
         })
         .filter_map(|c| {
             let (_, label, detail) = conversation_label_for(state, c);
-            let (_, raw, _) = conversation_label(data, c, false);
             let label = label.to_lowercase();
-            let raw = raw.to_lowercase();
-            let mut detail = detail.unwrap_or_default().to_lowercase();
-            if kind.chat_like() {
-                for p in &c.members {
-                    detail.push(' ');
-                    detail.push_str(&data.person_name(p).to_lowercase());
-                }
-            }
-            let score = if q.is_empty() { 1 } else { score(&q, &label, &detail).max(score(&q, &raw, &detail)) };
+            let detail = detail.unwrap_or_default().to_lowercase();
+            let score = if q.is_empty() { 1 } else { score_conversation(state, c, &q, kind.chat_like()) };
             let newest = if kind.chat_like() { data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp()) } else { 0 };
             (score > 0).then(|| (score, newest, label, detail, c.id.clone()))
         })
@@ -253,6 +244,54 @@ pub(crate) fn threads(state: &State, query: &str) -> Vec<ThreadRef> {
 /// it, or last wrote in it (`mine`), and never before threads were followed here.
 pub(crate) fn thread_seen(state: &State, root: &MessageId, mine: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
     state.ui.threads_seen.get(root).copied().max(mine).max(state.ui.threads_from)
+}
+
+/// Score a conversation against a lowercased query: checks the displayed label (including any
+/// local rename), original Teams name, disambiguated `team:channel-name`, full `"Team › Channel"`,
+/// detail/members, and multi-token queries spanning team and channel words.
+fn score_conversation(state: &State, c: &hallway_model::Conversation, q: &str, include_members: bool) -> i64 {
+    let q = q.trim_start_matches('#');
+    if q.is_empty() {
+        return 1;
+    }
+    let data = &state.data;
+    let (_, label, detail) = conversation_label_for(state, c);
+    let (_, raw, _) = conversation_label(data, c, false);
+    let label = label.to_lowercase();
+    let raw = raw.to_lowercase();
+    let mut detail = detail.unwrap_or_default().to_lowercase();
+    if include_members {
+        for p in &c.members {
+            detail.push(' ');
+            detail.push_str(&data.person_name(p).to_lowercase());
+        }
+    }
+    let mut best = score(q, &label, &detail).max(score(q, &raw, &detail));
+    let full = full_name(data, c).to_lowercase();
+    let disambig = if c.is_channel() { disambiguated_channel_label(data, c, true) } else { String::new() };
+    if !disambig.is_empty() {
+        if disambig.starts_with(q) {
+            best = best.max(250);
+        } else if disambig.contains(q) {
+            best = best.max(140);
+        }
+    }
+    if full.contains(q) {
+        best = best.max(140);
+    }
+    // Multi-word / punctuation-separated queries like "application support - critical incidents"
+    // or "app crit" match when every alphanumeric token appears across team + channel + detail.
+    let tokens: Vec<&str> = q.split(|ch: char| !ch.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    if tokens.len() >= 2 {
+        let combined = format!("{label} {raw} {full} {disambig} {detail}");
+        let words: Vec<&str> = combined.split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        if tokens.iter().all(|t| words.iter().any(|w| w.starts_with(t))) {
+            best = best.max(180);
+        } else if tokens.iter().all(|t| combined.contains(t)) {
+            best = best.max(120);
+        }
+    }
+    best
 }
 
 fn score(q: &str, label: &str, detail: &str) -> i64 {

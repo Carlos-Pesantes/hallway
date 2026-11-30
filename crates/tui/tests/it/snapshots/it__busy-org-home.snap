@@ -16,8 +16,8 @@ expression: "render_text(&host.session.view(), 120, 32)"
   # planning                 │        Can someone take a look at the budget review
   # platform                 │        ↳ 7 replies · last 03:37 · Pavel, Rosa, Tove
   # random                   │
-  # design-releases          │    TF  Tove Fairholm  04:22
-  # platform-releases        │        Can someone take a look at the quarterly plan
+  # design:releases          │    TF  Tove Fairholm  04:22
+  # platform:releases        │        Can someone take a look at the quarterly plan
   # reviews                  │        ↳ 6 replies · last 04:43 · Quinn, Pavel, Kaia
   # social                   │
   # standup                  │ ▎  PJ  Pavel Juniper  07:27

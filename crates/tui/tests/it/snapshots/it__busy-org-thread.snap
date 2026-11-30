@@ -16,8 +16,8 @@ expression: "render_text(&host.session.view(), 120, 32)"
   # planning                 │        Proposal for next week's release    │
   # platform                 │        👀 3                                │    II  Ines Ironwood  05:18
   # random                   │        ↳ 3 replies · last 07:36 · Kaia, L… │        Not sure, let me check with the
-  # design-releases          │                                            │        team.
-  # platform-releases        │    JP  Jonah Pebblestone  11:05            │
+  # design:releases          │                                            │        team.
+  # platform:releases        │    JP  Jonah Pebblestone  11:05            │
   # reviews                  │        Quick question about next week's    │    JP  Jonah Pebblestone  05:22
   # social                   │        release                             │        Done, see the updated doc.
 › # standup                  │        [Image]                             │

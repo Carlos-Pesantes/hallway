@@ -1161,6 +1161,22 @@ pub(crate) fn full_name(data: &Data, c: &Conversation) -> String {
     }
 }
 
+/// Disambiguated channel name used whenever two channels share the same base name:
+/// lowercase `team:channel-name` when channel slugs are on, or `Team › Channel` when off.
+pub(crate) fn disambiguated_channel_label(data: &Data, c: &Conversation, slug: bool) -> String {
+    let full = full_name(data, c);
+    if let ConversationKind::Channel { team } = &c.kind {
+        if slug {
+            let ch = c.name.as_deref().unwrap_or("channel");
+            data.teams.get(team).map_or_else(|| channel_slug(&full), |t| format!("{}:{}", channel_slug(&t.name), channel_slug(ch)))
+        } else {
+            full
+        }
+    } else {
+        full
+    }
+}
+
 /// (prefix, label, detail) of a conversation, respecting `state`'s channel naming preference.
 pub(crate) fn conversation_label_for(state: &State, c: &Conversation) -> (String, String, Option<String>) {
     conversation_label(&state.data, c, !state.ui.channel_slugs_off)
@@ -1305,7 +1321,7 @@ fn sections(state: &State) -> Sections {
     let mut channels: Vec<&Conversation> = shown.iter().copied().filter(|c| c.is_channel()).collect();
     let slug = !state.ui.channel_slugs_off;
     channels.sort_by_cached_key(|c| {
-        let (_, label, detail) = conversation_label(data, c, slug);
+        let (_, label, detail) = conversation_label_for(state, c);
         (label.to_lowercase(), detail.unwrap_or_default().to_lowercase())
     });
     let newest_first = |c: &&Conversation| (std::cmp::Reverse(data.last_activity(&c.id)), conversation_label(data, c, slug).1.to_lowercase());
@@ -1344,11 +1360,11 @@ fn sidebar(state: &State) -> SidebarView {
     let data = &state.data;
     let slug = !state.ui.channel_slugs_off;
     // Channels go by their own name (a team's main channel by the team's); two that read the
-    // same anywhere in the sidebar go by their team+channel names instead.
+    // same anywhere in the sidebar go by `#team:channel-name` lowercase instead.
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (_, _, members) in &list {
         for c in members.iter().filter_map(|id| data.conversation(id)).filter(|c| c.is_channel()) {
-            *seen.entry(conversation_label(data, c, slug).1.to_lowercase()).or_default() += 1;
+            *seen.entry(conversation_label_for(state, c).1.to_lowercase()).or_default() += 1;
         }
     }
     let sections = list
@@ -1359,20 +1375,11 @@ fn sidebar(state: &State) -> SidebarView {
                 .iter()
                 .filter_map(|cid| data.conversation(cid))
                 .map(|c| {
-                    let (prefix, label, detail) = conversation_label(data, c, slug);
+                    let (prefix, label, detail) = conversation_label_for(state, c);
                     let full_name = full_name(data, c);
-                    let (label, detail) = if let ConversationKind::Channel { team } = &c.kind {
+                    let (label, detail) = if c.is_channel() {
                         let clash = seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1);
-                        let shown = if clash {
-                            if slug {
-                                let ch = c.name.as_deref().unwrap_or("channel");
-                                data.teams.get(team).map_or_else(|| channel_slug(&full_name), |t| channel_slug(&format!("{} {ch}", t.name)))
-                            } else {
-                                full_name.clone()
-                            }
-                        } else {
-                            label
-                        };
+                        let shown = if clash { disambiguated_channel_label(data, c, slug) } else { label };
                         (shown, None)
                     } else {
                         (label, detail)
@@ -1559,6 +1566,18 @@ fn browser(state: &State, now: DateTime<Utc>) -> Option<BrowserView> {
     let total = all.len();
     let selected = b.selected.min(total.saturating_sub(1));
     let start = selected.saturating_sub(BROWSER_WINDOW / 2).min(total.saturating_sub(BROWSER_WINDOW));
+    let slug = !state.ui.channel_slugs_off;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    if b.kind == BrowseKind::Channels {
+        for hit in &all {
+            if let switcher::Hit::Conversation(id) = hit
+                && let Some(c) = data.conversation(id)
+                && c.is_channel()
+            {
+                *seen.entry(conversation_label_for(state, c).1.to_lowercase()).or_default() += 1;
+            }
+        }
+    }
     let rows: Vec<BrowserRow> = all
         .iter()
         .enumerate()
@@ -1571,6 +1590,11 @@ fn browser(state: &State, now: DateTime<Utc>) -> Option<BrowserView> {
             };
             let c = data.conversation(id)?;
             let (prefix, label, detail) = conversation_label_for(state, c);
+            let label = if c.is_channel() && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
+                disambiguated_channel_label(data, c, slug)
+            } else {
+                label
+            };
             let other = data.other_person(c);
             let detail = match &c.kind {
                 ConversationKind::Group => {
@@ -2506,6 +2530,16 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
     let data = &state.data;
     let ranked = switcher::switcher_hits(state, &sw.query);
     let groups = if switcher::grouped(&sw.query) { switcher::groups(state, &ranked) } else { Vec::new() };
+    let slug = !state.ui.channel_slugs_off;
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for hit in &ranked {
+        if let switcher::Hit::Conversation(id) = hit
+            && let Some(c) = data.conversation(id)
+            && c.is_channel()
+        {
+            *seen.entry(conversation_label_for(state, c).1.to_lowercase()).or_default() += 1;
+        }
+    }
     let results: Vec<SwitcherResult> = ranked
         .iter()
         .enumerate()
@@ -2531,6 +2565,11 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
             };
             let c = data.conversation(id)?;
             let (prefix, label, detail) = conversation_label_for(state, c);
+            let label = if c.is_channel() && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
+                disambiguated_channel_label(data, c, slug)
+            } else {
+                label
+            };
             let (unread, mentions) = data.unread(c);
             Some(SwitcherResult {
                 group: starts_group(&groups, i),

@@ -1159,6 +1159,9 @@ fn mark(p: &egui::Painter, c: egui::Pos2, prefix: &str, theme: &Theme) {
             p.circle_stroke(c, 4.0, Stroke::new(1.5, theme.error));
             p.line_segment([c + egui::vec2(-2.8, 2.8), c + egui::vec2(2.8, -2.8)], Stroke::new(1.5, theme.error));
         }
+        "◐" => {
+            p.circle_stroke(c, 4.0, Stroke::new(1.8, theme.mention));
+        }
         "○" => {
             p.circle_stroke(c, 4.0, Stroke::new(1.5, theme.muted));
         }

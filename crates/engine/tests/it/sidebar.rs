@@ -66,11 +66,58 @@ fn channels_go_by_their_own_names_with_the_team_only_where_names_clash() {
     let main = channels.rows.iter().find(|r| teams.contains(&r.label)).expect("a main channel under its team's slug name");
     assert_eq!(main.full_name.to_lowercase(), format!("{} › general", main.label));
     // One kept channel shares its name with one of the person's own: those two read with their
-    // team slug in front (`design-releases`, `platform-releases`), the rest stay short.
-    let clashing: Vec<&str> = channels.rows.iter().filter(|r| r.label.ends_with("-releases")).map(|r| r.label.as_str()).collect();
+    // team slug and a colon in front (`design:releases`, `platform:releases`), the rest stay short.
+    let clashing: Vec<&str> = channels.rows.iter().filter(|r| r.label.ends_with(":releases")).map(|r| r.label.as_str()).collect();
     assert_eq!(clashing.len(), 2, "{clashing:?}");
     assert!(channels.rows.len() > clashing.len() + 2, "the others stay short");
     assert!(channels.rows.iter().all(|r| r.detail.is_none()), "no team beside each channel");
+}
+
+#[test]
+fn duplicate_channels_disambiguate_as_team_colon_channel_and_support_local_rename() {
+    let mut s = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let teams = [("t-app", "Application Support"), ("t-ops", "Platform Ops"), ("t-sec", "Security Desk")];
+    for (tid, tname) in teams {
+        let team = hallway_model::TeamId::new(tid);
+        s.teams.push(hallway_model::Team { id: team.clone(), name: tname.into() });
+        s.conversations.push(hallway_model::Conversation {
+            id: hallway_model::ConversationId::new(format!("{tid}-crit")),
+            kind: hallway_model::ConversationKind::Channel { team },
+            name: Some("Critical Incidents".into()),
+            members: vec![s.me.clone()],
+            last_read: None,
+            muted: false,
+            last_activity: None,
+            last_read_at: None,
+            meeting_url: None,
+            primary: false,
+            meeting: false,
+            last_message: None,
+        });
+    }
+    let mut h = Harness::with(s);
+
+    // Multi-word query across team + channel finds the exact channel.
+    h.run("nav.quickSwitch", json!({"query": "Application Support - Critical Incidents"}));
+    let sw = h.view().quick_switcher.unwrap();
+    assert_eq!(sw.results.first().map(|r| r.conversation.as_str()), Some("t-app-crit"));
+    h.run("quickSwitch.setQuery", json!({"query": "app crit"}));
+    assert!(h.view().quick_switcher.unwrap().results.iter().any(|r| r.conversation.as_str() == "t-app-crit"));
+
+    // Searching "critical" returns all three disambiguated as lowercase `#team:channel-name`.
+    h.run("quickSwitch.setQuery", json!({"query": "critical"}));
+    let labels: Vec<String> = h.view().quick_switcher.unwrap().results.into_iter().map(|r| r.label).collect();
+    assert!(labels.contains(&"application-support:critical-incidents".to_string()), "{labels:?}");
+    assert!(labels.contains(&"platform-ops:critical-incidents".to_string()), "{labels:?}");
+    assert!(labels.contains(&"security-desk:critical-incidents".to_string()), "{labels:?}");
+    h.run("quickSwitch.close", json!({}));
+
+    // Opening two in the sidebar disambiguates both as `team:channel-name` lowercase.
+    h.open("t-app-crit");
+    h.open("t-ops-crit");
+    let channels = h.view().sidebar.sections.iter().find(|sec| sec.id == "channels").unwrap().rows.clone();
+    assert!(channels.iter().any(|r| r.conversation.as_str() == "t-app-crit" && r.label == "application-support:critical-incidents"));
+    assert!(channels.iter().any(|r| r.conversation.as_str() == "t-ops-crit" && r.label == "platform-ops:critical-incidents"));
 }
 
 #[test]

@@ -16,8 +16,8 @@ expression: "render_text(&host.session.view(), 120, 32)"
   # planning                 │ ──────────────────────────────────────── Today ────────────────────────────────────────
   # platform                 │
   # random                   │    DF  Dario Fairholm  14:54
-  # design-releases          │        Looking for feedback on the quarterly plan
-  # platform-releases        │
+  # design:releases          │        Looking for feedback on the quarterly plan
+  # platform:releases        │
   # reviews                  │   Elin, Femi, Greta +1  1 new                                           Mark read  Open
   # social                   │ ──────────────────────────────────────── Today ────────────────────────────────────────
   # standup                  │

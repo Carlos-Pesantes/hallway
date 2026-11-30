@@ -1,12 +1,13 @@
 ---
 source: crates/tui/tests/it/main.rs
+assertion_line: 32
 expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
   Unreads  10                │ #announcements
   Threads                   ╭ Jump to… ────────────────────────────────────────────────────╮
                             │> des▏                                                        │
-▾ Channels                  │Channels 9 · Meetings 1  Tab jumps                            │──────────────────────────
+▾ Channels                  │Channels 10 · Meetings 1  Tab jumps                           │──────────────────────────
   + Browse channels         │Channels                                                      │
 › # announcements           │ # design  Design › general                                   │
   # design                  │ # releases  Design                                           │
@@ -16,10 +17,10 @@ expression: "render_text(&host.session.view(), 120, 32)"
   # planning                │ # planning  Design                                           │
   # platform                │ # incidents  Design                                          │
   # random                  │ # standup  Design                                            │
-  # design-releases         │ # announcements  Design                                      │
-  # platform-releases       │Meetings                                                      │
-  # reviews                 │ + Design review  7 people                                    │
-  # social                  │                                                              │
+  # design:releases         │ # announcements  Design                                      │
+  # platform:releases       │ # reviews  Design                                            │
+  # reviews                 │Meetings                                                      │
+  # social                  │ + Design review  7 people                                    │
   # standup                 │                                                              │
                             │                                                              │
 ▾ Direct messages           │                                                              │
