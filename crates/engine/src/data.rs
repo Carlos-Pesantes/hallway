@@ -544,6 +544,9 @@ pub(crate) struct Data {
     /// Conversations kept from before the last snapshot that the listing hasn't reported again
     /// yet: gone if it ends without them.
     pub(crate) unconfirmed: HashSet<ConversationId>,
+    /// Temporary conversation placeholders created for search hits not yet in the chat/channel
+    /// list: kept out of the sidebar, Unreads, and saved copies until Graph returns real metadata.
+    pub(crate) transient: HashSet<ConversationId>,
     pub(crate) listing: Listing,
     /// Whose availability the provider was asked to keep current.
     pub(crate) watched: Vec<PersonId>,
@@ -755,48 +758,55 @@ impl Data {
     }
 
     /// Resolve a search hit's conversation id against known conversations: exact match first,
-    /// then a channel whose `<team>/<channel>` id ends with `/<id>` (when Microsoft Search omits
-    /// `teamId` and returns only the channel's `19:…@thread.tacv2` id).
+    /// then case-insensitive exact match, then a channel whose `<team>/<channel>` id ends with
+    /// `/<id>` (when Microsoft Search omits `teamId` and returns only the channel thread id).
     pub(crate) fn resolve_conversation_id(&self, conv: &ConversationId) -> ConversationId {
         if self.conversation(conv).is_some() {
             return conv.clone();
         }
-        let suffix = format!("/{}", conv.as_str());
-        self.conversations.iter().find(|c| c.is_channel() && c.id.as_str().ends_with(&suffix)).map_or_else(|| conv.clone(), |c| c.id.clone())
+        let target = conv.as_str();
+        if let Some(c) = self.conversations.iter().find(|c| c.id.as_str().eq_ignore_ascii_case(target)) {
+            return c.id.clone();
+        }
+        let suffix = format!("/{target}");
+        self.conversations
+            .iter()
+            .find(|c| {
+                c.is_channel()
+                    && c.id.as_str().len() > suffix.len()
+                    && c.id.as_str()[c.id.as_str().len() - suffix.len()..].eq_ignore_ascii_case(&suffix)
+            })
+            .map_or_else(|| conv.clone(), |c| c.id.clone())
     }
 
-    /// Ensure `conv` exists in `self.conversations` (and `self.index`) so opening a search hit
-    /// from an older conversation not yet in the initial list still opens a timeline and loads its
-    /// messages.
-    pub(crate) fn ensure_conversation(&mut self, conv: &ConversationId, hint_author: &PersonId) {
+    /// Ensure `conv` exists in `self.conversations` (and `self.index`) as a transient placeholder
+    /// so opening a search hit from an older conversation not yet in the initial list still opens
+    /// a timeline and fetches real chat metadata (`GET /chats/{id}?$expand=members`) without
+    /// spawning a fake DM in the sidebar or flooding Unreads.
+    pub(crate) fn ensure_conversation(&mut self, conv: &ConversationId, hint_sent: chrono::DateTime<chrono::Utc>) {
         if self.conversation(conv).is_some() {
             return;
         }
-        let (kind, name, members) = match conv.as_str().split_once('/') {
-            Some((team, _)) => (hallway_model::ConversationKind::Channel { team: hallway_model::TeamId::new(team) }, None, Vec::new()),
-            None => {
-                let mut members = Vec::new();
-                if let Some(me) = &self.me {
-                    members.push(me.clone());
-                }
-                if !hint_author.as_str().is_empty() && !members.contains(hint_author) {
-                    members.push(hint_author.clone());
-                }
-                (hallway_model::ConversationKind::Direct, None, members)
-            }
+        let raw = conv.as_str();
+        let (kind, name, meeting) = match raw.split_once('/') {
+            Some((team, _)) => (hallway_model::ConversationKind::Channel { team: hallway_model::TeamId::new(team) }, None, false),
+            None if raw.contains("meeting_") => (hallway_model::ConversationKind::Group, Some("Meeting".into()), true),
+            None if raw.ends_with("@thread.v2") => (hallway_model::ConversationKind::Group, None, false),
+            None => (hallway_model::ConversationKind::Direct, None, false),
         };
+        self.transient.insert(conv.clone());
         self.upsert(Conversation {
             id: conv.clone(),
             kind,
             name,
             primary: false,
-            members,
-            meeting: false,
+            members: Vec::new(),
+            meeting,
             meeting_url: None,
             muted: false,
             last_read: None,
-            last_read_at: None,
-            last_activity: None,
+            last_read_at: Some(hint_sent),
+            last_activity: Some(hint_sent),
             last_message: None,
         });
     }
@@ -868,6 +878,7 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
             let ids: Vec<ConversationId> = conversations.iter().map(|c| c.id.clone()).collect();
             for c in conversations {
                 data.unconfirmed.remove(&c.id);
+                data.transient.remove(&c.id);
                 data.upsert(c);
             }
             // A chat whose newest message is newer than any held (never loaded, or loaded before

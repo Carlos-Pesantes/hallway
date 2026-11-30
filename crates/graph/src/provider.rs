@@ -244,6 +244,9 @@ enum Job {
     CheckChats {
         list: ChatList,
     },
+    /// Fetch metadata (type, topic, members, read state) for a chat opened from search or cache
+    /// that wasn't in the initial `/me/chats` listing.
+    Chat,
 }
 
 /// A file on its way into a conversation.
@@ -705,6 +708,7 @@ impl GraphProvider {
                 }
             }
             Job::Check { .. } | Job::CheckChats { .. } => self.check_failed(error),
+            Job::Chat => {}
             Job::Edit { message, .. } => {
                 self.out.push(ProviderEvent::Failed { request: "editMessage".into(), client_ref: Some(message.to_string()), error })
             }
@@ -853,6 +857,15 @@ impl GraphProvider {
                     self.out.push(ProviderEvent::People { people });
                 }
                 self.out.push(ProviderEvent::SearchResults { id, messages });
+            }),
+            Job::Chat => parse::<wire::Chat>(text).map(|chat| {
+                let id = chat.id.clone();
+                self.chats.insert(id.clone(), chat.clone());
+                self.previews.entry(id.clone()).or_insert(chat);
+                if let Some((c, people)) = self.chat_conversation(&id) {
+                    self.learn(people);
+                    self.out.push(ProviderEvent::Conversations { conversations: vec![c], last: false, missing: false });
+                }
             }),
         };
         if let Err(e) = result {
@@ -1383,6 +1396,13 @@ impl GraphProvider {
 
     fn load(&mut self, conversation: &ConversationId, before: Option<&MessageId>, limit: u32) {
         let Some(target) = self.target(conversation, "loadMessages", None) else { return };
+        if before.is_none()
+            && let Target::Chat(id) = &target
+            && !self.chats.contains_key(id)
+        {
+            let info = Request::get(self.url(&format!("/chats/{}?$expand=members", seg(id))));
+            self.start(Job::Chat, info);
+        }
         let top = limit.clamp(1, MAX_PAGE);
         let request = match before {
             None => Request::get(match &target {
@@ -2007,6 +2027,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::LinkPreview { .. } | Job::MessagePreview { .. } => "loadPreview",
         Job::FilesFolder { .. } | Job::Upload { .. } | Job::Invite { .. } => "sendFile",
         Job::Search { .. } => "search",
+        Job::Chat => "chat",
         Job::SetPresence { .. } => "setPresence",
         Job::SetStatus { .. } => "setStatus",
         Job::TaskLists { .. } | Job::Task { .. } => "createReminder",

@@ -1184,7 +1184,17 @@ pub(crate) fn conversation_label(data: &Data, c: &Conversation, slug_channels: b
             let other = others.first().and_then(|p| data.people.get(*p));
             match other {
                 Some(p) => (presence_dot(p.presence).into(), p.display_name.clone(), p.status_text.clone()),
-                None => ("○".into(), "Just you".into(), None),
+                None => {
+                    let fallback = c.name.clone().or_else(|| {
+                        data.messages(&c.id)
+                            .iter()
+                            .rev()
+                            .find(|m| data.me.as_ref() != Some(&m.author))
+                            .and_then(|m| data.people.get(&m.author))
+                            .map(|p| p.display_name.clone())
+                    });
+                    ("○".into(), fallback.unwrap_or_else(|| "Just you".into()), None)
+                }
             }
         }
         ConversationKind::Group => {
@@ -1249,6 +1259,9 @@ pub(crate) fn current_chats(state: &State) -> HashSet<ConversationId> {
 /// Whether a conversation shows in the sidebar: kept there, open, or one of the current chats
 /// (`current_chats`, worked out once by the caller).
 pub(crate) fn shown_in_sidebar(state: &State, c: &Conversation, current: &HashSet<ConversationId>) -> bool {
+    if state.data.transient.contains(&c.id) {
+        return false;
+    }
     kept(state, &c.id) || state.ui.selected.as_ref() == Some(&c.id) || current.contains(&c.id) || current_meeting(state, c)
 }
 
@@ -1260,6 +1273,9 @@ fn current_meeting(state: &State, c: &Conversation) -> bool {
 
 /// `shown_in_sidebar` for one conversation.
 pub(crate) fn in_sidebar(state: &State, c: &Conversation) -> bool {
+    if state.data.transient.contains(&c.id) {
+        return false;
+    }
     kept(state, &c.id)
         || state.ui.selected.as_ref() == Some(&c.id)
         || current_meeting(state, c)

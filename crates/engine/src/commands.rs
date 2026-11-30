@@ -1227,6 +1227,9 @@ fn run_sidebar_add(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 /// Bring `conv` into the sidebar: a channel is kept there; a chat counts as active now (it shows
 /// with the recent ones and ages out with them, unless starred).
 fn add_to_sidebar(state: &mut crate::State, conv: &ConversationId) {
+    if state.data.transient.contains(conv) {
+        return;
+    }
     let now = state.now;
     if state.data.conversation(conv).is_some_and(|c| !c.is_channel()) {
         state.ui.touched.retain(|_, at| now - *at < chrono::Duration::days(TOUCHED_DAYS));
@@ -2126,7 +2129,7 @@ fn run_search_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
     state.ui.search = None;
     state.ui.focus = Focus::Timeline;
     m.conversation = state.data.resolve_conversation_id(&m.conversation);
-    state.data.ensure_conversation(&m.conversation, &m.author);
+    state.data.ensure_conversation(&m.conversation, m.sent);
     open(s, m.conversation.clone());
     let state = s.state_mut();
     // Prefer the real loaded message when already here (even if Microsoft Search returned a

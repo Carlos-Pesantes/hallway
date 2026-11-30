@@ -1020,23 +1020,39 @@ fn accepting_a_search_hit_from_an_unlisted_older_chat_opens_its_timeline() {
         "resource": {"@odata.type": "#microsoft.graph.chatMessage", "id": "old-msg-1", "createdDateTime": "2026-09-01T10:00:00Z",
             "chatId": "c-older-unlisted",
             "from": {"emailAddress": {"name": "Ama Serwaa", "address": "ama@contoso.example"}}}}]}]}]});
+    let chat_meta = json!({
+        "id": "c-older-unlisted",
+        "chatType": "group",
+        "topic": "Vendor invoices",
+        "viewpoint": {"lastMessageReadDateTime": "2026-09-02T10:00:00Z"},
+        "members": [
+            {"userId": "u-me", "displayName": "Rosa Diaz"},
+            {"userId": "u-ama", "displayName": "Ama Serwaa"},
+            {"userId": "u-bo", "displayName": "Bo Chen"}
+        ]
+    });
     let chat_msgs = json!({"value": [
         {"id": "old-msg-1", "createdDateTime": "2026-09-01T10:00:00Z", "from": {"user": {"id": "u-ama", "displayName": "Ama Serwaa"}},
             "body": {"contentType": "text", "content": "Old invoice link attached"}}
     ]});
-    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/search/query", 200, &answer.to_string()).on(
-        Method::Get,
-        "/chats/c-older-unlisted/messages",
-        200,
-        &chat_msgs.to_string(),
-    );
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/search/query", 200, &answer.to_string())
+        .on(Method::Get, "/chats/c-older-unlisted?$expand=members", 200, &chat_meta.to_string())
+        .on(Method::Get, "/chats/c-older-unlisted/messages", 200, &chat_msgs.to_string());
     let mut r = Run::new(transport, Some(tokens(60)));
     r.run("search.open", json!({"query": "invoice"}));
     let sv = r.view().search.unwrap();
     let idx = sv.results.iter().position(|x| x.message.as_str() == "old-msg-1").expect("unlisted chat hit found");
     r.run("search.accept", json!({"index": idx}));
-    let tl = r.view().timeline.expect("unlisted older chat opens a timeline, never 'No conversation is open'");
+    let view = r.view();
+    let tl = view.timeline.expect("unlisted older chat opens a timeline, never 'No conversation is open'");
     assert_eq!(tl.conversation.as_str(), "c-older-unlisted");
+    assert_eq!(tl.title, "Vendor invoices", "real group chat topic fetched from Graph, never 'Just you'");
+    assert!(
+        !view.sidebar.sections.iter().flat_map(|s| &s.rows).any(|row| row.label == "Just you"),
+        "never spawns a fake 'Just you' DM row in the sidebar"
+    );
     assert!(
         tl.rows.iter().any(|row| matches!(row, hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "old-msg-1" && m.selected)),
         "jumped to the loaded message"

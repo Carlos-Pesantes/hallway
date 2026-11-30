@@ -89,6 +89,9 @@ impl State {
     /// Whether `conv` asks for attention: unread and not muted; a meeting chat only when it
     /// mentions the person.
     pub(crate) fn wants_attention(&self, conv: &hallway_model::Conversation) -> bool {
+        if self.data.transient.contains(&conv.id) {
+            return false;
+        }
         let (unread, mentions) = self.data.unread(conv);
         unread > 0 && !self.is_muted(conv) && (!conv.meeting || mentions > 0)
     }

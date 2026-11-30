@@ -119,8 +119,8 @@ impl Session {
         let me = data.me.clone()?;
         let provider = data.provider.as_ref()?.id.clone();
         let page = usize::try_from(PAGE).unwrap_or(50);
-        let messages: Vec<Message> = data
-            .conversations
+        let conversations: Vec<Conversation> = data.conversations.iter().filter(|c| !data.transient.contains(&c.id)).cloned().collect();
+        let messages: Vec<Message> = conversations
             .iter()
             // Loaded this time, or kept from the last copy and not opened since.
             .filter(|c| data.loaded.contains(&c.id) || !data.messages(&c.id).is_empty())
@@ -148,9 +148,9 @@ impl Session {
                 me,
                 people: data.people.values().cloned().collect(),
                 teams: data.teams.values().cloned().collect(),
-                conversations: data.conversations.clone(),
+                conversations,
                 messages,
-                selected: self.state.ui.selected.clone(),
+                selected: self.state.ui.selected.clone().filter(|s| !data.transient.contains(s)),
                 drafts,
                 sidebar: Some(crate::settings::to_json(&self.state.ui)),
                 photos: self.saved_photos(),
@@ -207,9 +207,24 @@ impl Session {
         data.me = Some(copy.me);
         data.people = copy.people.into_iter().map(|p| (p.id.clone(), p)).collect();
         data.teams = copy.teams.into_iter().map(|t| (t.id.clone(), t)).collect();
-        data.set_conversations(copy.conversations);
+        // Drop any stale placeholder chats written by older builds (synthetic `mail:` members).
+        let mut stale_placeholders = std::collections::HashSet::new();
+        let clean_conversations: Vec<Conversation> = copy
+            .conversations
+            .into_iter()
+            .filter(|c| {
+                let bogus = c.members.iter().any(|m| m.as_str().starts_with("mail:"));
+                if bogus {
+                    stale_placeholders.insert(c.id.clone());
+                }
+                !bogus
+            })
+            .collect();
+        data.set_conversations(clean_conversations);
         for m in copy.messages {
-            data.insert(m);
+            if !stale_placeholders.contains(&m.conversation) {
+                data.insert(m);
+            }
         }
         for preview in copy.previews {
             data.previews.insert(preview.url.clone(), PreviewState::Ready(Box::new(preview)));
@@ -217,6 +232,10 @@ impl Session {
         let ui = &mut self.state.ui;
         if let Some(v) = &copy.sidebar {
             crate::settings::apply(ui, v);
+        }
+        if !stale_placeholders.is_empty() {
+            ui.sidebar.retain(|id| !stale_placeholders.contains(id));
+            ui.touched.retain(|id, _| !stale_placeholders.contains(id));
         }
         ui.selected = copy.selected.filter(|s| data.conversation(s).is_some());
         for (c, t, text) in copy.drafts {
