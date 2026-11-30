@@ -601,8 +601,8 @@ impl Data {
             Some(i) => {
                 if let Some(old) = self.conversations.get(i) {
                     // The provider's read marker can lag behind this app's (a message read as it
-                    // arrived): the later one stands.
-                    let behind = old.last_read_at.is_some_and(|o| c.last_read_at.is_none_or(|n| n < o));
+                    // arrived): the later one stands, and an equal timestamp keeps our message id.
+                    let behind = old.last_read_at.is_some_and(|o| c.last_read_at.is_none_or(|n| n <= o));
                     if behind || (c.last_read.is_none() && c.last_read_at.is_none()) {
                         c.last_read.clone_from(&old.last_read);
                         c.last_read_at = old.last_read_at;
@@ -1063,9 +1063,15 @@ fn message_posted(state: &mut State, message: Message, client_ref: Option<&str>)
     state.data.insert(message);
     if mine {
         set_read_marker(state, &conv, false);
-    } else if state.ui.selected.as_ref() == Some(&conv) && state.ui.window.in_front() && state.ui.kept_unread.as_ref() != Some(&conv) {
+    } else if reading_conversation(state, &conv) {
         set_read_marker(state, &conv, true);
     }
+}
+
+/// Whether the person is actively viewing `conv` right now (open in the main pane, window in
+/// front, not covered by a reader, and not deliberately marked unread).
+pub(crate) fn reading_conversation(state: &State, conv: &ConversationId) -> bool {
+    state.ui.selected.as_ref() == Some(conv) && state.ui.reader.is_none() && state.ui.window.in_front() && state.ui.kept_unread.as_ref() != Some(conv)
 }
 
 /// A request failed: a send (by `client_ref`), or anything else, said on the notice line.
@@ -1273,8 +1279,11 @@ fn messages_loaded(state: &mut State, conversation: ConversationId, messages: Ve
     state.data.loaded.insert(conversation.clone());
     state.data.loading.remove(&conversation);
     state.data.unreadable.remove(&conversation);
-    if state.ui.read_on_load.as_ref() == Some(&conversation) {
+    let wanted_read = state.ui.read_on_load.as_ref() == Some(&conversation);
+    if wanted_read {
         state.ui.read_on_load = None;
+    }
+    if wanted_read || (!older_page && reading_conversation(state, &conversation)) {
         mark_read(state, &conversation);
     }
 }

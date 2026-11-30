@@ -153,6 +153,18 @@ impl Session {
         let result = self.finish(spec, params, before, outcome);
         if input {
             self.state.ui.last_input = self.state.now;
+            if result.is_ok()
+                && let Some(conv) = self.state.ui.selected.clone()
+                && data::reading_conversation(&self.state, &conv)
+                && let Some(c) = self.state.data.conversation(&conv)
+                && {
+                    let (u, m) = self.state.data.unread(c);
+                    u > 0 || m > 0
+                }
+            {
+                data::mark_read(&mut self.state, &conv);
+                self.revision += 1;
+            }
         }
         result
     }

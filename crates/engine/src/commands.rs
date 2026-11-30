@@ -335,11 +335,13 @@ fn run_window(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     // Back at the window: what arrived in the open conversation meanwhile is seen now, with
     // the "new" line before it.
     if !was
-        && state.ui.window.in_front()
         && let Some(conv) = state.ui.selected.clone()
-        && state.ui.kept_unread.as_ref() != Some(&conv)
+        && crate::data::reading_conversation(state, &conv)
         && let Some(c) = state.data.conversation(&conv)
-        && state.data.unread(c).0 > 0
+        && {
+            let (u, m) = state.data.unread(c);
+            u > 0 || m > 0
+        }
     {
         crate::data::mark_read(state, &conv);
     }
@@ -2161,9 +2163,19 @@ fn run_reader_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 }
 
 fn run_reader_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
-    let ui = &mut s.state_mut().ui;
-    ui.reader = None;
-    ui.focus = Focus::Composer;
+    let state = s.state_mut();
+    state.ui.reader = None;
+    state.ui.focus = Focus::Composer;
+    if let Some(conv) = state.ui.selected.clone()
+        && crate::data::reading_conversation(state, &conv)
+        && let Some(c) = state.data.conversation(&conv)
+        && {
+            let (u, m) = state.data.unread(c);
+            u > 0 || m > 0
+        }
+    {
+        crate::data::mark_read(state, &conv);
+    }
     Ok(Value::Null)
 }
 
