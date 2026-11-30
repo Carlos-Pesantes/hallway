@@ -379,6 +379,9 @@ pub struct SidebarRow {
     pub avatar: Option<Avatar>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presence: Option<Presence>,
+    /// Semantic icon id for desktop vector rendering ("presenting", "call", "meeting", …).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_icon: Option<String>,
     /// Leading emoji from the person's active status (direct chats), for a compact badge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_emoji: Option<String>,
@@ -393,6 +396,23 @@ pub struct TimelineView {
     pub conversation: ConversationId,
     pub title: String,
     pub subtitle: Option<String>,
+    /// For one-to-one direct chats: structured person info so front-ends can draw crisp presence
+    /// badges and status icons matching the sidebar instead of text glyphs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_avatar: Option<Avatar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person_presence: Option<Presence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_emoji: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
+    /// The other person's custom status message (if set), separate from live Teams activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_status: Option<String>,
     pub rows: Vec<TimelineRow>,
     /// Nothing to show yet: the messages are on their way (kept ones show meanwhile).
     pub loading: bool,
@@ -456,6 +476,8 @@ pub struct ChannelMemberRow {
     pub name: String,
     pub presence: Presence,
     pub presence_dot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_icon: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_emoji: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -580,6 +602,9 @@ pub enum TimelineRow {
 pub struct MessageRow {
     pub id: MessageId,
     pub author: String,
+    /// Semantic icon id for desktop vector rendering of the author's active status/activity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_status_icon: Option<String>,
     /// Leading emoji of the author's active status (if any), for a compact inline badge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author_status_emoji: Option<String>,
@@ -753,66 +778,77 @@ fn format_status_tooltip(full: &str, until: Option<&str>) -> String {
     }
 }
 
-/// Icon for a live Teams presence activity ("Presenting", "In a call", …).
-fn activity_icon(activity: &str) -> Option<&'static str> {
+/// Semantic icon id + emoji fallback for a live Teams presence activity.
+fn activity_icon(activity: &str) -> Option<(&'static str, &'static str)> {
     match activity {
-        "Presenting" => Some("💻"),
-        "In a call" => Some("📞"),
-        "In a meeting" => Some("📅"),
-        "Focusing" => Some("🎧"),
-        "Urgent interruptions only" => Some("🔔"),
-        "Out of office" => Some("🌴"),
+        "Presenting" => Some(("presenting", "💻")),
+        "In a call" => Some(("call", "📞")),
+        "In a meeting" => Some(("meeting", "📅")),
+        "Focusing" => Some(("focus", "🎧")),
+        "Urgent interruptions only" => Some(("urgent", "🔔")),
+        "Out of office" => Some(("ooo", "🌴")),
         _ => None,
     }
 }
 
-/// Infer a matching icon when someone wrote a custom status message without a leading emoji.
-fn inferred_status_icon(text: &str) -> &'static str {
+/// Infer a semantic icon id + emoji fallback when someone wrote a plain-text custom status.
+fn inferred_status_icon(text: &str) -> (&'static str, &'static str) {
     let lower = text.to_ascii_lowercase();
     if lower.contains("present") || lower.contains("screen shar") || lower.contains("demo") {
-        "💻"
+        ("presenting", "💻")
     } else if lower.contains("on a call") || lower.contains("in a call") || lower.contains("phone") || lower.contains("calling") {
-        "📞"
+        ("call", "📞")
     } else if lower.contains("meeting") || lower.contains("standup") || lower.contains("sync") {
-        "📅"
+        ("meeting", "📅")
     } else if lower.contains("focus") || lower.contains("heads down") || lower.contains("deep work") || lower.contains("coding") {
-        "🎧"
+        ("focus", "🎧")
     } else if lower.contains("lunch") || lower.contains("dinner") || lower.contains("eating") || lower.contains("breakfast") {
-        "🍲"
+        ("lunch", "🍲")
     } else if lower.contains("coffee") || lower.contains("tea") || lower.contains("break") {
-        "☕"
+        ("coffee", "☕")
     } else if lower.contains("out of office")
         || lower.contains("ooo")
         || lower.contains("vacation")
         || lower.contains("pto")
         || lower.contains("holiday")
     {
-        "🌴"
+        ("ooo", "🌴")
     } else if lower.contains("remote") || lower.contains("from home") || lower.contains("wfh") {
-        "🏡"
+        ("remote", "🏡")
     } else if lower.contains("sick") || lower.contains("doctor") || lower.contains("dentist") {
-        "🤒"
+        ("sick", "🤒")
     } else if lower.contains("commut") || lower.contains("driving") || lower.contains("transit") || lower.contains("travel") {
-        "🚗"
+        ("commuting", "🚗")
     } else if lower.contains("right back") || lower.contains("brb") {
-        "⏳"
+        ("brb", "⏳")
     } else {
-        "💬"
+        ("note", "💬")
     }
 }
 
+struct StatusBadge {
+    icon: Option<String>,
+    emoji: String,
+    text: String,
+}
+
 /// Icon and tooltip shown to the right of `person`'s name: prefers their active custom status
-/// (leading emoji, or an inferred icon when plain text), falling back to their live Teams
-/// activity ("Presenting", "In a call", "In a meeting", "Focusing", "Out of office", …).
-fn status_badge(person: &hallway_model::Person, now: DateTime<Utc>, local: &time::Local) -> Option<(String, String)> {
+/// (using their chosen emoji, or a crisp semantic vector icon when plain text), falling back to
+/// their live Teams activity ("Presenting", "In a call", "In a meeting", "Focusing", "Out of office", …).
+fn status_badge(person: &hallway_model::Person, now: DateTime<Utc>, local: &time::Local) -> Option<StatusBadge> {
     if let Some((emoji, full, until)) = active_status(person, now, local) {
-        let icon = emoji.unwrap_or_else(|| inferred_status_icon(&full).to_string());
         let tip = format_status_tooltip(&full, until.as_deref());
-        return Some((icon, tip));
+        return Some(match emoji {
+            Some(e) => StatusBadge { icon: None, emoji: e, text: tip },
+            None => {
+                let (id, fallback) = inferred_status_icon(&full);
+                StatusBadge { icon: Some(id.to_string()), emoji: fallback.to_string(), text: tip }
+            }
+        });
     }
     let act = person.activity.as_deref()?;
-    let icon = activity_icon(act)?;
-    Some((icon.to_string(), act.to_string()))
+    let (id, fallback) = activity_icon(act)?;
+    Some(StatusBadge { icon: Some(id.to_string()), emoji: fallback.to_string(), text: act.to_string() })
 }
 
 /// A person shown as a picture.
@@ -1550,8 +1586,9 @@ fn sidebar(state: &State) -> SidebarView {
                         full_name,
                         avatar: other.map(|p| Avatar { initials: initials(&p.display_name), photo: data.ready_photo(&p.id) }),
                         presence: other.map(|p| p.presence),
-                        status_emoji: other_badge.as_ref().map(|(e, _)| e.clone()),
-                        status_text: other_badge.map(|(_, tip)| tip),
+                        status_icon: other_badge.as_ref().and_then(|b| b.icon.clone()),
+                        status_emoji: other_badge.as_ref().map(|b| b.emoji.clone()),
+                        status_text: other_badge.map(|b| b.text),
                     }
                 })
                 .collect();
@@ -2086,8 +2123,9 @@ impl Ctx<'_> {
         MessageRow {
             id: m.id.clone(),
             author: data.person_name(&m.author),
-            author_status_emoji: author_badge.as_ref().map(|(e, _)| e.clone()),
-            author_status: author_badge.map(|(_, tip)| tip),
+            author_status_icon: author_badge.as_ref().and_then(|b| b.icon.clone()),
+            author_status_emoji: author_badge.as_ref().map(|b| b.emoji.clone()),
+            author_status: author_badge.map(|b| b.text),
             time: self.local.clock(m.sent),
             full_time: self.local.full(m.sent),
             body,
@@ -2568,6 +2606,15 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
         }
         ConversationKind::Group => (label.clone(), detail),
     };
+    let other = matches!(conv.kind, ConversationKind::Direct).then(|| data.other_person(conv)).flatten();
+    let other_badge = other.and_then(|p| status_badge(p, ctx.now, &ctx.local));
+    let custom_status = other.and_then(|p| active_status(p, ctx.now, &ctx.local)).and_then(|(emoji, full, until)| {
+        let stripped = match emoji.as_deref() {
+            Some(e) => full.strip_prefix(e).map_or(full.as_str(), str::trim_start),
+            None => full.as_str(),
+        };
+        if stripped.is_empty() { until } else { Some(format_status_tooltip(stripped, until.as_deref())) }
+    });
     let empty = (!loading && rows.is_empty()).then(|| match &conv.kind {
         _ if let Some(why) = unreadable => format!("Couldn't load these messages: {why}. F5 tries again."),
         ConversationKind::Channel { .. } => format!("This is the very beginning of #{label}."),
@@ -2579,6 +2626,13 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
         conversation: conv.id.clone(),
         title,
         subtitle,
+        person_name: other.map(|p| p.display_name.clone()),
+        person_avatar: other.map(|p| Avatar { initials: initials(&p.display_name), photo: data.ready_photo(&p.id) }),
+        person_presence: other.map(|p| p.presence),
+        status_icon: other_badge.as_ref().and_then(|b| b.icon.clone()),
+        status_emoji: other_badge.as_ref().map(|b| b.emoji.clone()),
+        status_text: other_badge.map(|b| b.text),
+        custom_status,
         rows,
         loading,
         more,
@@ -2808,7 +2862,7 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         my_presence_kind: me_person.map(|p| p.presence),
         my_activity: me_person.and_then(|p| p.activity.clone()),
         my_status: me_status.as_ref().map(|(_, full, _)| full.clone()),
-        my_status_emoji: me_badge.map(|(e, _)| e),
+        my_status_emoji: me_badge.map(|b| b.emoji),
         my_status_until: me_status.and_then(|(_, _, until)| until),
         can_set_status: data.has(Capability::SetStatus),
         focus: state.ui.focus,
@@ -3006,8 +3060,9 @@ fn channel_details_view(state: &State) -> Option<ChannelDetailsView> {
                 name: data.person_name(&id),
                 presence,
                 presence_dot: presence_dot(presence).into(),
-                status_emoji: badge.as_ref().map(|(e, _)| e.clone()),
-                status_text: badge.map(|(_, tip)| tip),
+                status_icon: badge.as_ref().and_then(|b| b.icon.clone()),
+                status_emoji: badge.as_ref().map(|b| b.emoji.clone()),
+                status_text: badge.map(|b| b.text),
                 id,
             }
         })

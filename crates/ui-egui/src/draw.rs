@@ -196,9 +196,161 @@ fn paint_person(ui: &mut Ui, rect: egui::Rect, a: &hallway_engine::Avatar, prese
 
 /// A person's picture with their availability as a badge on its lower-right corner, ringed in
 /// `ring` (the colour behind it) so it reads against the picture. No badge when it isn't known.
-fn person(ui: &mut Ui, a: &hallway_engine::Avatar, presence: Option<Presence>, size: f32, ring: Color32, theme: &Theme) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+fn person(ui: &mut Ui, a: &hallway_engine::Avatar, presence: Option<Presence>, size: f32, ring: Color32, theme: &Theme) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     paint_person(ui, rect, a, presence, ring, theme);
+    r
+}
+
+/// Paint a compact (~10 px) monochrome vector icon representing a live Teams activity or inferred
+/// plain-text status so desktop never relies on bulky colour emoji bitmaps.
+fn paint_status_icon(p: &egui::Painter, c: egui::Pos2, kind: &str, color: Color32) {
+    let s = Stroke::new(1.25, color);
+    let thin = Stroke::new(1.1, color);
+    match kind {
+        // Monitor with upward share arrow inside.
+        "presenting" => {
+            let screen = egui::Rect::from_center_size(c - egui::vec2(0.0, 1.0), egui::vec2(10.0, 7.0));
+            p.rect_stroke(screen, 1.5, s, egui::StrokeKind::Middle);
+            p.line_segment([c + egui::vec2(-3.2, 4.4), c + egui::vec2(3.2, 4.4)], s);
+            p.line_segment([c + egui::vec2(0.0, 1.0), c + egui::vec2(0.0, -2.6)], thin);
+            p.line_segment([c + egui::vec2(-1.8, -0.8), c + egui::vec2(0.0, -2.6)], thin);
+            p.line_segment([c + egui::vec2(1.8, -0.8), c + egui::vec2(0.0, -2.6)], thin);
+        }
+        // Classic phone handset silhouette.
+        "call" => {
+            let pts = vec![
+                c + egui::vec2(-3.8, -2.4),
+                c + egui::vec2(-4.2, -0.4),
+                c + egui::vec2(-2.1, 2.1),
+                c + egui::vec2(0.4, 4.2),
+                c + egui::vec2(2.4, 3.8),
+                c + egui::vec2(3.9, 2.3),
+                c + egui::vec2(2.4, 1.0),
+                c + egui::vec2(1.3, 2.0),
+                c + egui::vec2(-2.0, -1.3),
+                c + egui::vec2(-1.0, -2.4),
+                c + egui::vec2(-2.3, -3.9),
+            ];
+            p.add(egui::Shape::closed_line(pts, s));
+        }
+        // Mini calendar with binding rings and two event dots.
+        "meeting" => {
+            let box_rect = egui::Rect::from_center_size(c + egui::vec2(0.0, 0.7), egui::vec2(9.2, 8.2));
+            p.rect_stroke(box_rect, 1.5, s, egui::StrokeKind::Middle);
+            p.line_segment([c + egui::vec2(-4.5, -1.0), c + egui::vec2(4.5, -1.0)], thin);
+            p.line_segment([c + egui::vec2(-2.2, -4.8), c + egui::vec2(-2.2, -2.8)], s);
+            p.line_segment([c + egui::vec2(2.2, -4.8), c + egui::vec2(2.2, -2.8)], s);
+            p.circle_filled(c + egui::vec2(-1.6, 1.8), 1.0, color);
+            p.circle_filled(c + egui::vec2(1.6, 1.8), 1.0, color);
+        }
+        // Mini headphones for focus time.
+        "focus" => {
+            let arc = vec![
+                c + egui::vec2(-3.9, 0.5),
+                c + egui::vec2(-3.4, -2.6),
+                c + egui::vec2(0.0, -4.3),
+                c + egui::vec2(3.4, -2.6),
+                c + egui::vec2(3.9, 0.5),
+            ];
+            p.add(egui::Shape::line(arc, s));
+            let left_cup = egui::Rect::from_min_max(c + egui::vec2(-4.6, 0.2), c + egui::vec2(-2.3, 4.1));
+            let right_cup = egui::Rect::from_min_max(c + egui::vec2(2.3, 0.2), c + egui::vec2(4.6, 4.1));
+            p.rect_stroke(left_cup, 1.2, s, egui::StrokeKind::Middle);
+            p.rect_stroke(right_cup, 1.2, s, egui::StrokeKind::Middle);
+        }
+        // Mini bell for urgent interruptions only.
+        "urgent" => {
+            let dome = vec![
+                c + egui::vec2(-3.3, 2.2),
+                c + egui::vec2(-2.7, -1.7),
+                c + egui::vec2(0.0, -4.0),
+                c + egui::vec2(2.7, -1.7),
+                c + egui::vec2(3.3, 2.2),
+            ];
+            p.add(egui::Shape::line(dome, s));
+            p.line_segment([c + egui::vec2(-4.2, 2.2), c + egui::vec2(4.2, 2.2)], s);
+            p.circle_filled(c + egui::vec2(0.0, 3.8), 1.0, color);
+        }
+        // Out-of-office exit arrow inside a circle.
+        "ooo" => {
+            p.circle_stroke(c, 4.5, s);
+            p.line_segment([c + egui::vec2(-2.2, 0.0), c + egui::vec2(2.2, 0.0)], s);
+            p.line_segment([c + egui::vec2(0.3, -1.9), c + egui::vec2(2.2, 0.0)], s);
+            p.line_segment([c + egui::vec2(0.3, 1.9), c + egui::vec2(2.2, 0.0)], s);
+        }
+        // Plate for lunch/meal status.
+        "lunch" => {
+            p.circle_stroke(c, 4.3, s);
+            p.circle_stroke(c, 2.1, thin);
+        }
+        // Mini coffee mug.
+        "coffee" => {
+            let cup = egui::Rect::from_min_max(c + egui::vec2(-4.2, -2.8), c + egui::vec2(1.8, 3.6));
+            p.rect_stroke(cup, 1.4, s, egui::StrokeKind::Middle);
+            let handle = vec![c + egui::vec2(1.8, -1.4), c + egui::vec2(3.9, -1.4), c + egui::vec2(3.9, 1.5), c + egui::vec2(1.8, 1.5)];
+            p.add(egui::Shape::line(handle, thin));
+            p.line_segment([c + egui::vec2(-4.5, 4.6), c + egui::vec2(2.4, 4.6)], thin);
+        }
+        // Mini house for remote / work from home.
+        "remote" => {
+            let roof = vec![c + egui::vec2(-4.5, -0.2), c + egui::vec2(0.0, -4.3), c + egui::vec2(4.5, -0.2)];
+            p.add(egui::Shape::line(roof, s));
+            let walls = vec![c + egui::vec2(-3.1, -0.8), c + egui::vec2(-3.1, 4.0), c + egui::vec2(3.1, 4.0), c + egui::vec2(3.1, -0.8)];
+            p.add(egui::Shape::line(walls, s));
+        }
+        // Medical cross inside a circle.
+        "sick" => {
+            p.circle_stroke(c, 4.5, s);
+            p.line_segment([c + egui::vec2(-2.2, 0.0), c + egui::vec2(2.2, 0.0)], s);
+            p.line_segment([c + egui::vec2(0.0, -2.2), c + egui::vec2(0.0, 2.2)], s);
+        }
+        // Mini car for commuting / travel.
+        "commuting" => {
+            let roof = vec![c + egui::vec2(-2.9, -0.3), c + egui::vec2(-1.7, -3.1), c + egui::vec2(1.7, -3.1), c + egui::vec2(2.9, -0.3)];
+            p.add(egui::Shape::line(roof, s));
+            let body = egui::Rect::from_min_max(c + egui::vec2(-4.3, -0.3), c + egui::vec2(4.3, 2.5));
+            p.rect_stroke(body, 1.0, s, egui::StrokeKind::Middle);
+            p.circle_filled(c + egui::vec2(-2.3, 3.4), 1.05, color);
+            p.circle_filled(c + egui::vec2(2.3, 3.4), 1.05, color);
+        }
+        // Mini clock for "be right back".
+        "brb" => {
+            p.circle_stroke(c, 4.4, s);
+            p.line_segment([c, c + egui::vec2(0.0, -2.5)], s);
+            p.line_segment([c, c + egui::vec2(2.1, 0.6)], s);
+        }
+        // Speech bubble for general plain-text status notes.
+        _ => {
+            let bubble = egui::Rect::from_min_max(c + egui::vec2(-4.3, -3.7), c + egui::vec2(4.3, 2.1));
+            p.rect_stroke(bubble, 1.8, s, egui::StrokeKind::Middle);
+            let tail = vec![c + egui::vec2(-2.0, 2.1), c + egui::vec2(-2.9, 4.2), c + egui::vec2(0.0, 2.1)];
+            p.add(egui::Shape::line(tail, thin));
+        }
+    }
+}
+
+/// Paint a compact status/activity badge centred at `c`: either a monochrome vector icon (for
+/// built-in activities and inferred plain-text statuses) or a subtly scaled custom emoji.
+fn paint_status_badge(p: &egui::Painter, c: egui::Pos2, icon: Option<&str>, emoji: Option<&str>, color: Color32) {
+    if let Some(kind) = icon {
+        paint_status_icon(p, c, kind, color);
+    } else if let Some(e) = emoji {
+        p.text(c, egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(11.5), color);
+    }
+}
+
+/// A compact hoverable status/activity badge placed directly beside a person's name.
+fn status_badge_widget(ui: &mut Ui, icon: Option<&str>, emoji: Option<&str>, tip: Option<&str>, theme: &Theme) {
+    if icon.is_none() && emoji.is_none() {
+        return;
+    }
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::hover());
+    paint_status_badge(ui.painter(), rect.center(), icon, emoji, theme.muted);
+    if let Some(t) = tip.or(emoji) {
+        r.widget_info(|| WidgetInfo::labeled(Role::Image, true, t));
+        r.on_hover_text(t);
+    }
 }
 
 /// How a person shows, in words, for screen readers and hover.
@@ -853,17 +1005,14 @@ fn channel_details_modal(ui: &mut Ui, d: &hallway_engine::ChannelDetailsView, th
                 for m in &d.members {
                     ui.horizontal(|ui| {
                         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
-                        mark(ui.painter(), dot_rect.center(), &m.presence_dot, theme);
+                        paint_presence_dot(ui.painter(), dot_rect.center(), 4.0, m.presence, theme.surface, theme);
                         let btn = ui.add(egui::Button::new(RichText::new(&m.name).size(BODY).color(theme.text)).frame(false));
                         btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &m.name));
                         if btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             act(actions, "channel.detailsClose", json!({}));
                             act(actions, "profile.open", json!({"person": m.id}));
                         }
-                        if let Some(emoji) = &m.status_emoji {
-                            let tip = m.status_text.as_deref().unwrap_or(emoji.as_str());
-                            ui.label(RichText::new(emoji).size(BODY)).on_hover_text(tip);
-                        }
+                        status_badge_widget(ui, m.status_icon.as_deref(), m.status_emoji.as_deref(), m.status_text.as_deref(), theme);
                     });
                 }
             }
@@ -1236,25 +1385,13 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
                 ui.set_min_height(height);
                 ui.set_max_width(row_w);
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let trailing = if has_badge {
-                    40.0
-                } else if row.has_draft || show_remove {
-                    26.0
-                } else {
-                    12.0
-                };
-                let emoji_space = if row.status_emoji.is_some() { 24.0 } else { 0.0 };
-                let w = (ui.available_width() - trailing - emoji_space).max(40.0);
+                let trailing = if has_badge { 40.0 } else { 24.0 };
+                let w = (ui.available_width() - trailing).max(40.0);
                 let b = match &row.avatar {
-                    Some(a) => person_row_button(ui, a, row.presence, text, row.selected, egui::vec2(w, height), theme),
+                    Some(a) => person_row_button(ui, a, row, text, egui::vec2(w, height), theme),
                     None => row_button(ui, Some(row.prefix.as_str()), text, None, row.selected, egui::vec2(w, height), theme),
                 };
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if let Some(emoji) = &row.status_emoji {
-                    let tip = row.status_text.as_deref().unwrap_or(emoji.as_str());
-                    let er = ui.add_sized(egui::vec2(20.0, height), egui::Label::new(RichText::new(emoji).size(BODY)).sense(Sense::hover()));
-                    er.on_hover_text(tip);
-                }
                 let mut rm_hovered = false;
                 if show_remove {
                     let rm = ui
@@ -1301,6 +1438,10 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, row.selected, &label));
         // The whole name where the row shortens it ("#Leadership" is Leadership › General).
         let r = if row.full_name == row.label { r } else { r.on_hover_text(&row.full_name) };
+        let r = match row.status_text.as_deref() {
+            Some(st) => r.on_hover_text(st),
+            None => r,
+        };
         let r = if row.unread_known { r } else { r.on_hover_text("Unread messages are not known until you open it.") };
         if row.selected && focused {
             r.request_focus();
@@ -1398,38 +1539,46 @@ const COMPACT_ROW_HEIGHT: f32 = 24.0;
 
 /// A sidebar person row: draws the selection/hover background behind both the avatar (with its
 /// presence dot ringed in the row's fill) and the name so the highlight never crops the badge.
+/// When the person has an active status/activity, its compact icon is painted directly after the
+/// name rather than right-aligned to the sidebar edge.
 fn person_row_button(
     ui: &mut Ui,
     a: &hallway_engine::Avatar,
-    presence: Option<Presence>,
+    row: &hallway_engine::SidebarRow,
     text: RichText,
-    selected: bool,
     size: egui::Vec2,
     theme: &Theme,
 ) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(size.x.max(40.0), size.y), Sense::click());
-    let bg = if selected {
+    let bg = if row.selected {
         theme.selection
     } else if r.hovered() {
         theme.chip
     } else {
         theme.sidebar
     };
-    if selected || r.hovered() {
+    if row.selected || r.hovered() {
         ui.painter().rect_filled(rect, 4, bg);
     }
     let av_top = rect.center().y - AVATAR_SMALL / 2.0;
     let av_rect = egui::Rect::from_min_size(egui::pos2(rect.left() + 4.0, av_top), egui::vec2(AVATAR_SMALL, AVATAR_SMALL));
-    paint_person(ui, av_rect, a, presence, bg, theme);
+    paint_person(ui, av_rect, a, row.presence, bg, theme);
     let left = av_rect.right() + 8.0;
+    let has_status = row.status_icon.is_some() || row.status_emoji.is_some();
+    let icon_reserve = if has_status { 18.0 } else { 0.0 };
     let galley = egui::WidgetText::from(text).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        (rect.right() - left - 6.0).max(12.0),
+        (rect.right() - left - 6.0 - icon_reserve).max(12.0),
         egui::TextStyle::Body,
     );
+    let text_w = galley.size().x;
     let y = rect.center().y - galley.size().y / 2.0;
     ui.painter().galley(egui::pos2(left, y), galley, theme.text);
+    if has_status {
+        let cx = (left + text_w + 10.0).min(rect.right() - 8.0);
+        paint_status_badge(ui.painter(), egui::pos2(cx, rect.center().y), row.status_icon.as_deref(), row.status_emoji.as_deref(), theme.muted);
+    }
     r
 }
 
@@ -1617,10 +1766,33 @@ fn settle_scroll_pass(ctx: &egui::Context, reason: &'static str) -> bool {
 
 fn timeline(ui: &mut Ui, t: &TimelineView, composer_view: Option<&ComposerView>, focus: Focus, theme: &Theme, actions: &mut Actions) {
     ui.horizontal(|ui| {
-        let r = ui.add(egui::Label::new(RichText::new(&t.title).strong().size(17.0).color(theme.text)).truncate());
-        r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &t.title));
-        if let Some(s) = t.subtitle.as_deref() {
-            ui.add(egui::Label::new(RichText::new(s).size(SMALL).color(theme.muted)).truncate());
+        if let Some(name) = t.person_name.as_deref() {
+            if let Some(av) = &t.person_avatar {
+                let pr = person(ui, av, t.person_presence, 24.0, theme.surface, theme);
+                if let Some(p) = t.person_presence.filter(|p| *p != Presence::Unknown) {
+                    pr.on_hover_text(presence_words(p));
+                }
+            } else if let Some(p) = t.person_presence.filter(|p| *p != Presence::Unknown) {
+                let (dot_rect, dr) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                paint_presence_dot(ui.painter(), dot_rect.center(), 4.5, p, theme.surface, theme);
+                dr.on_hover_text(presence_words(p));
+            }
+            let mut heading_label = name.to_string();
+            if let Some(p) = t.person_presence.filter(|p| *p != Presence::Unknown) {
+                heading_label.push_str(&format!(" ({})", presence_words(p)));
+            }
+            let r = ui.add(egui::Label::new(RichText::new(name).strong().size(17.0).color(theme.text)).truncate());
+            r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &heading_label));
+            status_badge_widget(ui, t.status_icon.as_deref(), t.status_emoji.as_deref(), t.status_text.as_deref(), theme);
+            if let Some(custom) = t.custom_status.as_deref() {
+                ui.add(egui::Label::new(RichText::new(custom).size(SMALL).color(theme.muted)).truncate());
+            }
+        } else {
+            let r = ui.add(egui::Label::new(RichText::new(&t.title).strong().size(17.0).color(theme.text)).truncate());
+            r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &t.title));
+            if let Some(s) = t.subtitle.as_deref() {
+                ui.add(egui::Label::new(RichText::new(s).size(SMALL).color(theme.muted)).truncate());
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if t.is_chat {
@@ -1914,10 +2086,13 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
                                 if ui.add(author_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     act(actions, "profile.open", json!({"message": m.id}));
                                 }
-                                if let Some(emoji) = &m.author_status_emoji {
-                                    let tip = m.author_status.as_deref().unwrap_or(emoji.as_str());
-                                    ui.label(RichText::new(emoji).size(BODY)).on_hover_text(tip);
-                                }
+                                status_badge_widget(
+                                    ui,
+                                    m.author_status_icon.as_deref(),
+                                    m.author_status_emoji.as_deref(),
+                                    m.author_status.as_deref(),
+                                    theme,
+                                );
                                 ui.label(RichText::new(&m.time).size(SMALL).color(theme.muted)).on_hover_text(&m.full_time);
                                 if m.edited {
                                     ui.label(RichText::new("(edited)").size(SMALL).color(theme.muted));
@@ -2502,7 +2677,9 @@ fn chat_row(ui: &mut Ui, row: &hallway_engine::BrowserRow, index: usize, follow_
     };
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(8.0, 6.0))).layout(Layout::left_to_right(Align::Center)));
     match &row.avatar {
-        Some(a) => person(&mut inner, a, row.presence, AVATAR_LIST, back, theme),
+        Some(a) => {
+            person(&mut inner, a, row.presence, AVATAR_LIST, back, theme);
+        }
         None => {
             let (r, _) = inner.allocate_exact_size(egui::vec2(AVATAR_LIST, AVATAR_LIST), Sense::hover());
             inner.painter().rect_filled(r, (AVATAR_LIST * 0.22).round(), theme.chip);

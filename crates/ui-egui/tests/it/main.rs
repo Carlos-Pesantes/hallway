@@ -634,3 +634,79 @@ fn sidebar_category_search_button_sits_inline_with_header() {
     h.run_steps(3);
     assert!(h.state().host.session.view().browser.is_some(), "clicking the inline search button opens the browser");
 }
+
+#[test]
+fn dm_status_icon_stays_steady_on_hover_and_header_uses_icon_not_glyph() {
+    let mut scenario = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let dm = scenario.conversations.iter().find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct)).expect("busy-org has a direct chat");
+    let dm_id = dm.id.clone();
+    let other_id = dm.members.iter().find(|id| **id != scenario.me).expect("other person in DM").clone();
+    let other = scenario.people.iter_mut().find(|p| p.id == other_id).expect("other person exists");
+    other.presence = hallway_model::Presence::Busy;
+    other.activity = Some("In a call".into());
+    other.status_text = None;
+    let other_name = other.display_name.clone();
+
+    let app = ChatApp::new(Host::from_scenario(scenario));
+    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    // Ensure the DM is read so hovering it reveals the remove button (the exact hover bounce trigger).
+    h.state_mut().host.execute("chat.markRead", &serde_json::json!({"conversation": dm_id})).unwrap();
+    h.run_steps(3);
+
+    let view = h.state().host.session.view();
+    let dm_row = view.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.conversation == dm_id).expect("DM row in sidebar");
+    assert_eq!(dm_row.status_icon.as_deref(), Some("call"));
+    assert_eq!(dm_row.status_text.as_deref(), Some("In a call"));
+
+    let row_rect = |h: &Harness<'_, ChatApp>| {
+        h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(other_name.as_str()) && l.contains("status: In a call")))
+            .rect()
+    };
+    let before = row_rect(&h);
+    h.hover_at(before.center());
+    h.run_steps(3);
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(&format!("Remove {other_name} from sidebar"))).is_some(),
+        "hovering a read DM row reveals the remove button"
+    );
+    let after = row_rect(&h);
+    assert!((after.left() - before.left()).abs() < 0.5, "DM row left edge must not shift on hover");
+    assert!(
+        (after.width() - before.width()).abs() < 0.5,
+        "DM row width must not shrink on hover (would bounce the status icon): before={before:?}, after={after:?}"
+    );
+
+    // Open the DM and verify the header shows the clean person name + compact status icon (no "⊘" or plain "In a call" subtitle).
+    h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(other_name.as_str()) && l.contains("status: In a call")))
+        .click();
+    h.run_steps(4);
+    let tl = h.state().host.session.view().timeline.expect("DM timeline open");
+    assert_eq!(tl.person_name.as_deref(), Some(other_name.as_str()));
+    assert_eq!(tl.status_icon.as_deref(), Some("call"));
+    assert_eq!(tl.custom_status, None);
+
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.contains('⊘'))).is_none(), "DM header must not draw the ⊘ glyph");
+    let heading = h.get_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with(other_name.as_str())));
+    let heading_rect = heading.rect();
+
+    // No raw "In a call" text subtitle beside the header name — only the compact status icon.
+    assert!(
+        h.query_by(|n| n.role() == Role::Label && n.value().as_deref() == Some("In a call")).is_none(),
+        "DM header must not render raw 'In a call' text instead of the icon"
+    );
+    let header_icon = h
+        .get_all_by(|n| n.role() == Role::Image && n.label().as_deref() == Some("In a call"))
+        .find(|n| (n.rect().center().y - heading_rect.center().y).abs() < 4.0)
+        .expect("DM header shows the compact status icon beside the person's name");
+    let icon_rect = header_icon.rect();
+    assert!(icon_rect.left() >= heading_rect.right() - 2.0, "status icon sits right of the header name");
+    assert!(icon_rect.width() <= 20.0, "header status badge is a compact icon, not raw text: width={}", icon_rect.width());
+}
