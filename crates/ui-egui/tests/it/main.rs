@@ -620,3 +620,17 @@ fn inline_message_links_expose_link_role_and_open_on_click() {
     h.run_steps(3);
     assert!(ran(&h, "link.open"), "clicking the accessible inline link runs link.open");
 }
+
+#[test]
+fn sidebar_category_search_button_sits_inline_with_header() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.run_steps(3);
+    let header_rect = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channels")).rect();
+    let search_node = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Browse channels"));
+    let search_rect = search_node.rect();
+    assert!((header_rect.center().y - search_rect.center().y).abs() < 2.0, "search icon shares the category header row");
+    assert!(search_rect.left() >= header_rect.right() - 1.0, "search icon sits to the right of the category name");
+    search_node.click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().browser.is_some(), "clicking the inline search button opens the browser");
+}

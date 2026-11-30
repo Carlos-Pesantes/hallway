@@ -1173,33 +1173,50 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
     if s.collapsed && s.unread > 0 {
         title.push_str(&format!("  ({} unread)", s.unread));
     }
-    // Its triangle where the rows have their marks, its title where they have their names.
-    let size = egui::vec2(ui.available_width() - 40.0, COMPACT_ROW_HEIGHT);
-    let r = row_button(
-        ui,
-        Some(if s.collapsed { "▸" } else { "▾" }),
-        strong(ui, RichText::new(&title).size(BODY)).color(theme.muted),
-        None,
-        false,
-        size,
-        theme,
-    );
-    r.widget_info(|| WidgetInfo::selected(Role::Button, true, !s.collapsed, &title));
-    if r.clicked() {
-        act(actions, "sidebar.toggleSection", json!({"section": s.id}));
-    }
+    // Its triangle where the rows have their marks, its title where they have their names,
+    // and an inline search icon button on the right when the section offers browsing all items.
+    let row_w = ui.available_width();
+    let action_w = if s.action.is_some() { 26.0 } else { 0.0 };
+    ui.horizontal(|ui| {
+        ui.set_max_width(row_w);
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let size = egui::vec2((row_w - action_w - 8.0).max(60.0), COMPACT_ROW_HEIGHT);
+        let r = row_button(
+            ui,
+            Some(if s.collapsed { "▸" } else { "▾" }),
+            strong(ui, RichText::new(&title).size(BODY)).color(theme.muted),
+            None,
+            false,
+            size,
+            theme,
+        );
+        r.widget_info(|| WidgetInfo::selected(Role::Button, true, !s.collapsed, &title));
+        if r.clicked() {
+            act(actions, "sidebar.toggleSection", json!({"section": s.id}));
+        }
+        if let Some(a) = &s.action {
+            let (rect, sr) = ui.allocate_exact_size(egui::vec2(24.0, COMPACT_ROW_HEIGHT), Sense::click());
+            let sr = sr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&a.label);
+            sr.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
+            let color = if sr.hovered() { theme.accent } else { theme.muted };
+            if sr.hovered() {
+                ui.painter().rect_filled(rect.shrink(2.0), 4.0, theme.chip);
+            }
+            // Paint a crisp magnifying glass so it scales cleanly without relying on font glyphs.
+            let c = rect.center() - egui::vec2(1.5, 1.5);
+            let radius = 4.2;
+            let p = ui.painter();
+            p.circle_stroke(c, radius, Stroke::new(1.5, color));
+            p.line_segment([c + egui::vec2(3.0, 3.0), c + egui::vec2(6.5, 6.5)], Stroke::new(1.6, color));
+            if pointed(ui, &sr) {
+                act(actions, &a.command, a.params.clone());
+            }
+        }
+    });
     if let Some(empty) = &s.empty
         && s.rows.is_empty()
     {
         ui.label(RichText::new(empty).size(SMALL).color(theme.muted));
-    }
-    if let Some(a) = &s.action {
-        let size = egui::vec2(ui.available_width() - 40.0, COMPACT_ROW_HEIGHT);
-        let r = row_button(ui, Some("+"), RichText::new(&a.label).size(BODY).color(theme.accent), None, false, size, theme);
-        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
-        if r.clicked() {
-            act(actions, &a.command, a.params.clone());
-        }
     }
     // A list of channels, with no pictures to fill its rows, is drawn closer together.
     let height = if s.rows.iter().all(|r| r.avatar.is_none()) { COMPACT_ROW_HEIGHT } else { ROW_HEIGHT };

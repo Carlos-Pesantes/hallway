@@ -766,15 +766,15 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
     let mut selected_line = 0usize;
     // Photos over avatars: the line they are on, and the picture.
     let mut photos: Vec<(usize, String, Option<Badge>)> = Vec::new();
-    // What a click on a line runs.
-    let mut clicks: Vec<(usize, String, serde_json::Value)> = Vec::new();
+    // What a click on a line runs: `(line, x_offset, width_opt, command, params)`.
+    let mut clicks: Vec<(usize, u16, Option<u16>, String, serde_json::Value)> = Vec::new();
     let has_selected = sb.sections.iter().flat_map(|s| &s.rows).any(|r| r.selected);
-    clicks.push((lines.len(), "nav.quickSwitch".into(), serde_json::json!({})));
+    clicks.push((lines.len(), 0, None, "nav.quickSwitch".into(), serde_json::json!({})));
     lines.push(Line::styled(truncate("  Jump to…  Ctrl+K", w), t.dim()));
     for s in &sb.shortcuts {
         let mark = if s.selected { "› " } else { "  " };
         let text = if s.new > 0 { format!("{mark}{}  {}", s.label, s.new) } else { format!("{mark}{}", s.label) };
-        clicks.push((lines.len(), s.command.clone(), s.params.clone()));
+        clicks.push((lines.len(), 0, None, s.command.clone(), s.params.clone()));
         let style = if s.selected {
             t.selection
         } else if s.new > 0 {
@@ -793,14 +793,26 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
         if s.collapsed && s.unread > 0 {
             title.push_str(&format!("  {} unread", s.unread));
         }
-        clicks.push((lines.len(), "sidebar.toggleSection".into(), serde_json::json!({"section": s.id})));
-        lines.push(Line::styled(truncate(&title, w), t.dim().add_modifier(Modifier::BOLD)));
+        let header_line = lines.len();
+        clicks.push((header_line, 0, None, "sidebar.toggleSection".into(), serde_json::json!({"section": s.id})));
+        if let Some(a) = &s.action {
+            let tag = "Find";
+            let tag_w = tag.width();
+            let title_room = w.saturating_sub(tag_w + 2);
+            let shown_title = truncate(&title, title_room);
+            let pad = w.saturating_sub(shown_title.width() + tag_w + 1);
+            let tag_x = u16::try_from(shown_title.width() + pad).unwrap_or(0);
+            clicks.push((header_line, tag_x, Some(u16::try_from(tag_w).unwrap_or(0)), a.command.clone(), a.params.clone()));
+            lines.push(Line::from(vec![
+                Span::styled(shown_title, t.dim().add_modifier(Modifier::BOLD)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(tag, Style::new().fg(t.accent)),
+            ]));
+        } else {
+            lines.push(Line::styled(truncate(&title, w), t.dim().add_modifier(Modifier::BOLD)));
+        }
         if let Some(e) = &s.empty {
             lines.push(Line::styled(format!("  {}", truncate(e, w.saturating_sub(2))), t.dim().add_modifier(Modifier::ITALIC)));
-        }
-        if let Some(a) = &s.action {
-            clicks.push((lines.len(), a.command.clone(), a.params.clone()));
-            lines.push(Line::styled(format!("  + {}", truncate(&a.label, w.saturating_sub(4))), Style::new().fg(t.accent)));
         }
         for r in &s.rows {
             // Unread and selection also show as marks, not only as bold or colour (AGENTS.md rule 21).
@@ -834,7 +846,7 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
             if let Some(p) = photo {
                 photos.push((lines.len(), p, presence_badge(r.presence, t)));
             }
-            clicks.push((lines.len(), "nav.select".into(), serde_json::json!({"conversation": r.conversation})));
+            clicks.push((lines.len(), 0, None, "nav.select".into(), serde_json::json!({"conversation": r.conversation})));
             let mark = row_mark(r, style, t, covered);
             let marked: usize = mark.iter().map(Span::width).sum();
             let used = 2 + marked + 1 + label.width() + status_emoji.width() + detail.width() + badge.width();
@@ -873,10 +885,12 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
     let hovered_line = pics.mouse.scroll.hover.and_then(|(hx, hy)| {
         (hx >= inner.x && hx < inner.x + inner.width && hy >= inner.y && hy < inner.y + inner.height).then(|| start + usize::from(hy - inner.y))
     });
-    let clickable_lines: std::collections::HashSet<usize> = clicks.iter().map(|(l, _, _)| *l).collect();
-    for (line, command, params) in clicks.into_iter().filter(|(line, _, _)| (start..start + h).contains(line)) {
+    let clickable_lines: std::collections::HashSet<usize> = clicks.iter().map(|(l, _, _, _, _)| *l).collect();
+    for (line, x_off, width_opt, command, params) in clicks.into_iter().filter(|(line, _, _, _, _)| (start..start + h).contains(line)) {
         let y = inner.y + u16::try_from(line - start).unwrap_or(0);
-        pics.mouse.run(Rect { y, height: 1, ..inner }, &command, params);
+        let x = inner.x.saturating_add(x_off);
+        let width = width_opt.unwrap_or_else(|| inner.width.saturating_sub(x_off));
+        pics.mouse.run(Rect { x, y, width, height: 1 }, &command, params);
     }
     let visible: Vec<Line> = lines
         .into_iter()

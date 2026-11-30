@@ -7,30 +7,30 @@ expression: "render_text(&host.session.view(), 120, 32)"
   Unreads  10                │ Platform › standup · 13 members            │ #standup
   Threads                    │                                            │
                              │ ───────────────── Today ─────────────────  │    GK  Greta Kestrel  05:13
-▾ Channels                   │                                            │        Shipped the support rota
-  + Browse channels          │    GK  Greta Kestrel  05:13                │ ──────────────── 6 replies ────────────────
-  # announcements            │        Shipped the support rota            │
-  # design                   │        ↳ 6 replies · last 05:34 · Elin, I… │    EM  Elin Millbrook  05:14
-  # help                     │                                            │        Not sure, let me check with the
-  # incidents                │    KG  Kaia Greystone  07:27               │        team.
-  # mobile                   │        Proposal for next week's release    │
-  # planning                 │        👀 3                                │    II  Ines Ironwood  05:18
-  # platform                 │        ↳ 3 replies · last 07:36 · Kaia, L… │        Not sure, let me check with the
-  # random                   │                                            │        team.
-  # design:releases          │    JP  Jonah Pebblestone  11:05            │
-  # platform:releases        │        Quick question about next week's    │    JP  Jonah Pebblestone  05:22
-  # reviews                  │        release                             │        Done, see the updated doc.
-  # social                   │        [Image]                             │
-› # standup                  │        ▤ release-checklist.xlsx            │    II  Ines Ironwood  05:26
-                             │                                            │        +1, sounds good to me.
-▾ Direct messages            │                                            │
-  + All direct messages      │                                            │    JP  Jonah Pebblestone  05:30
-  + Platform crew  3 people  │                                            │        Done, see the updated doc.
-  + Cleo, Dario, Elin       •│                                            │        Done, see the updated doc.
-  A● Ada Ashgrove            │                                            │
-  D○ Dario Fairholm          │                                            │
+▾ Channels              Find │                                            │        Shipped the support rota
+  # announcements            │    GK  Greta Kestrel  05:13                │ ──────────────── 6 replies ────────────────
+  # design                   │        Shipped the support rota            │
+  # help                     │        ↳ 6 replies · last 05:34 · Elin, I… │    EM  Elin Millbrook  05:14
+  # incidents                │                                            │        Not sure, let me check with the
+  # mobile                   │    KG  Kaia Greystone  07:27               │        team.
+  # planning                 │        Proposal for next week's release    │
+  # platform                 │        👀 3                                │    II  Ines Ironwood  05:18
+  # random                   │        ↳ 3 replies · last 07:36 · Kaia, L… │        Not sure, let me check with the
+  # design:releases          │                                            │        team.
+  # platform:releases        │    JP  Jonah Pebblestone  11:05            │
+  # reviews                  │        Quick question about next week's    │    JP  Jonah Pebblestone  05:22
+  # social                   │        release                             │        Done, see the updated doc.
+› # standup                  │        [Image]                             │
+                             │        ▤ release-checklist.xlsx            │    II  Ines Ironwood  05:26
+▾ Direct messages       Find │                                            │        +1, sounds good to me.
+  + Platform crew  3 people  │                                            │
+  + Cleo, Dario, Elin       •│                                            │    JP  Jonah Pebblestone  05:30
+  A● Ada Ashgrove            │                                            │        Done, see the updated doc.
+  D○ Dario Fairholm          │                                            │        Done, see the updated doc.
   + Elin, Femi, Greta +1    •│                                            │
-  G◐ Greta Kestrel           │ ╭────────────────────────────────────────╮ │ ╭ Write ──────────────────────────────────╮
-  J⊘ Jonah Pebblestone       │ │Message #standup                        │ │ │▏Reply…                                  │
-  M⊘ Mira Elderfield         │ ╰────────────────────────────────────────╯ │ ╰─────────────────────────────────────────╯
+  G◐ Greta Kestrel           │                                            │
+  J⊘ Jonah Pebblestone       │                                            │
+  M⊘ Mira Elderfield         │ ╭────────────────────────────────────────╮ │ ╭ Write ──────────────────────────────────╮
+  + Data crew  6 people     •│ │Message #standup                        │ │ │▏Reply…                                  │
+  P● Pavel Juniper           │ ╰────────────────────────────────────────╯ │ ╰─────────────────────────────────────────╯
  Enter reply   Esc close thread   Alt+Enter new line   ↑ edit last   Shift+Tab messages   F6 pane

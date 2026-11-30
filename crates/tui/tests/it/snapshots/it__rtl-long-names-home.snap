@@ -7,14 +7,14 @@ expression: "render_text(&host.session.view(), 120, 32)"
   Unreads  2                 │ International Product Localisation and Accessibility Working Group › right-to-left-layo…
   Threads                    │
                              │ ───────────────────────────────────── Today · New ─────────────────────────────────────
-▾ Channels                   │
-  + Browse channels          │    لا   ليلى عبد الرحمن  13:30
-› # right-to-left-layout-an… │        مرحبا بالجميع! هل راجعتم التصميم الجديد للقائمة الجانبية؟ 🎨✨
-                             │        ↳ 1 reply · last 13:50 · יעל
-▾ Direct messages            │
-  + All direct messages      │    MO  Maximiliana Constantina von Oberhausen-Wittelsbach-Hohenlohe  14:00
-  + ليلى, יעל, Maximiliana  •│        This is a deliberately long message to check wrapping: it goes on and on with a
-  M○ Maximiliana Constanti… •│        link-like text example.invalid/a/very/long/path/that/should/wrap/somewhere… and
+▾ Channels              Find │
+› # right-to-left-layout-an… │    لا   ليلى عبد الرحمن  13:30
+                             │        مرحبا بالجميع! هل راجعتم التصميم الجديد للقائمة الجانبية؟ 🎨✨
+▾ Direct messages       Find │        ↳ 1 reply · last 13:50 · יעל
+  + ليلى, יעל, Maximiliana  •│
+  M○ Maximiliana Constanti… •│    MO  Maximiliana Constantina von Oberhausen-Wittelsbach-Hohenlohe  14:00
+                             │        This is a deliberately long message to check wrapping: it goes on and on with a
+                             │        link-like text example.invalid/a/very/long/path/that/should/wrap/somewhere… and
                              │        mixed scripts مرحبا שלום hello 🙂🙂🙂🙂🙂🙂🙂🙂
                              │
                              │

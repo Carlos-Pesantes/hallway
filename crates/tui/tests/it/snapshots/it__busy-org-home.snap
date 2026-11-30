@@ -7,30 +7,30 @@ expression: "render_text(&host.session.view(), 120, 32)"
   Unreads  10                │ Platform › announcements · 13 members
   Threads                    │
                              │ ────────────────────────────────────── Yesterday ──────────────────────────────────────
-▾ Channels                   │
-  + Browse channels          │    TF  Tove Fairholm  23:05
-› # announcements            │        Thanks everyone for the API migration
-  # design                   │ ──────────────────────────────────────── Today ────────────────────────────────────────
-  # help                     │
-  # incidents                │    SO  Sami Oakhurst  03:12
-  # mobile                   │        Can someone take a look at the budget review
-  # planning                 │        ↳ 7 replies · last 03:37 · Pavel, Rosa, Tove
-  # platform                 │
-  # random                   │    TF  Tove Fairholm  04:22
-  # design:releases          │        Can someone take a look at the quarterly plan
-  # platform:releases        │        ↳ 6 replies · last 04:43 · Quinn, Pavel, Kaia
-  # reviews                  │
-  # social                   │ ▎  PJ  Pavel Juniper  07:27
-  # standup                  │ ▎      @Sam Rivera Blocked on customer escalations
-                             │
-▾ Direct messages            │    RH  Rosa Hollowell  12:20
-  + All direct messages      │        Blocked on the quarterly plan
-  + Platform crew  3 people  │        [Image: Chart of build times this week]
-  + Cleo, Dario, Elin       •│        ┃ Build 482 passed
-  A● Ada Ashgrove            │        ┃ Branch: main
-  D○ Dario Fairholm          │        ┃ Duration: 6 min
-  + Elin, Femi, Greta +1    •│        ┃ ↗ Open build
-  G◐ Greta Kestrel           │ ╭ Write ───────────────────────────────────────────────────────────────────────────────╮
-  J⊘ Jonah Pebblestone       │ │▏Message #announcements                                                               │
-  M⊘ Mira Elderfield         │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
+▾ Channels              Find │
+› # announcements            │    TF  Tove Fairholm  23:05
+  # design                   │        Thanks everyone for the API migration
+  # help                     │ ──────────────────────────────────────── Today ────────────────────────────────────────
+  # incidents                │
+  # mobile                   │    SO  Sami Oakhurst  03:12
+  # planning                 │        Can someone take a look at the budget review
+  # platform                 │        ↳ 7 replies · last 03:37 · Pavel, Rosa, Tove
+  # random                   │
+  # design:releases          │    TF  Tove Fairholm  04:22
+  # platform:releases        │        Can someone take a look at the quarterly plan
+  # reviews                  │        ↳ 6 replies · last 04:43 · Quinn, Pavel, Kaia
+  # social                   │
+  # standup                  │ ▎  PJ  Pavel Juniper  07:27
+                             │ ▎      @Sam Rivera Blocked on customer escalations
+▾ Direct messages       Find │
+  + Platform crew  3 people  │    RH  Rosa Hollowell  12:20
+  + Cleo, Dario, Elin       •│        Blocked on the quarterly plan
+  A● Ada Ashgrove            │        [Image: Chart of build times this week]
+  D○ Dario Fairholm          │        ┃ Build 482 passed
+  + Elin, Femi, Greta +1    •│        ┃ Branch: main
+  G◐ Greta Kestrel           │        ┃ Duration: 6 min
+  J⊘ Jonah Pebblestone       │        ┃ ↗ Open build
+  M⊘ Mira Elderfield         │ ╭ Write ───────────────────────────────────────────────────────────────────────────────╮
+  + Data crew  6 people     •│ │▏Message #announcements                                                               │
+  P● Pavel Juniper           │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
  Enter send   Alt+Enter new line   Esc mark read   Ctrl+K jump   Alt+Shift+↓ next unread   ↑ edit last

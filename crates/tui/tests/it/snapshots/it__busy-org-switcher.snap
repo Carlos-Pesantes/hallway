@@ -7,30 +7,30 @@ expression: "render_text(&host.session.view(), 120, 32)"
   Unreads  10               ╭ Jump to… ────────────────────────────────────────────────────╮
   Threads                   │> des▏                                                        │
                             │Channels 10 · Meetings 1  Tab jumps                           │──────────────────────────
-▾ Channels                  │Channels                                                      │
-  + Browse channels         │ # design  Design › general                                   │
-› # announcements           │ # releases  Design                                           │
-  # design                  │ # help  Design                                               │──────────────────────────
-  # help                    │ # social  Design                                             │
-  # incidents               │ # random  Design                                             │
-  # mobile                  │ # planning  Design                                           │
-  # planning                │ # incidents  Design                                          │
-  # platform                │ # standup  Design                                            │
-  # random                  │ # announcements  Design                                      │
-  # design:releases         │ # reviews  Design                                            │
-  # platform:releases       │Meetings                                                      │
-  # reviews                 │ + Design review  7 people                                    │
-  # social                  │                                                              │
+▾ Channels              Find│Channels                                                      │
+› # announcements           │ # design  Design › general                                   │
+  # design                  │ # releases  Design                                           │
+  # help                    │ # help  Design                                               │──────────────────────────
+  # incidents               │ # social  Design                                             │
+  # mobile                  │ # random  Design                                             │
+  # planning                │ # planning  Design                                           │
+  # platform                │ # incidents  Design                                          │
+  # random                  │ # standup  Design                                            │
+  # design:releases         │ # announcements  Design                                      │
+  # platform:releases       │ # reviews  Design                                            │
+  # reviews                 │Meetings                                                      │
+  # social                  │ + Design review  7 people                                    │
   # standup                 │                                                              │
                             │                                                              │
-▾ Direct messages           ╰──────────────────────────────────────────────────────────────╯
-  + All direct messages      │        Blocked on the quarterly plan
-  + Platform crew  3 people  │        [Image: Chart of build times this week]
-  + Cleo, Dario, Elin       •│        ┃ Build 482 passed
-  A● Ada Ashgrove            │        ┃ Branch: main
-  D○ Dario Fairholm          │        ┃ Duration: 6 min
-  + Elin, Femi, Greta +1    •│        ┃ ↗ Open build
-  G◐ Greta Kestrel           │ ╭──────────────────────────────────────────────────────────────────────────────────────╮
-  J⊘ Jonah Pebblestone       │ │Message #announcements                                                                │
-  M⊘ Mira Elderfield         │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
+▾ Direct messages       Find│                                                              │
+  + Platform crew  3 people ╰──────────────────────────────────────────────────────────────╯
+  + Cleo, Dario, Elin       •│        Blocked on the quarterly plan
+  A● Ada Ashgrove            │        [Image: Chart of build times this week]
+  D○ Dario Fairholm          │        ┃ Build 482 passed
+  + Elin, Femi, Greta +1    •│        ┃ Branch: main
+  G◐ Greta Kestrel           │        ┃ Duration: 6 min
+  J⊘ Jonah Pebblestone       │        ┃ ↗ Open build
+  M⊘ Mira Elderfield         │ ╭──────────────────────────────────────────────────────────────────────────────────────╮
+  + Data crew  6 people     •│ │Message #announcements                                                                │
+  P● Pavel Juniper           │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
  type filter   ↑↓ choose   Enter open   Esc close
