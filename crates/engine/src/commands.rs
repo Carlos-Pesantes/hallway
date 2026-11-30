@@ -189,6 +189,7 @@ pub(crate) fn open_in(state: &mut crate::State, conv: ConversationId) {
         state.ui.confirm_delete = None;
         state.ui.picker = None;
         state.ui.pinned = None;
+        state.ui.channel_details = None;
     }
     state.ui.profile = None;
     state.ui.selected = Some(conv.clone());
@@ -1258,6 +1259,7 @@ fn run_thread_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let root = root.ok_or_else(|| CommandError(format!("no message `{message}`")))?;
     if is_channel {
         seen_thread(state, &conv, &root);
+        state.ui.channel_details = None;
         state.ui.thread = Some(root.clone());
         state.ui.focus = Focus::Thread;
         Ok(json!({"thread": root}))
@@ -1594,6 +1596,7 @@ fn run_channel_details_open(s: &mut Session, p: &Value) -> Result<Value, Command
     let state = s.state_mut();
     let back =
         if state.ui.focus == Focus::ChannelDetails { state.ui.channel_details.as_ref().map_or(Focus::Timeline, |(_, b)| *b) } else { state.ui.focus };
+    state.ui.thread = None;
     state.ui.channel_details = Some((conv.clone(), back));
     state.ui.focus = Focus::ChannelDetails;
     if state.data.has(Capability::Messages)

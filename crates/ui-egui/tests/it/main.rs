@@ -597,18 +597,32 @@ fn status_modal_and_emoji_picker_render_cleanly_without_expanding_sidebar() {
 }
 
 #[test]
-fn channel_details_modal_opens_from_header_and_lists_description_members_and_files() {
+fn channel_details_opens_in_right_sidebar_and_toggles_from_header() {
     let mut h = harness("busy-org", (1280.0, 800.0));
     h.run_steps(3);
     h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channel details")).click();
     h.run_steps(4);
-    assert!(h.state().host.session.view().channel_details.is_some(), "channel details modal opened");
-    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Description")).is_some());
+    assert!(h.state().host.session.view().channel_details.is_some(), "channel details sidebar opened");
+    let details_btn = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channel details")).rect();
+    let desc_rect = h.get_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Description")).rect();
+    assert!(
+        desc_rect.left() >= details_btn.right(),
+        "channel details opens as a right sidebar beside the timeline: details_btn={details_btn:?}, desc={desc_rect:?}"
+    );
     assert!(h.query_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with("Members ("))).is_some());
     assert!(h.query_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with("Files ("))).is_some());
+
+    // Clicking the header Details button toggles the sidebar closed.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channel details")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().channel_details.is_none(), "Details button toggles sidebar closed");
+
+    // Opening again and using Close also closes it.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channel details")).click();
+    h.run_steps(3);
     h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close")).click();
     h.run_steps(3);
-    assert!(h.state().host.session.view().channel_details.is_none(), "channel details modal closed");
+    assert!(h.state().host.session.view().channel_details.is_none(), "Close button closes channel details sidebar");
 }
 
 #[test]
