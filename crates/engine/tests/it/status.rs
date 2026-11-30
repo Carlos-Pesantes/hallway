@@ -118,3 +118,41 @@ fn status_modal_presets_emoji_picker_shortcodes_and_roaming_work_end_to_end() {
     assert!(v.my_status.is_none());
     assert_eq!(v.my_presence.as_deref(), Some("Available"), "clearing status resets preferred presence to automatic");
 }
+
+#[test]
+fn activity_and_plain_custom_statuses_show_matching_icons_beside_names() {
+    let mut h = Harness::new("busy-org");
+    let s = h.provider.scenario().clone();
+    let dm = s.conversations.iter().find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct)).expect("a direct message").clone();
+    let other_id = dm.members.iter().find(|p| **p != s.me).expect("other person").clone();
+    let mut other = s.people.iter().find(|p| p.id == other_id).unwrap().clone();
+
+    // Live Teams activities ("Presenting", "In a call", "In a meeting", "Focusing", "Out of office")
+    // show their matching icon beside the person's name even without a custom status message.
+    for (activity, expected_icon) in [("Presenting", "💻"), ("In a call", "📞"), ("In a meeting", "📅"), ("Focusing", "🎧"), ("Out of office", "🌴")]
+    {
+        other.activity = Some(activity.into());
+        other.status_text = None;
+        h.session.apply(hallway_provider::ProviderEvent::People { people: vec![other.clone()] });
+        let row = h.view().sidebar.sections.iter().flat_map(|sec| &sec.rows).find(|r| r.conversation == dm.id).expect("DM row").clone();
+        assert_eq!(row.status_emoji.as_deref(), Some(expected_icon), "activity {activity}");
+        assert_eq!(row.status_text.as_deref(), Some(activity));
+    }
+
+    // A plain-text custom status without a leading emoji infers a corresponding icon too.
+    other.activity = None;
+    other.status_text = Some("Out for lunch".into());
+    h.session.apply(hallway_provider::ProviderEvent::People { people: vec![other.clone()] });
+    h.run("nav.select", json!({"conversation": dm.id}));
+    let v = h.view();
+    let row = v.sidebar.sections.iter().flat_map(|sec| &sec.rows).find(|r| r.conversation == dm.id).unwrap();
+    assert_eq!(row.status_emoji.as_deref(), Some("🍲"));
+    assert_eq!(row.status_text.as_deref(), Some("Out for lunch"));
+    let msg_with_other = v.timeline.as_ref().unwrap().rows.iter().find_map(|r| match r {
+        hallway_engine::TimelineRow::Message(m) if m.author == other.display_name => Some(m),
+        _ => None,
+    });
+    if let Some(m) = msg_with_other {
+        assert_eq!(m.author_status_emoji.as_deref(), Some("🍲"));
+    }
+}

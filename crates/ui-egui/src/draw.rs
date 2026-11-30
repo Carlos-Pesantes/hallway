@@ -860,6 +860,10 @@ fn channel_details_modal(ui: &mut Ui, d: &hallway_engine::ChannelDetailsView, th
                             act(actions, "channel.detailsClose", json!({}));
                             act(actions, "profile.open", json!({"person": m.id}));
                         }
+                        if let Some(emoji) = &m.status_emoji {
+                            let tip = m.status_text.as_deref().unwrap_or(emoji.as_str());
+                            ui.label(RichText::new(emoji).size(BODY)).on_hover_text(tip);
+                        }
                     });
                 }
             }

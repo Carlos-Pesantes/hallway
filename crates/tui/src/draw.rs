@@ -466,7 +466,8 @@ fn channel_details_overlay(f: &mut Frame, area: Rect, d: &hallway_engine::Channe
         lines.push(Line::styled("No members listed yet.", t.dim()));
     } else {
         for m in d.members.iter().take(6) {
-            lines.push(Line::raw(truncate(&format!("{} {}", m.presence_dot, m.name), iw)));
+            let icon = m.status_emoji.as_deref().map(|e| format!(" {e}")).unwrap_or_default();
+            lines.push(Line::raw(truncate(&format!("{} {}{icon}", m.presence_dot, m.name), iw)));
         }
         if d.members.len() > 6 {
             lines.push(Line::styled(format!("… and {} more", d.members.len() - 6), t.dim()));
