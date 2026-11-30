@@ -28,9 +28,36 @@ pub(super) struct Reads {
 }
 
 impl GraphProvider {
-    /// The JSON Graph takes for a message's words: the shared markup as HTML, and its mentions.
-    pub(super) fn message_body(&self, text: &str, explicit: &[OutgoingMention], channel_mentions: &[OutgoingChannelMention]) -> serde_json::Value {
-        self.build_message_body(text, explicit, channel_mentions).0
+    /// The JSON Graph takes for a message's words: the shared markup as HTML, its mentions, and
+    /// any inline `hostedContents` images (`<img src="../hostedContents/{id}/$value">`).
+    pub(super) fn message_body(
+        &self,
+        text: &str,
+        explicit: &[OutgoingMention],
+        channel_mentions: &[OutgoingChannelMention],
+        images: &[hallway_model::OutgoingImage],
+    ) -> serde_json::Value {
+        use base64::Engine as _;
+        let (mut out, mut html, _) = self.build_message_body(text, explicit, channel_mentions);
+        if !images.is_empty() {
+            let mut hosted = Vec::with_capacity(images.len());
+            for (idx, img) in images.iter().enumerate() {
+                let id = (idx + 1).to_string();
+                let alt = craft_html::escape(&img.name);
+                if !html.is_empty() {
+                    html.push_str("<br>");
+                }
+                html.push_str(&format!("<img src=\"../hostedContents/{id}/$value\" alt=\"{alt}\">"));
+                hosted.push(json!({
+                    "@microsoft.graph.temporaryId": id,
+                    "contentBytes": base64::engine::general_purpose::STANDARD.encode(&img.bytes),
+                    "contentType": img.content_type,
+                }));
+            }
+            out["body"]["content"] = json!(html);
+            out["hostedContents"] = json!(hosted);
+        }
+        out
     }
 
     fn build_message_body(

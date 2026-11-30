@@ -1683,3 +1683,37 @@ fn markdown_file_attachment_fetches_content_and_opens_formatted_preview() {
     r.run("document.close", json!({}));
     assert!(r.view().document.is_none());
 }
+
+#[test]
+fn staged_inline_image_sends_as_graph_hosted_contents_with_caption() {
+    use base64::Engine as _;
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
+    let posted = json!({
+        "id": "m-img-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T12:10:00Z",
+        "from": {"user": {"id": ME, "displayName": "Me"}},
+        "body": {
+            "contentType": "html",
+            "content": "<b>check</b> this<br><img src=\"https://graph.microsoft.com/v1.0/chats/c-dm/messages/m-img-1/hostedContents/hc-1/$value\" alt=\"shot.png\">"
+        }
+    });
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/chats/c-dm/messages", 201, &posted.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+    r.run("focus.set", json!({"pane": "composer"}));
+    r.run("composer.attach", json!({"name": "shot.png", "data": base64::engine::general_purpose::STANDARD.encode(png_bytes)}));
+    r.run("composer.setText", json!({"text": "*check* this"}));
+    r.run("composer.send", json!({}));
+
+    let req = r.requests_to("/chats/c-dm/messages").into_iter().find(|q| q.method == Method::Post).expect("POST chat message");
+    let body: serde_json::Value = serde_json::from_str(&req.body_text()).unwrap();
+    let html = body["body"]["content"].as_str().unwrap();
+    assert!(html.contains("<b>check</b> this"), "formatted caption goes as HTML: {html}");
+    assert!(html.contains(r#"<img src="../hostedContents/1/$value" alt="shot.png">"#), "inline hostedContents img tag: {html}");
+    let hosted = body["hostedContents"].as_array().expect("hostedContents array");
+    assert_eq!(hosted.len(), 1);
+    assert_eq!(hosted[0]["@microsoft.graph.temporaryId"], "1");
+    assert_eq!(hosted[0]["contentType"], "image/png");
+    assert_eq!(hosted[0]["contentBytes"], base64::engine::general_purpose::STANDARD.encode(png_bytes));
+}

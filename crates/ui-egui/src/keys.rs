@@ -17,6 +17,8 @@ pub fn key_of(key: egui::Key, m: egui::Modifiers) -> Option<KeyEvent> {
         K::ArrowDown => KeyCode::Down,
         K::ArrowLeft => KeyCode::Left,
         K::ArrowRight => KeyCode::Right,
+        K::Home => KeyCode::Home,
+        K::End => KeyCode::End,
         K::PageUp => KeyCode::PageUp,
         K::PageDown => KeyCode::PageDown,
         K::Delete => KeyCode::Delete,

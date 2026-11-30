@@ -44,12 +44,6 @@ pub fn short(url: &str) -> String {
     format!("{cut}…")
 }
 
-/// Whether `chars` starts with a web address's scheme.
-fn starts_address(chars: &[char]) -> bool {
-    let s: String = chars.iter().take(8).collect();
-    s.starts_with("https://") || s.starts_with("http://")
-}
-
 /// `<https://…>` or `<https://…|text>`, as (address, text); `None` for anything else, so a `<`
 /// in prose stays as typed.
 fn angle_link(inner: &str) -> Option<(String, String)> {
@@ -62,19 +56,6 @@ fn angle_link(inner: &str) -> Option<(String, String)> {
     let ok =
         (url.starts_with("https://") || url.starts_with("http://")) && url.len() > 8 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
     ok.then(|| (url.to_string(), text.to_string()))
-}
-
-/// How far a bare address starting at `chars[0]` runs: to the first space or bracket, less the
-/// punctuation that ends a sentence (and a closing `)` it didn't open).
-fn address_len(chars: &[char]) -> usize {
-    let mut end = chars.iter().position(|c| c.is_whitespace() || matches!(c, '<' | '>' | '"')).unwrap_or(chars.len());
-    loop {
-        match chars[..end].last() {
-            Some('.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') => end -= 1,
-            Some(')') if !chars[..end].contains(&'(') => end -= 1,
-            _ => break end,
-        }
-    }
 }
 
 /// The text of a body as read: markers gone, links as their text, lines kept.
@@ -128,107 +109,248 @@ pub fn lines(body: &str) -> Vec<(LineKind, &str)> {
     out
 }
 
+/// One styled span of a single line, carrying its exact UTF-8 byte ranges in the source line.
+/// Live-preview editors hide markers outside `group` and reveal them when the cursor enters
+/// `group`, mapping every rendered character directly back to its byte offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Byte range of the outermost formatted construct containing this span (`inner` for plain text).
+    pub group: std::ops::Range<usize>,
+    /// Byte range of the visible content characters in the source line.
+    pub inner: std::ops::Range<usize>,
+    pub run: Run,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StyleFlags {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+}
+
+impl StyleFlags {
+    fn has(self, marker: char) -> bool {
+        match marker {
+            '*' => self.bold,
+            '_' => self.italic,
+            '~' => self.strike,
+            _ => false,
+        }
+    }
+
+    fn with(mut self, marker: char) -> Self {
+        match marker {
+            '*' => self.bold = true,
+            '_' => self.italic = true,
+            '~' => self.strike = true,
+            _ => {}
+        }
+        self
+    }
+
+    fn apply(self, run: &mut Run) {
+        run.bold |= self.bold;
+        run.italic |= self.italic;
+        run.strike |= self.strike;
+    }
+}
+
 /// Inline markup of one line as runs. Markers count only at word edges (`a*b*c` stays as it is)
 /// and only when closed on the same line. `names` are the people the message mentions: `@` and
 /// the longest of them is one mention; otherwise `@` and one word.
 pub fn inline(text: &str, names: &[String]) -> Vec<Run> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out: Vec<Run> = Vec::new();
-    let mut plain = String::new();
-    let flush = |out: &mut Vec<Run>, plain: &mut String| {
-        if !plain.is_empty() {
-            out.push(Run { text: std::mem::take(plain), ..Run::default() });
+    inline_spans(text, names).into_iter().map(|s| s.run).collect()
+}
+
+/// Like [`inline`], returning each styled run with its exact source byte ranges (`group` and `inner`).
+pub fn inline_spans(text: &str, names: &[String]) -> Vec<Span> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = Vec::new();
+    parse_spans(text, &chars, names, StyleFlags::default(), None, &mut out);
+    out
+}
+
+fn byte_at(chars: &[(usize, char)], idx: usize, end_byte: usize) -> usize {
+    chars.get(idx).map_or(end_byte, |(b, _)| *b)
+}
+
+fn starts_address_indexed(chars: &[(usize, char)]) -> bool {
+    let s: String = chars.iter().take(8).map(|&(_, c)| c).collect();
+    s.starts_with("https://") || s.starts_with("http://")
+}
+
+fn address_len_indexed(chars: &[(usize, char)]) -> usize {
+    let mut end = chars.iter().position(|&(_, c)| c.is_whitespace() || matches!(c, '<' | '>' | '"')).unwrap_or(chars.len());
+    loop {
+        match chars[..end].last().map(|&(_, c)| c) {
+            Some('.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~') => end -= 1,
+            Some(')') if !chars[..end].iter().any(|&(_, c)| c == '(') => end -= 1,
+            _ => break end,
+        }
+    }
+}
+
+fn match_angle(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize) -> Option<(usize, String, String, std::ops::Range<usize>)> {
+    if chars[i].1 != '<' || !starts_address_indexed(&chars[i + 1..]) {
+        return None;
+    }
+    let close = chars[i..].iter().position(|&(_, x)| x == '>').map(|p| p + i)?;
+    let start_b = chars[i].0;
+    let close_end_b = byte_at(chars, close + 1, end_byte);
+    let raw_slice = &text[start_b..close_end_b];
+    let (url, label) = angle_link(raw_slice)?;
+    let inner_range = if let Some(pipe_off) = raw_slice.find('|') {
+        let label_start = start_b + pipe_off + 1;
+        let label_end = close_end_b.saturating_sub(1);
+        if label_start < label_end && !text[label_start..label_end].trim().is_empty() {
+            label_start..label_end
+        } else {
+            (start_b + 1)..(start_b + pipe_off)
+        }
+    } else {
+        (start_b + 1)..close_end_b.saturating_sub(1)
+    };
+    Some((close + 1, url, label, inner_range))
+}
+
+fn match_delimited(chars: &[(usize, char)], i: usize, boundary: bool, flags: StyleFlags) -> Option<(char, usize)> {
+    let c = chars[i].1;
+    if !matches!(c, '*' | '_' | '~' | '`') || !boundary || flags.has(c) {
+        return None;
+    }
+    let end = chars[i + 1..].iter().position(|&(_, x)| x == c).map(|p| p + i + 1)?;
+    if end <= i + 1 || chars[i + 1].1.is_whitespace() {
+        return None;
+    }
+    if chars.get(end + 1).is_some_and(|&(_, n)| n.is_alphanumeric()) {
+        return None;
+    }
+    Some((c, end))
+}
+
+fn match_at_mention(chars: &[(usize, char)], i: usize, boundary: bool, names: &[String]) -> Option<usize> {
+    if chars[i].1 != '@' || !boundary || !chars.get(i + 1).is_some_and(|&(_, n)| n.is_alphanumeric()) {
+        return None;
+    }
+    let word_end = chars[i + 1..].iter().position(|&(_, x)| !(x.is_alphanumeric() || x == '.' || x == '-')).map_or(chars.len(), |p| p + i + 1);
+    let named = names
+        .iter()
+        .filter(|n| !n.is_empty() && !n.starts_with('#'))
+        .filter(|n| n.chars().enumerate().all(|(off, nc)| chars.get(i + 1 + off).map(|&(_, c)| c) == Some(nc)))
+        .map(|n| i + 1 + n.chars().count())
+        .max();
+    Some(named.unwrap_or(word_end))
+}
+
+fn match_hash_mention(chars: &[(usize, char)], i: usize, boundary: bool, names: &[String]) -> Option<usize> {
+    if chars[i].1 != '#' || !boundary {
+        return None;
+    }
+    names
+        .iter()
+        .filter_map(|n| n.strip_prefix('#').filter(|rest| !rest.is_empty()))
+        .filter_map(|n| {
+            let len = n.chars().count();
+            let matches_chars = n.chars().enumerate().all(|(off, nc)| chars.get(i + 1 + off).map(|&(_, c)| c) == Some(nc));
+            let clean_end = chars.get(i + 1 + len).is_none_or(|&(_, next)| !next.is_alphanumeric() && next != '-');
+            (matches_chars && clean_end).then_some(i + 1 + len)
+        })
+        .max()
+}
+
+fn parse_spans(
+    text: &str,
+    chars: &[(usize, char)],
+    names: &[String],
+    flags: StyleFlags,
+    outer_group: Option<std::ops::Range<usize>>,
+    out: &mut Vec<Span>,
+) {
+    let end_byte = chars.last().map_or(0, |&(b, c)| b + c.len_utf8());
+    let mut plain_start: Option<usize> = None;
+    let flush = |out: &mut Vec<Span>, plain_start: &mut Option<usize>, upto: usize| {
+        if let Some(start) = plain_start.take()
+            && start < upto
+        {
+            let mut run = Run { text: text[start..upto].to_string(), ..Run::default() };
+            flags.apply(&mut run);
+            let group = outer_group.clone().unwrap_or(start..upto);
+            out.push(Span { group, inner: start..upto, run });
         }
     };
     let mut i = 0;
     while i < chars.len() {
-        let c = chars[i];
-        let boundary = i == 0 || !chars[i - 1].is_alphanumeric();
-        // A link with its own text: `<https://…|text>`.
-        if c == '<'
-            && starts_address(&chars[i + 1..])
-            && let Some(close) = chars[i..].iter().position(|&x| x == '>').map(|p| p + i)
-            && let Some((url, text)) = angle_link(&chars[i..=close].iter().collect::<String>())
-        {
-            flush(&mut out, &mut plain);
-            let channel_link = text.starts_with('#')
+        let (byte_i, c) = chars[i];
+        let boundary = i == 0 || !chars[i - 1].1.is_alphanumeric();
+        if let Some((next_i, url, label, inner_range)) = match_angle(text, chars, i, end_byte) {
+            flush(out, &mut plain_start, byte_i);
+            let raw_end = byte_at(chars, next_i, end_byte);
+            let channel_link = label.starts_with('#')
                 && (url.starts_with("https://teams.microsoft.com/l/channel/") || url.starts_with("https://teams.cloud.microsoft/l/channel/"));
-            out.push(Run { text, link: Some(url), mention: channel_link, ..Run::default() });
-            i = close + 1;
+            let mut run = Run { text: label, link: Some(url), mention: channel_link, ..Run::default() };
+            flags.apply(&mut run);
+            let group = outer_group.clone().unwrap_or(byte_i..raw_end);
+            out.push(Span { group, inner: inner_range, run });
+            i = next_i;
             continue;
         }
-        // A bare address: all of it is the link, whatever markers are inside it.
-        if boundary && starts_address(&chars[i..]) {
-            let len = address_len(&chars[i..]);
+        if boundary && starts_address_indexed(&chars[i..]) {
+            let len = address_len_indexed(&chars[i..]);
             if len > 8 {
-                flush(&mut out, &mut plain);
-                let url: String = chars[i..i + len].iter().collect();
-                out.push(Run { text: url.clone(), link: Some(url), ..Run::default() });
+                flush(out, &mut plain_start, byte_i);
+                let url_end = byte_at(chars, i + len, end_byte);
+                let url = text[byte_i..url_end].to_string();
+                let mut run = Run { text: url.clone(), link: Some(url), ..Run::default() };
+                flags.apply(&mut run);
+                let group = outer_group.clone().unwrap_or(byte_i..url_end);
+                out.push(Span { group, inner: byte_i..url_end, run });
                 i += len;
                 continue;
             }
         }
-        if matches!(c, '*' | '_' | '~' | '`')
-            && boundary
-            && let Some(end) = chars[i + 1..].iter().position(|&x| x == c).map(|p| p + i + 1)
-            && end > i + 1
-            && chars.get(end + 1).is_none_or(|n| !n.is_alphanumeric())
-            && !chars[i + 1].is_whitespace()
-        {
-            flush(&mut out, &mut plain);
-            let inner: String = chars[i + 1..end].iter().collect();
-            // `*<https://…|text>*`: a link drawn bold.
-            let mut run = match angle_link(&inner).filter(|_| c != '`') {
-                Some((url, text)) => Run { text, link: Some(url), ..Run::default() },
-                None => Run { text: inner, ..Run::default() },
-            };
-            match c {
-                '*' => run.bold = true,
-                '_' => run.italic = true,
-                '~' => run.strike = true,
-                _ => run.code = true,
+        if let Some((marker, end)) = match_delimited(chars, i, boundary, flags) {
+            flush(out, &mut plain_start, byte_i);
+            let raw_end = byte_at(chars, end + 1, end_byte);
+            let inner_start = chars[i + 1].0;
+            let inner_end = chars[end].0;
+            let group = outer_group.clone().unwrap_or(byte_i..raw_end);
+            if marker == '`' {
+                let mut run = Run { text: text[inner_start..inner_end].to_string(), code: true, ..Run::default() };
+                flags.apply(&mut run);
+                out.push(Span { group, inner: inner_start..inner_end, run });
+            } else {
+                parse_spans(text, &chars[i + 1..end], names, flags.with(marker), Some(group), out);
             }
-            out.push(run);
             i = end + 1;
             continue;
         }
-        if c == '@' && boundary && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric()) {
-            flush(&mut out, &mut plain);
-            let word_end = chars[i + 1..].iter().position(|x| !(x.is_alphanumeric() || *x == '.' || *x == '-')).map_or(chars.len(), |p| p + i + 1);
-            let named = names
-                .iter()
-                .filter(|n| !n.is_empty() && !n.starts_with('#'))
-                .map(|n| n.chars().collect::<Vec<char>>())
-                .filter(|n| chars[i + 1..].starts_with(n))
-                .map(|n| i + 1 + n.len())
-                .max();
-            let end = named.unwrap_or(word_end);
-            out.push(Run { text: chars[i..end].iter().collect(), mention: true, ..Run::default() });
+        if let Some(end) = match_at_mention(chars, i, boundary, names) {
+            flush(out, &mut plain_start, byte_i);
+            let end_b = byte_at(chars, end, end_byte);
+            let mut run = Run { text: text[byte_i..end_b].to_string(), mention: true, ..Run::default() };
+            flags.apply(&mut run);
+            let group = outer_group.clone().unwrap_or(byte_i..end_b);
+            out.push(Span { group, inner: byte_i..end_b, run });
             i = end;
             continue;
         }
-        // `#channel` mentions: highlighted only when matched against a `#…` entry in `names`
-        // (so issue numbers like `#123` stay ordinary text).
-        if c == '#' && boundary {
-            let named = names
-                .iter()
-                .filter_map(|n| n.strip_prefix('#').filter(|rest| !rest.is_empty()))
-                .map(|n| n.chars().collect::<Vec<char>>())
-                .filter(|n| chars[i + 1..].starts_with(n) && chars.get(i + 1 + n.len()).is_none_or(|next| !next.is_alphanumeric() && *next != '-'))
-                .map(|n| i + 1 + n.len())
-                .max();
-            if let Some(end) = named {
-                flush(&mut out, &mut plain);
-                out.push(Run { text: chars[i..end].iter().collect(), mention: true, ..Run::default() });
-                i = end;
-                continue;
-            }
+        if let Some(end) = match_hash_mention(chars, i, boundary, names) {
+            flush(out, &mut plain_start, byte_i);
+            let end_b = byte_at(chars, end, end_byte);
+            let mut run = Run { text: text[byte_i..end_b].to_string(), mention: true, ..Run::default() };
+            flags.apply(&mut run);
+            let group = outer_group.clone().unwrap_or(byte_i..end_b);
+            out.push(Span { group, inner: byte_i..end_b, run });
+            i = end;
+            continue;
         }
-        plain.push(c);
+        let _ = c;
+        if plain_start.is_none() {
+            plain_start = Some(byte_i);
+        }
         i += 1;
     }
-    flush(&mut out, &mut plain);
-    out
+    flush(out, &mut plain_start, end_byte);
 }
 
 #[cfg(test)]
@@ -287,5 +409,19 @@ mod tests {
         let kinds: Vec<LineKind> = l.iter().map(|(k, _)| *k).collect();
         assert_eq!(kinds, [LineKind::Plain, LineKind::Fence, LineKind::Code, LineKind::Fence, LineKind::Quote]);
         assert_eq!(l[2].1, "let *x* = 1;");
+    }
+
+    #[test]
+    fn nested_inline_styles_and_spans_track_exact_source_byte_ranges() {
+        let line = "👋 *_both_* and <https://example.com|plan>";
+        let spans = super::inline_spans(line, &[]);
+        let both = spans.iter().find(|s| s.run.text == "both").expect("nested bold+italic span");
+        assert!(both.run.bold && both.run.italic);
+        assert_eq!(&line[both.group.clone()], "*_both_*");
+        assert_eq!(&line[both.inner.clone()], "both");
+
+        let link = spans.iter().find(|s| s.run.link.is_some()).expect("link span");
+        assert_eq!(&line[link.group.clone()], "<https://example.com|plan>");
+        assert_eq!(&line[link.inner.clone()], "plan");
     }
 }

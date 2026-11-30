@@ -5,6 +5,7 @@ mod support;
 
 mod appearance;
 mod attachments;
+mod composer;
 mod edits;
 mod emoji;
 mod images;

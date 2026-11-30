@@ -11,6 +11,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod commands;
+mod composer;
 mod data;
 mod emoji;
 pub mod images;
@@ -39,6 +40,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use commands::{COMMANDS, CommandInfo, CommandSpec, Effect, command};
+pub use composer::ActiveFormats;
 pub use hallway_model::Presence;
 pub use notify::{Notification, NotifyPrefs};
 pub use status::{StatusExpiry, StatusPreset};
@@ -47,8 +49,9 @@ pub use view::{
     Avatar, BrowserRow, BrowserView, ChannelDetailsView, ChannelMemberRow, ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView,
     DocumentPreviewView, DocumentView, EmojiSuggestion, ImageState, ImageView, LinkPreviewView, MentionSuggestion, MessageAction, MessageRow,
     PickedPerson, PickerItem, PickerView, PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup,
-    SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StatusEditorView, StatusExpiryChoice,
-    StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
+    SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StagedAttachmentView, StatusEditorView,
+    StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable,
+    View,
 };
 
 use data::Data;

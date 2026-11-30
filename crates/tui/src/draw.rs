@@ -1632,18 +1632,26 @@ fn composer(f: &mut Frame, area: Rect, c: &ComposerView, t: &Tokens, pics: &Pict
         pics.mouse.run(row(lines.len()), "composer.cancelQuote", serde_json::json!({}));
         lines.push(Line::styled(truncate(&format!("↪ {q}  (Esc cancels)"), w), t.dim().add_modifier(Modifier::ITALIC)));
     }
+    if !c.attachments.is_empty() {
+        let names: Vec<String> = c.attachments.iter().map(|a| format!("{} ({})", a.name, a.size)).collect();
+        lines.push(Line::styled(truncate(&format!("Attached: {}", names.join(", ")), w), t.dim()));
+    }
     if !c.can_send {
         lines.push(Line::styled(truncate(c.reason.as_deref().unwrap_or(""), w), Style::new().fg(t.error)));
     } else if c.draft.is_empty() {
         let cursor = if c.focused { "▏" } else { "" };
         lines.push(Line::from(vec![Span::raw(cursor), Span::styled(c.target.clone(), t.dim())]));
     } else {
-        let mut wrapped = wrap(&c.draft, w.saturating_sub(1));
-        if c.focused
-            && let Some(last) = wrapped.last_mut()
-        {
-            last.push('▏');
-        }
+        let shown = if c.focused {
+            let mut at = c.cursor.min(c.draft.len());
+            while at > 0 && !c.draft.is_char_boundary(at) {
+                at -= 1;
+            }
+            format!("{}▏{}", &c.draft[..at], &c.draft[at..])
+        } else {
+            c.draft.clone()
+        };
+        let wrapped = wrap(&shown, w.saturating_sub(1));
         let below = usize::from(c.hint.is_some())
             + usize::from(!c.suggestions.is_empty() || !c.mention_suggestions.is_empty() || !c.channel_suggestions.is_empty());
         let keep = usize::from(inner.height).saturating_sub(lines.len() + below).max(1);
@@ -1759,6 +1767,7 @@ fn channel_suggestions(list: &[hallway_engine::ChannelSuggestion], row: Rect, t:
 
 fn composer_height(c: &ComposerView) -> u16 {
     let extra = u16::from(c.quoting.is_some())
+        + u16::from(!c.attachments.is_empty())
         + u16::from(c.hint.is_some())
         + u16::from(c.editing)
         + u16::from(!c.suggestions.is_empty() || !c.mention_suggestions.is_empty() || !c.channel_suggestions.is_empty());

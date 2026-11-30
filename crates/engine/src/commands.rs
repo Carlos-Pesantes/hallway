@@ -262,9 +262,21 @@ fn send(
     mentions: Vec<OutgoingMention>,
     channel_mentions: Vec<OutgoingChannelMention>,
 ) -> Result<Value, CommandError> {
+    send_with_images(s, conv, text, reply_to, mentions, channel_mentions, Vec::new())
+}
+
+fn send_with_images(
+    s: &mut Session,
+    conv: ConversationId,
+    text: &str,
+    reply_to: Option<MessageId>,
+    mentions: Vec<OutgoingMention>,
+    channel_mentions: Vec<OutgoingChannelMention>,
+    images: Vec<hallway_model::OutgoingImage>,
+) -> Result<Value, CommandError> {
     let text = crate::emoji::shortcodes(text, s.state().ui.skin_tone);
     let body = text.trim();
-    if body.is_empty() {
+    if body.is_empty() && images.is_empty() {
         return Err(CommandError("nothing to send".into()));
     }
     let state = s.state_mut();
@@ -306,6 +318,7 @@ fn send(
         message,
         mentions: mentions.clone(),
         channel_mentions: channel_mentions.clone(),
+        images: images.clone(),
         failed: None,
         file: None,
     });
@@ -314,6 +327,7 @@ fn send(
         body: body.to_string(),
         mentions,
         channel_mentions,
+        images,
         reply_to,
         quotes,
         client_ref: client_ref.clone(),
@@ -413,6 +427,8 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let state = s.state_mut();
     if let Some(old) = state.ui.editing.take() {
         state.ui.drafts.insert(old.key.clone(), old.stashed);
+        state.ui.draft_cursors.remove(&old.key);
+        state.ui.draft_history.remove(&old.key);
         state.ui.draft_mentions.insert(old.key.clone(), old.stashed_mentions);
         state.ui.draft_channel_mentions.insert(old.key, old.stashed_channel_mentions);
     }
@@ -430,6 +446,8 @@ fn run_edit(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     };
     let (edit_body, edit_channels) = crate::view::prepare_edit_channels(state, &m);
     let stashed = state.ui.drafts.insert(key.clone(), edit_body).unwrap_or_default();
+    state.ui.draft_cursors.remove(&key);
+    state.ui.draft_history.remove(&key);
     let stashed_mentions = state.ui.draft_mentions.remove(&key).unwrap_or_default();
     let stashed_channel_mentions = state.ui.draft_channel_mentions.insert(key.clone(), edit_channels).unwrap_or_default();
     state.ui.editing = Some(crate::ui::Editing { key, message: m.id.clone(), stashed, stashed_mentions, stashed_channel_mentions });
@@ -455,6 +473,8 @@ fn save_edit(s: &mut Session) -> Result<Value, CommandError> {
     let root = original.and_then(|m| m.reply_to.clone());
     state.ui.editing = None;
     state.ui.drafts.insert(editing.key.clone(), editing.stashed);
+    state.ui.draft_cursors.remove(&editing.key);
+    state.ui.draft_history.remove(&editing.key);
     state.ui.draft_mentions.insert(editing.key.clone(), editing.stashed_mentions);
     state.ui.draft_channel_mentions.insert(editing.key.clone(), editing.stashed_channel_mentions);
     if !unchanged {
@@ -475,6 +495,8 @@ fn run_cancel_edit(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let state = s.state_mut();
     if let Some(old) = state.ui.editing.take() {
         state.ui.drafts.insert(old.key.clone(), old.stashed);
+        state.ui.draft_cursors.remove(&old.key);
+        state.ui.draft_history.remove(&old.key);
         state.ui.draft_mentions.insert(old.key.clone(), old.stashed_mentions);
         state.ui.draft_channel_mentions.insert(old.key, old.stashed_channel_mentions);
     }
@@ -737,23 +759,56 @@ fn draft_mut(s: &mut Session) -> Result<&mut String, CommandError> {
     Ok(s.state_mut().ui.drafts.entry(key).or_default())
 }
 
+fn current_selection(state: &crate::State, key: &crate::ui::DraftKey) -> crate::composer::DraftSelection {
+    let draft = state.ui.drafts.get(key).map(String::as_str).unwrap_or_default();
+    state.ui.draft_cursors.get(key).copied().map_or_else(|| crate::composer::DraftSelection::collapsed(draft.len()), |s| s.clamp(draft))
+}
+
+fn shift_and_reconcile(
+    state: &mut crate::State,
+    key: &crate::ui::DraftKey,
+    draft: &str,
+    replaced: Option<&std::ops::Range<usize>>,
+    inserted_len: usize,
+) {
+    if let Some(ms) = state.ui.draft_mentions.get_mut(key) {
+        if let Some(r) = replaced {
+            for m in ms.iter_mut() {
+                crate::composer::shift_range(&mut m.start, r, inserted_len);
+            }
+        }
+        crate::mentions::reconcile(draft, ms);
+    }
+    if let Some(cs) = state.ui.draft_channel_mentions.get_mut(key) {
+        if let Some(r) = replaced {
+            for c in cs.iter_mut() {
+                crate::composer::shift_range(&mut c.start, r, inserted_len);
+            }
+        }
+        crate::mentions::reconcile_channels(draft, cs);
+    }
+}
+
+fn push_undo(state: &mut crate::State, key: &crate::ui::DraftKey, old_draft: &str, old_sel: crate::composer::DraftSelection) {
+    state.ui.draft_history.entry(key.clone()).or_default().push(old_draft, old_sel);
+}
+
 fn run_set_text(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let text = str_param(p, "text")?.to_string();
     let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
     let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    push_undo(state, &key, &old_draft, old_sel);
     state.ui.drafts.insert(key.clone(), text.clone());
-    if let Some(ms) = state.ui.draft_mentions.get_mut(&key) {
-        crate::mentions::reconcile(&text, ms);
-    }
-    if let Some(cs) = state.ui.draft_channel_mentions.get_mut(&key) {
-        crate::mentions::reconcile_channels(&text, cs);
-    }
+    state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(text.len()));
+    shift_and_reconcile(state, &key, &text, None, 0);
     typing(state, None);
     Ok(Value::Null)
 }
 
-/// After the draft changed by typing: what was turned into an emoji (for Backspace to put
-/// back), and the suggestions start again from the first.
+/// After the draft changed by typing: what was turned into an emoji or live Markdown (for
+/// Backspace to put back), and the suggestions start again from the first.
 fn typing(state: &mut crate::State, converted: Option<crate::ui::Converted>) {
     state.ui.converted = converted;
     state.ui.suggestion = 0;
@@ -761,15 +816,45 @@ fn typing(state: &mut crate::State, converted: Option<crate::ui::Converted>) {
 
 fn run_insert(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let text = str_param(p, "text")?.to_string();
-    let (emoticons, tone) = (!s.state().ui.emoticons_off, s.state().ui.skin_tone);
-    let key = s.state().ui.draft_key();
-    let draft = draft_mut(s)?;
-    let before = format!("{draft}{text}");
-    // One character typed (not pasted text) may finish a `:name:` or an emoticon.
-    let turned = (text.chars().count() == 1).then(|| crate::emoji::typed(&before, emoticons, tone)).flatten();
-    *draft = turned.clone().unwrap_or_else(|| before.clone());
-    let converted = turned.zip(key).map(|(after, key)| crate::ui::Converted { key, before, after });
-    typing(s.state_mut(), converted);
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let (emoticons, tone) = (!state.ui.emoticons_off, state.ui.skin_tone);
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    push_undo(state, &key, &old_draft, old_sel);
+    let (before, sel_after, replaced) = crate::composer::replace_selection(&old_draft, old_sel, &text);
+    // One character typed (not pasted text) may finish `:name:`, an emoticon, or live Markdown.
+    let single = text.chars().count() == 1;
+    let turned = single
+        .then(|| {
+            let prefix = &before[..sel_after.cursor];
+            let suffix = &before[sel_after.cursor..];
+            crate::emoji::typed(prefix, emoticons, tone)
+                .map(|p| {
+                    let c = p.len();
+                    (format!("{p}{suffix}"), c)
+                })
+                .or_else(|| crate::composer::live_markdown_replace(&before, sel_after.cursor))
+        })
+        .flatten();
+    let (final_draft, final_cursor, converted) = match turned {
+        Some((after, after_cursor)) => {
+            let conv = crate::ui::Converted {
+                key: key.clone(),
+                before: before.clone(),
+                before_cursor: sel_after.cursor,
+                after: after.clone(),
+                after_cursor,
+            };
+            (after, after_cursor, Some(conv))
+        }
+        None => (before, sel_after.cursor, None),
+    };
+    let delta_inserted = final_draft.len().saturating_sub(old_draft.len().saturating_sub(replaced.len()));
+    state.ui.drafts.insert(key.clone(), final_draft.clone());
+    state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(final_cursor));
+    shift_and_reconcile(state, &key, &final_draft, Some(&replaced), delta_inserted);
+    typing(state, converted);
     Ok(Value::Null)
 }
 
@@ -777,20 +862,314 @@ fn run_backspace(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
     let state = s.state_mut();
     let converted = state.ui.converted.take();
-    let draft = state.ui.drafts.entry(key.clone()).or_default();
-    // Right after typing turned text into an emoji, Backspace puts back what was typed.
-    if let Some(c) = converted.filter(|c| c.key == key && *draft == c.after) {
-        *draft = c.before;
-    } else {
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    // Right after typing turned text into an emoji or live Markdown, Backspace puts back what was typed.
+    if let Some(c) = converted.filter(|c| c.key == key && old_draft == c.after && old_sel.anchor.is_none() && old_sel.cursor == c.after_cursor) {
+        push_undo(state, &key, &old_draft, old_sel);
+        state.ui.drafts.insert(key.clone(), c.before.clone());
+        state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(c.before_cursor));
+        shift_and_reconcile(state, &key, &c.before, None, 0);
+        typing(state, None);
+        return Ok(Value::Null);
+    }
+    if old_sel.anchor.is_none() && old_sel.cursor == old_draft.len() {
+        let mut draft = old_draft.clone();
         let mentions = state.ui.draft_mentions.entry(key.clone()).or_default();
-        let channels = state.ui.draft_channel_mentions.entry(key).or_default();
-        if !crate::mentions::backspace(draft, mentions) && !crate::mentions::backspace_channel(draft, channels) {
-            draft.pop();
-            crate::mentions::reconcile(draft, mentions);
-            crate::mentions::reconcile_channels(draft, channels);
+        let handled_m = crate::mentions::backspace(&mut draft, mentions);
+        let handled_c = if handled_m {
+            false
+        } else {
+            let channels = state.ui.draft_channel_mentions.entry(key.clone()).or_default();
+            crate::mentions::backspace_channel(&mut draft, channels)
+        };
+        if handled_m || handled_c {
+            push_undo(state, &key, &old_draft, old_sel);
+            state.ui.drafts.insert(key.clone(), draft.clone());
+            state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(draft.len()));
+            shift_and_reconcile(state, &key, &draft, None, 0);
+            typing(state, None);
+            return Ok(Value::Null);
         }
     }
+    if let Some(range) = crate::composer::delete_range(&old_draft, old_sel, false, "char") {
+        push_undo(state, &key, &old_draft, old_sel);
+        let mut next = String::with_capacity(old_draft.len() - range.len());
+        next.push_str(&old_draft[..range.start]);
+        next.push_str(&old_draft[range.end..]);
+        state.ui.drafts.insert(key.clone(), next.clone());
+        state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(range.start));
+        shift_and_reconcile(state, &key, &next, Some(&range), 0);
+    }
     typing(state, None);
+    Ok(Value::Null)
+}
+
+fn run_composer_delete(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let direction = opt_str(p, "direction")?.unwrap_or("forward");
+    let unit = opt_str(p, "unit")?.unwrap_or("char");
+    let forward = match direction {
+        "backward" => false,
+        "forward" => true,
+        other => return Err(CommandError(format!("unknown direction `{other}`; use backward or forward"))),
+    };
+    if !forward && unit == "char" {
+        return run_backspace(s, p);
+    }
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    if let Some(range) = crate::composer::delete_range(&old_draft, old_sel, forward, unit) {
+        push_undo(state, &key, &old_draft, old_sel);
+        let mut next = String::with_capacity(old_draft.len() - range.len());
+        next.push_str(&old_draft[..range.start]);
+        next.push_str(&old_draft[range.end..]);
+        state.ui.drafts.insert(key.clone(), next.clone());
+        state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(range.start));
+        shift_and_reconcile(state, &key, &next, Some(&range), 0);
+    }
+    typing(state, None);
+    Ok(Value::Null)
+}
+
+fn run_move_cursor(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let extend = opt_bool(p, "extend")?.unwrap_or(false);
+    let state = s.state_mut();
+    let draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    let next = if let Some(off) = p.get("offset").and_then(Value::as_u64) {
+        let offset = usize::try_from(off).unwrap_or(draft.len());
+        crate::composer::set_cursor(&draft, old_sel, offset, extend)
+    } else {
+        let delta = opt_i64(p, "delta")?.unwrap_or(0);
+        let unit = opt_str(p, "unit")?.unwrap_or("char");
+        crate::composer::move_cursor(&draft, old_sel, delta, unit, extend)
+    };
+    state.ui.draft_cursors.insert(key, next);
+    state.ui.converted = None;
+    Ok(json!({"cursor": next.cursor, "anchor": next.anchor}))
+}
+
+fn run_select_all(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let len = state.ui.drafts.get(&key).map_or(0, String::len);
+    let sel = crate::composer::DraftSelection { cursor: len, anchor: (len > 0).then_some(0) };
+    state.ui.draft_cursors.insert(key, sel);
+    Ok(json!({"cursor": sel.cursor, "anchor": sel.anchor}))
+}
+
+fn run_select_word(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let offset =
+        p.get("offset").and_then(Value::as_u64).and_then(|o| usize::try_from(o).ok()).unwrap_or_else(|| current_selection(state, &key).cursor);
+    let sel = crate::composer::select_word(&draft, offset);
+    state.ui.draft_cursors.insert(key, sel);
+    Ok(json!({"cursor": sel.cursor, "anchor": sel.anchor}))
+}
+
+fn run_copy(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let sel = current_selection(state, &key);
+    let range = sel.range(&draft);
+    if range.start < range.end {
+        let text = draft[range].to_string();
+        state.ui.copied.push(text.clone());
+        return Ok(json!({"text": text}));
+    }
+    Ok(Value::Null)
+}
+
+fn run_cut(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    let range = old_sel.range(&old_draft);
+    if range.start >= range.end {
+        return Ok(Value::Null);
+    }
+    let cut = old_draft[range.clone()].to_string();
+    push_undo(state, &key, &old_draft, old_sel);
+    let mut next = String::with_capacity(old_draft.len() - range.len());
+    next.push_str(&old_draft[..range.start]);
+    next.push_str(&old_draft[range.end..]);
+    state.ui.copied.push(cut.clone());
+    state.ui.drafts.insert(key.clone(), next.clone());
+    state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(range.start));
+    shift_and_reconcile(state, &key, &next, Some(&range), 0);
+    typing(state, None);
+    Ok(json!({"text": cut}))
+}
+
+fn run_paste(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let text = str_param(p, "text")?.to_string();
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    push_undo(state, &key, &old_draft, old_sel);
+    let (next, next_sel, replaced) = crate::composer::smart_paste(&old_draft, old_sel, &text);
+    let inserted = next.len().saturating_sub(old_draft.len().saturating_sub(replaced.len()));
+    state.ui.drafts.insert(key.clone(), next.clone());
+    state.ui.draft_cursors.insert(key.clone(), next_sel);
+    shift_and_reconcile(state, &key, &next, Some(&replaced), inserted);
+    typing(state, None);
+    Ok(Value::Null)
+}
+
+fn run_undo(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let cur_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let cur_sel = current_selection(state, &key);
+    let prev = state.ui.draft_history.get_mut(&key).and_then(|h| h.undo(crate::composer::HistoryEntry { draft: cur_draft, sel: cur_sel }));
+    if let Some(entry) = prev {
+        state.ui.drafts.insert(key.clone(), entry.draft.clone());
+        state.ui.draft_cursors.insert(key.clone(), entry.sel);
+        shift_and_reconcile(state, &key, &entry.draft, None, 0);
+        typing(state, None);
+    }
+    Ok(Value::Null)
+}
+
+fn run_redo(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let cur_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let cur_sel = current_selection(state, &key);
+    let next = state.ui.draft_history.get_mut(&key).and_then(|h| h.redo(crate::composer::HistoryEntry { draft: cur_draft, sel: cur_sel }));
+    if let Some(entry) = next {
+        state.ui.drafts.insert(key.clone(), entry.draft.clone());
+        state.ui.draft_cursors.insert(key.clone(), entry.sel);
+        shift_and_reconcile(state, &key, &entry.draft, None, 0);
+        typing(state, None);
+    }
+    Ok(Value::Null)
+}
+
+fn run_newline(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    push_undo(state, &key, &old_draft, old_sel);
+    let (next, next_sel, replaced) = crate::composer::smart_newline(&old_draft, old_sel);
+    let inserted = next.len().saturating_sub(old_draft.len().saturating_sub(replaced.len()));
+    state.ui.drafts.insert(key.clone(), next.clone());
+    state.ui.draft_cursors.insert(key.clone(), next_sel);
+    shift_and_reconcile(state, &key, &next, Some(&replaced), inserted);
+    typing(state, None);
+    Ok(Value::Null)
+}
+
+fn run_format(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let kind = str_param(p, "kind")?;
+    let url = opt_str(p, "url")?;
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    let (next, next_sel) = crate::composer::apply_format(&old_draft, old_sel, kind, url).ok_or_else(|| {
+        CommandError(format!("unknown format `{kind}`; use bold, italic, strike, code, codeBlock, quote, bulletList, orderedList, or link"))
+    })?;
+    push_undo(state, &key, &old_draft, old_sel);
+    state.ui.drafts.insert(key.clone(), next.clone());
+    state.ui.draft_cursors.insert(key.clone(), next_sel);
+    shift_and_reconcile(state, &key, &next, None, 0);
+    typing(state, None);
+    Ok(json!({"draft": next, "cursor": next_sel.cursor, "anchor": next_sel.anchor}))
+}
+
+fn run_toggle_toolbar(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    match opt_bool(p, "open")? {
+        Some(open) => ui.toolbar_hidden = !open,
+        None => ui.toolbar_hidden = !ui.toolbar_hidden,
+    }
+    Ok(json!({"open": !ui.toolbar_hidden}))
+}
+
+fn run_open_emoji(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    let back = match ui.focus {
+        Focus::Thread => Focus::Thread,
+        _ => Focus::Composer,
+    };
+    ui.picker = Some(crate::ui::Picker { target: crate::ui::PickerTarget::Composer, query: String::new(), selected: 0, back });
+    ui.focus = Focus::Picker;
+    Ok(Value::Null)
+}
+
+fn run_attach(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    use base64::Engine as _;
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let name = str_param(p, "name")?.trim().to_string();
+    if name.is_empty() || name.len() > 200 || name.contains(['/', '\\']) || name.chars().any(char::is_control) || name == "." || name == ".." {
+        return Err(CommandError("`name` must be a file name, without folders".into()));
+    }
+    let data = str_param(p, "data")?;
+    if data.len() > MAX_FILE / 3 * 4 + 4 {
+        return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
+    }
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CommandError("`data` must be the file's bytes in base64".into()))?;
+    let mime = hallway_model::inline_image_mime(&name).map(str::to_string);
+    let inline_image = mime.is_some() && bytes.len() <= hallway_model::MAX_INLINE_IMAGE_BYTES;
+    let state = s.state_mut();
+    state.ui.next_attachment += 1;
+    let id = format!("att-{}", state.ui.next_attachment);
+    let preview_image = mime.as_ref().and_then(|_| {
+        let pic = crate::images::decode(&bytes).ok()?;
+        let img_id = hallway_model::ImageId::new(format!("draft-attachment:{id}"));
+        state.data.images.insert(img_id.clone(), crate::data::Pic::Ready(std::sync::Arc::new(pic)));
+        Some(img_id)
+    });
+    state.ui.draft_attachments.entry(key).or_default().push(crate::composer::StagedAttachment {
+        id: id.clone(),
+        name: name.clone(),
+        content_type: mime,
+        inline_image,
+        preview_image,
+        bytes: std::sync::Arc::new(bytes),
+    });
+    Ok(json!({"id": id, "name": name, "inlineImage": inline_image}))
+}
+
+fn run_remove_attachment(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let id = str_param(p, "id")?;
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    if let Some(list) = state.ui.draft_attachments.get_mut(&key)
+        && let Some(pos) = list.iter().position(|a| a.id == id)
+    {
+        let removed = list.remove(pos);
+        if let Some(img_id) = removed.preview_image {
+            state.data.images.remove(&img_id);
+        }
+        if list.is_empty() {
+            state.ui.draft_attachments.remove(&key);
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn run_clear_attachments(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    if let Some(list) = state.ui.draft_attachments.remove(&key) {
+        for a in list {
+            if let Some(img_id) = a.preview_image {
+                state.data.images.remove(&img_id);
+            }
+        }
+    }
     Ok(Value::Null)
 }
 
@@ -826,27 +1205,32 @@ impl ActiveCompletion {
     }
 }
 
-/// The active completion (`:emoji`, `@mention`, or `#channel`) at the end of the focused draft.
+/// The active completion (`:emoji`, `@mention`, or `#channel`) at the focused draft's cursor.
 pub(crate) fn active_completion(state: &crate::State) -> Option<ActiveCompletion> {
     let key = state.ui.draft_key()?;
     let draft = state.ui.drafts.get(&key).map(String::as_str).unwrap_or_default();
     if state.ui.suggestions_dismissed.as_deref() == Some(draft) {
         return None;
     }
+    let sel = current_selection(state, &key);
+    if sel.anchor.is_some() {
+        return None;
+    }
+    let prefix = &draft[..sel.cursor];
     let existing = state.ui.draft_mentions.get(&key).map(Vec::as_slice).unwrap_or(&[]);
     let existing_ch = state.ui.draft_channel_mentions.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-    let emoji = crate::emoji::completing(draft).and_then(|(open, q)| {
+    let emoji = crate::emoji::completing(prefix).and_then(|(open, q)| {
         let list = crate::emoji::suggest(q, state.ui.skin_tone);
         (!list.is_empty()).then_some(ActiveCompletion::Emoji(open, list))
     });
-    let mention = crate::mentions::completing(draft, existing).and_then(|(open, q)| {
+    let mention = crate::mentions::completing(prefix, existing).and_then(|(open, q)| {
         let list: Vec<MentionChoice> = crate::mentions::suggest(state, q)
             .into_iter()
             .map(|p| MentionChoice { person: p.id.clone(), name: p.display_name.clone(), detail: p.status_text.clone(), presence: p.presence })
             .collect();
         (!list.is_empty()).then_some(ActiveCompletion::Mention(open, list))
     });
-    let channel = crate::mentions::completing_channel(draft, existing_ch).and_then(|(open, q)| {
+    let channel = crate::mentions::completing_channel(prefix, existing_ch).and_then(|(open, q)| {
         let list = crate::mentions::suggest_channels(state, q);
         (!list.is_empty()).then_some(ActiveCompletion::Channel(open, list))
     });
@@ -860,58 +1244,66 @@ fn run_complete(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         None => s.state().ui.suggestion,
     };
     let key = s.state().ui.draft_key().ok_or_else(|| CommandError("no conversation is open".into()))?;
+    let state = s.state_mut();
+    let old_draft = state.ui.drafts.get(&key).cloned().unwrap_or_default();
+    let old_sel = current_selection(state, &key);
+    let cursor = old_sel.cursor;
     match active {
         ActiveCompletion::Emoji(open, found) => {
             let (emoji, _) = found.get(index).cloned().ok_or_else(|| CommandError("no emoji is suggested there".into()))?;
-            let state = s.state_mut();
-            let draft = state.ui.drafts.entry(key.clone()).or_default();
-            draft.truncate(open);
-            draft.push_str(&emoji);
-            draft.push(' ');
-            if let Some(ms) = state.ui.draft_mentions.get_mut(&key) {
-                crate::mentions::reconcile(draft, ms);
-            }
-            if let Some(cs) = state.ui.draft_channel_mentions.get_mut(&key) {
-                crate::mentions::reconcile_channels(draft, cs);
-            }
+            push_undo(state, &key, &old_draft, old_sel);
+            let insert = format!("{emoji} ");
+            let mut draft = String::with_capacity(old_draft.len() + insert.len());
+            draft.push_str(&old_draft[..open]);
+            draft.push_str(&insert);
+            let new_cursor = draft.len();
+            draft.push_str(&old_draft[cursor..]);
+            state.ui.drafts.insert(key.clone(), draft.clone());
+            state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(new_cursor));
+            shift_and_reconcile(state, &key, &draft, Some(&(open..cursor)), insert.len());
             typing(state, None);
             Ok(json!({"emoji": emoji}))
         }
         ActiveCompletion::Mention(open, found) => {
             let chosen = found.get(index).cloned().ok_or_else(|| CommandError("no person is suggested there".into()))?;
-            let state = s.state_mut();
-            let draft = state.ui.drafts.entry(key.clone()).or_default();
-            draft.truncate(open);
-            let start = draft.len();
-            draft.push('@');
-            draft.push_str(&chosen.name);
-            let len = draft.len() - start;
-            draft.push(' ');
-            let mentions = state.ui.draft_mentions.entry(key.clone()).or_default();
-            crate::mentions::reconcile(draft, mentions);
-            mentions.push(crate::ui::DraftMention { start, len, person: chosen.person.clone(), full_name: chosen.name.clone() });
-            if let Some(cs) = state.ui.draft_channel_mentions.get_mut(&key) {
-                crate::mentions::reconcile_channels(draft, cs);
-            }
+            push_undo(state, &key, &old_draft, old_sel);
+            let token = format!("@{}", chosen.name);
+            let insert = format!("{token} ");
+            let mut draft = String::with_capacity(old_draft.len() + insert.len());
+            draft.push_str(&old_draft[..open]);
+            draft.push_str(&insert);
+            let new_cursor = draft.len();
+            draft.push_str(&old_draft[cursor..]);
+            state.ui.drafts.insert(key.clone(), draft.clone());
+            state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(new_cursor));
+            shift_and_reconcile(state, &key, &draft, Some(&(open..cursor)), insert.len());
+            state.ui.draft_mentions.entry(key).or_default().push(crate::ui::DraftMention {
+                start: open,
+                len: token.len(),
+                person: chosen.person.clone(),
+                full_name: chosen.name.clone(),
+            });
             typing(state, None);
             Ok(json!({"person": chosen.person, "name": chosen.name}))
         }
         ActiveCompletion::Channel(open, found) => {
             let chosen = found.get(index).cloned().ok_or_else(|| CommandError("no channel is suggested there".into()))?;
-            let state = s.state_mut();
-            let draft = state.ui.drafts.entry(key.clone()).or_default();
-            draft.truncate(open);
-            let start = draft.len();
-            draft.push('#');
-            draft.push_str(&chosen.name);
-            let len = draft.len() - start;
-            draft.push(' ');
-            let channels = state.ui.draft_channel_mentions.entry(key.clone()).or_default();
-            crate::mentions::reconcile_channels(draft, channels);
-            channels.push(crate::ui::DraftChannelMention { start, len, conversation: chosen.conversation.clone() });
-            if let Some(ms) = state.ui.draft_mentions.get_mut(&key) {
-                crate::mentions::reconcile(draft, ms);
-            }
+            push_undo(state, &key, &old_draft, old_sel);
+            let token = format!("#{}", chosen.name);
+            let insert = format!("{token} ");
+            let mut draft = String::with_capacity(old_draft.len() + insert.len());
+            draft.push_str(&old_draft[..open]);
+            draft.push_str(&insert);
+            let new_cursor = draft.len();
+            draft.push_str(&old_draft[cursor..]);
+            state.ui.drafts.insert(key.clone(), draft.clone());
+            state.ui.draft_cursors.insert(key.clone(), crate::composer::DraftSelection::collapsed(new_cursor));
+            shift_and_reconcile(state, &key, &draft, Some(&(open..cursor)), insert.len());
+            state.ui.draft_channel_mentions.entry(key).or_default().push(crate::ui::DraftChannelMention {
+                start: open,
+                len: token.len(),
+                conversation: chosen.conversation.clone(),
+            });
             typing(state, None);
             Ok(json!({"conversation": chosen.conversation, "name": chosen.name, "notify": chosen.notify}))
         }
@@ -1080,13 +1472,57 @@ fn run_composer_send(s: &mut Session, _: &Value) -> Result<Value, CommandError> 
     let mentions = s.state().ui.draft_mentions.get(&key).map(|ms| crate::mentions::outgoing(&text, ms)).unwrap_or_default();
     let explicit_channels = s.state().ui.draft_channel_mentions.get(&key).cloned().unwrap_or_default();
     let channel_mentions = crate::mentions::outgoing_channels(s.state(), &key.0, &text, &explicit_channels);
-    let result = match crate::slash::run(s, &text)? {
-        crate::slash::Outcome::Send(text) => send(s, key.0.clone(), &text, key.1.clone(), mentions, channel_mentions)?,
-        crate::slash::Outcome::Ran(v) => v,
+    let staged = s.state().ui.draft_attachments.get(&key).cloned().unwrap_or_default();
+    let result = if staged.is_empty() {
+        match crate::slash::run(s, &text)? {
+            crate::slash::Outcome::Send(text) => send(s, key.0.clone(), &text, key.1.clone(), mentions, channel_mentions)?,
+            crate::slash::Outcome::Ran(v) => v,
+        }
+    } else {
+        let mut inline_images = Vec::new();
+        let mut inline_bytes = 0usize;
+        let mut files = Vec::new();
+        for a in &staged {
+            if a.inline_image
+                && let Some(ct) = &a.content_type
+                && inline_bytes.saturating_add(a.bytes.len()) <= hallway_model::MAX_INLINE_IMAGE_BYTES
+            {
+                inline_bytes += a.bytes.len();
+                inline_images.push(hallway_model::OutgoingImage { name: a.name.clone(), content_type: ct.clone(), bytes: a.bytes.as_ref().clone() });
+            } else {
+                files.push(a);
+            }
+        }
+        let mut last_result = Value::Null;
+        let mut text_sent = false;
+        if !inline_images.is_empty() || (!text.trim().is_empty() && files.is_empty()) {
+            last_result = send_with_images(s, key.0.clone(), &text, key.1.clone(), mentions, channel_mentions, inline_images)?;
+            text_sent = true;
+        }
+        for f in files {
+            let caption = if !text_sent {
+                text_sent = true;
+                crate::emoji::shortcodes(&text, s.state().ui.skin_tone).trim().to_string()
+            } else {
+                String::new()
+            };
+            last_result = queue_file(s, key.0.clone(), f.name.clone(), f.bytes.clone(), caption, key.1.clone())?;
+        }
+        last_result
     };
-    s.state_mut().ui.drafts.remove(&key);
-    s.state_mut().ui.draft_mentions.remove(&key);
-    s.state_mut().ui.draft_channel_mentions.remove(&key);
+    let state = s.state_mut();
+    state.ui.drafts.remove(&key);
+    state.ui.draft_cursors.remove(&key);
+    state.ui.draft_history.remove(&key);
+    state.ui.draft_mentions.remove(&key);
+    state.ui.draft_channel_mentions.remove(&key);
+    if let Some(list) = state.ui.draft_attachments.remove(&key) {
+        for a in list {
+            if let Some(img_id) = a.preview_image {
+                state.data.images.remove(&img_id);
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -1208,6 +1644,11 @@ fn run_picker_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
             if let Some(ed) = s.state_mut().ui.status_editor.as_mut() {
                 ed.emoji = Some(emoji.clone());
             }
+            Ok(json!({"emoji": emoji}))
+        }
+        crate::ui::PickerTarget::Composer => {
+            remember_emoji(s.state_mut(), &emoji);
+            let _ = run_insert(s, &json!({"text": format!("{emoji} ")}))?;
             Ok(json!({"emoji": emoji}))
         }
     }
@@ -1905,6 +2346,7 @@ fn run_retry(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
             body: message.body.clone(),
             mentions: old.mentions.clone(),
             channel_mentions: old.channel_mentions.clone(),
+            images: old.images.clone(),
             reply_to: message.reply_to.clone(),
             quotes: message.quotes.clone(),
             client_ref: client_ref.clone(),
@@ -1919,6 +2361,7 @@ fn run_retry(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         message,
         mentions: old.mentions,
         channel_mentions: old.channel_mentions,
+        images: old.images,
         failed: None,
         file: old.file,
     });
@@ -1928,24 +2371,14 @@ fn run_retry(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 /// Largest file the app shares, in bytes.
 const MAX_FILE: usize = 100 << 20;
 
-fn run_send_file(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
-    use base64::Engine as _;
-    let conv = conversation_arg(s, p)?;
-    let name = str_param(p, "name")?.trim().to_string();
-    if name.is_empty() || name.len() > 200 || name.contains(['/', '\\']) || name.chars().any(char::is_control) || name == "." || name == ".." {
-        return Err(CommandError("`name` must be a file name, without folders".into()));
-    }
-    let data = str_param(p, "data")?;
-    if data.len() > MAX_FILE / 3 * 4 + 4 {
-        return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
-    }
-    let bytes =
-        base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CommandError("`data` must be the file's bytes in base64".into()))?;
-    let text = opt_str(p, "text")?.unwrap_or_default().trim().to_string();
-    let reply_to = match opt_str(p, "replyTo")? {
-        Some(r) => Some(message_arg(s, &conv, &json!({"message": r}))?),
-        None => None,
-    };
+fn queue_file(
+    s: &mut Session,
+    conv: ConversationId,
+    name: String,
+    bytes: std::sync::Arc<Vec<u8>>,
+    text: String,
+    reply_to: Option<MessageId>,
+) -> Result<Value, CommandError> {
     let now = s.clock.now();
     let state = s.state_mut();
     let me = state.data.me.clone().ok_or_else(|| CommandError("not signed in yet".into()))?;
@@ -1968,7 +2401,6 @@ fn run_send_file(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         deleted: false,
         web_url: None,
     };
-    let bytes = std::sync::Arc::new(bytes);
     state.queue.push_back(ProviderRequest::SendFile {
         conversation: conv,
         name: name.clone(),
@@ -1982,10 +2414,32 @@ fn run_send_file(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
         message,
         mentions: Vec::new(),
         channel_mentions: Vec::new(),
+        images: Vec::new(),
         failed: None,
         file: Some((name, bytes)),
     });
     Ok(json!({"clientRef": client_ref}))
+}
+
+fn run_send_file(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    use base64::Engine as _;
+    let conv = conversation_arg(s, p)?;
+    let name = str_param(p, "name")?.trim().to_string();
+    if name.is_empty() || name.len() > 200 || name.contains(['/', '\\']) || name.chars().any(char::is_control) || name == "." || name == ".." {
+        return Err(CommandError("`name` must be a file name, without folders".into()));
+    }
+    let data = str_param(p, "data")?;
+    if data.len() > MAX_FILE / 3 * 4 + 4 {
+        return Err(CommandError(format!("files over {} MB can't be shared here", MAX_FILE >> 20)));
+    }
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| CommandError("`data` must be the file's bytes in base64".into()))?;
+    let text = opt_str(p, "text")?.unwrap_or_default().trim().to_string();
+    let reply_to = match opt_str(p, "replyTo")? {
+        Some(r) => Some(message_arg(s, &conv, &json!({"message": r}))?),
+        None => None,
+    };
+    queue_file(s, conv, name, std::sync::Arc::new(bytes), text, reply_to)
 }
 
 fn run_discard(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
@@ -3582,12 +4036,188 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "composer.backspace",
         "Delete character",
-        "Remove the last character of the draft; right after typing turned text into an emoji, put back what was typed.",
+        "Remove the character before the cursor (or the current selection); right after typing turned text into an emoji or live Markdown, put back what was typed.",
         Edits,
         None,
         true,
         none,
         run_backspace,
+        has_conversation
+    ),
+    cmd!(
+        "composer.delete",
+        "Delete text",
+        "Delete the selection, or delete backward/forward by character, word, or line.",
+        Edits,
+        None,
+        true,
+        || props(
+            json!({
+                "direction": {"type": "string", "enum": ["backward", "forward"]},
+                "unit": {"type": "string", "enum": ["char", "word", "line"]}
+            }),
+            &[]
+        ),
+        run_composer_delete,
+        has_conversation
+    ),
+    cmd!(
+        "composer.moveCursor",
+        "Move cursor",
+        "Move the composer cursor by delta/unit or to a byte offset, optionally extending the selection.",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "delta": {"type": "integer"},
+                "unit": {"type": "string", "enum": ["char", "word", "line", "lineVert", "all"]},
+                "offset": {"type": "integer", "minimum": 0},
+                "extend": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_move_cursor,
+        has_conversation
+    ),
+    cmd!(
+        "composer.selectAll",
+        "Select all",
+        "Select the entire draft in the focused composer.",
+        Edits,
+        None,
+        false,
+        none,
+        run_select_all,
+        has_conversation
+    ),
+    cmd!(
+        "composer.selectWord",
+        "Select word",
+        "Select the word around a byte offset in the focused composer.",
+        Edits,
+        None,
+        false,
+        || props(json!({"offset": {"type": "integer", "minimum": 0}}), &[]),
+        run_select_word,
+        has_conversation
+    ),
+    cmd!(
+        "composer.copy",
+        "Copy selection",
+        "Copy the selected draft text to the clipboard.",
+        ReadOnly,
+        None,
+        false,
+        none,
+        run_copy,
+        has_conversation
+    ),
+    cmd!(
+        "composer.cut",
+        "Cut selection",
+        "Copy the selected draft text to the clipboard and remove it from the draft.",
+        Edits,
+        None,
+        true,
+        none,
+        run_cut,
+        has_conversation
+    ),
+    cmd!(
+        "composer.paste",
+        "Paste text",
+        "Paste text at the cursor; pasting an http(s) URL while text is selected turns the selection into a link.",
+        Edits,
+        None,
+        true,
+        text_param,
+        run_paste,
+        has_conversation
+    ),
+    cmd!("composer.undo", "Undo draft edit", "Undo the last edit in the focused composer.", Edits, None, true, none, run_undo, has_conversation),
+    cmd!("composer.redo", "Redo draft edit", "Redo an undone edit in the focused composer.", Edits, None, true, none, run_redo, has_conversation),
+    cmd!(
+        "composer.newline",
+        "Insert newline",
+        "Insert a newline in the composer, continuing bullet lists, numbered lists, and quotes (or exiting on an empty item).",
+        Edits,
+        None,
+        true,
+        none,
+        run_newline,
+        has_conversation
+    ),
+    cmd!(
+        "composer.format",
+        "Format draft",
+        "Toggle bold, italic, strike, code, codeBlock, quote, bulletList, orderedList, or link formatting at the cursor or selection.",
+        Edits,
+        None,
+        true,
+        || props(
+            json!({
+                "kind": {"type": "string", "enum": ["bold", "italic", "strike", "code", "codeBlock", "quote", "bulletList", "orderedList", "link"]},
+                "url": {"type": "string"}
+            }),
+            &["kind"]
+        ),
+        run_format,
+        has_conversation
+    ),
+    cmd!(
+        "composer.toggleToolbar",
+        "Toggle formatting bar",
+        "Show or hide the composer's formatting toolbar.",
+        Edits,
+        None,
+        false,
+        || props(json!({"open": {"type": "boolean"}}), &[]),
+        run_toggle_toolbar,
+        has_conversation
+    ),
+    cmd!(
+        "composer.openEmoji",
+        "Insert emoji",
+        "Open the emoji picker to insert an emoji into the focused composer.",
+        Edits,
+        None,
+        false,
+        none,
+        run_open_emoji,
+        has_conversation
+    ),
+    cmd!(
+        "composer.attach",
+        "Stage attachment",
+        "Attach a file or image (base64) to the focused composer's draft, sent together with the message.",
+        Edits,
+        None,
+        false,
+        || props(json!({"name": {"type": "string"}, "data": {"type": "string"}}), &["name", "data"]),
+        run_attach,
+        has_conversation
+    ),
+    cmd!(
+        "composer.removeAttachment",
+        "Remove staged attachment",
+        "Remove a staged file or image from the focused composer by id.",
+        Edits,
+        None,
+        false,
+        || props(json!({"id": {"type": "string"}}), &["id"]),
+        run_remove_attachment,
+        has_conversation
+    ),
+    cmd!(
+        "composer.clearAttachments",
+        "Clear staged attachments",
+        "Remove all staged files and images from the focused composer.",
+        Edits,
+        None,
+        false,
+        none,
+        run_clear_attachments,
         has_conversation
     ),
     cmd!(

@@ -10,6 +10,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod brand;
+mod composer;
 mod draw;
 pub mod fonts;
 mod keys;
@@ -56,6 +57,11 @@ pub struct ChatApp {
     /// The window's own title, and the badge last put in front of it.
     pub title: String,
     badge: Option<usize>,
+    /// Optional native OS file picker invoked by the composer's Attach button (desktop binary only).
+    #[cfg(not(target_arch = "wasm32"))]
+    file_picker: Option<Box<dyn FnMut() -> Vec<std::path::PathBuf>>>,
+    /// Sequence counter for naming clipboard-pasted screenshots (`pasted-image-1.png`, …).
+    paste_seq: u64,
 }
 
 impl ChatApp {
@@ -75,7 +81,16 @@ impl ChatApp {
             delivered: None,
             title: "Hallway".into(),
             badge: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_picker: None,
+            paste_seq: 0,
         }
+    }
+
+    /// Install a native file picker for the composer's Attach button (used by the desktop binary).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_file_picker(&mut self, picker: impl FnMut() -> Vec<std::path::PathBuf> + 'static) {
+        self.file_picker = Some(Box::new(picker));
     }
 
     /// The colours: the theme the person chose, or ours, light or dark as `dark` says (the
@@ -97,15 +112,14 @@ impl ChatApp {
             self.theme().apply(ctx);
             self.applied = Some(id);
         }
-        // Files dropped on the window are shared in the open conversation (or thread). A desktop
-        // window gives the path; a browser reads files only asynchronously, so the web app reads
-        // them (`take_dropped`) and hands the bytes back (`share_bytes`).
+        // Files dropped on the window stage inside the focused composer (or main composer) so the
+        // person can preview images, add a caption, or remove a mistaken drop before sending.
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for f in dropped {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let params = hallway_automation::file_params(f.path());
-                self.share(params);
+                self.stage_attachment(params);
             }
             #[cfg(target_arch = "wasm32")]
             self.dropped.push(f);
@@ -120,6 +134,12 @@ impl ChatApp {
         for e in events {
             match e {
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    // Ctrl+C / Cmd+C with a composer selection copies instead of quitting.
+                    let is_copy_chord = key == egui::Key::C && (modifiers.ctrl || modifiers.command) && !modifiers.shift && !modifiers.alt;
+                    if is_copy_chord && self.has_composer_selection() {
+                        let _ = self.host.execute("composer.copy", &json!({}));
+                        continue;
+                    }
                     if let Some(k) = key_of(key, modifiers)
                         && press(&mut self.host, k) == Ok(true)
                     {
@@ -131,7 +151,18 @@ impl ChatApp {
                         let _ = press(&mut self.host, KeyEvent::char(c));
                     }
                 }
+                egui::Event::Copy => {
+                    if matches!(self.host.session.focus(), Focus::Composer | Focus::Thread) {
+                        let _ = self.host.execute("composer.copy", &json!({}));
+                    }
+                }
+                egui::Event::Cut => {
+                    if matches!(self.host.session.focus(), Focus::Composer | Focus::Thread) {
+                        let _ = self.host.execute("composer.cut", &json!({}));
+                    }
+                }
                 egui::Event::Paste(t) => self.paste(&t),
+                egui::Event::PasteImage(img) => self.paste_image(&img),
                 _ => {}
             }
         }
@@ -208,6 +239,12 @@ impl ChatApp {
             ready.extend(b.rows.iter().filter_map(|r| r.avatar.as_ref()?.photo.as_ref()).map(ToString::to_string));
         }
         ready.extend(view.viewer.iter().map(|i| i.id.to_string()));
+        if let Some(c) = &view.composer {
+            ready.extend(c.attachments.iter().filter_map(|a| a.preview_image.as_ref()).map(ToString::to_string));
+        }
+        if let Some(t) = &view.thread {
+            ready.extend(t.composer.attachments.iter().filter_map(|a| a.preview_image.as_ref()).map(ToString::to_string));
+        }
         {
             for id in ready {
                 if let Some(p) = self.host.session.image(&id) {
@@ -229,20 +266,50 @@ impl ChatApp {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(draw::PICTURES), std::sync::Arc::new(found)));
     }
 
-    /// Share a file in the open conversation, or the open thread when it has the keyboard; a
-    /// refusal goes to the notice line.
-    fn share(&mut self, params: Result<Value, String>) {
-        let outcome = params.and_then(|mut p| {
-            if let Some(root) = self.host.session.view().thread.map(|t| t.root.id)
-                && self.host.session.focus() == Focus::Thread
-            {
-                p["replyTo"] = json!(root);
+    fn has_composer_selection(&self) -> bool {
+        let view = self.host.session.view();
+        match view.focus {
+            Focus::Composer => view.composer.is_some_and(|c| c.anchor.is_some()),
+            Focus::Thread => view.thread.is_some_and(|t| t.composer.anchor.is_some()),
+            _ => false,
+        }
+    }
+
+    /// Stage a dropped or picked file in the focused composer (keeping thread focus if in a thread,
+    /// otherwise moving focus to the main composer so the attachment tray and caption box appear).
+    fn stage_attachment(&mut self, params: Result<Value, String>) {
+        let outcome = params.and_then(|p| {
+            if !matches!(self.host.session.focus(), Focus::Composer | Focus::Thread) {
+                self.host.execute("focus.set", &json!({"pane": "composer"}))?;
             }
-            self.host.execute("chat.sendFile", &p)
+            self.host.execute("composer.attach", &p)
         });
         if let Err(e) = outcome {
             let _ = self.host.execute("notice.show", &json!({"text": e}));
         }
+    }
+
+    /// Encode a clipboard image to PNG and stage it in the focused composer (sent inline via
+    /// Graph `hostedContents` when <= 3 MB, or as a file attachment when larger).
+    fn paste_image(&mut self, image: &egui::ColorImage) {
+        let [w, h] = image.size;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h)) else { return };
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for p in &image.pixels {
+            rgba.extend_from_slice(&p.to_srgba_unmultiplied());
+        }
+        let mut png = Vec::new();
+        if let Err(e) = craft_png::write_8bit(&mut png, w32, h32, craft_png::Layout::Rgba, &rgba) {
+            let _ = self.host.execute("notice.show", &json!({"text": format!("could not encode pasted image: {e:?}")}));
+            return;
+        }
+        self.paste_seq += 1;
+        let name = format!("pasted-image-{}.png", self.paste_seq);
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        self.stage_attachment(Ok(json!({"name": name, "data": data})));
     }
 
     /// Files dropped on a browser window since the last call, for the web app to read.
@@ -251,9 +318,9 @@ impl ChatApp {
         std::mem::take(&mut self.dropped)
     }
 
-    /// Share a file the web app read: its name and bytes.
+    /// Stage a file the web app read: its name and bytes.
     pub fn share_bytes(&mut self, name: &str, bytes: &[u8]) {
-        self.share(Ok(json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})));
+        self.stage_attachment(Ok(json!({"name": name, "data": base64::engine::general_purpose::STANDARD.encode(bytes)})));
     }
 
     /// Pasted text goes where typing would: the switcher's query, or a composer (the main one
@@ -273,7 +340,7 @@ impl ChatApp {
                 let query = self.host.session.view().browser.map(|b| b.query).unwrap_or_default();
                 self.host.execute("browse.setQuery", &json!({"query": query + text}))
             }
-            Focus::Composer | Focus::Thread => self.host.execute("composer.insert", &json!({"text": text})),
+            Focus::Composer | Focus::Thread => self.host.execute("composer.paste", &json!({"text": text})),
             // Nothing to paste into over a picture, document viewer, profile card, pinned list, or channel details.
             Focus::Viewer | Focus::Document | Focus::Profile | Focus::Pinned | Focus::ChannelDetails => Ok(Value::Null),
             Focus::Picker => {
@@ -288,10 +355,9 @@ impl ChatApp {
                 let draft = self.host.session.view().channel_rename.map(|r| r.text).unwrap_or_default();
                 self.host.execute("channel.renameSetText", &json!({"text": draft + text}))
             }
-            Focus::Sidebar | Focus::Timeline | Focus::Reader => self
-                .host
-                .execute("focus.set", &json!({"pane": "composer"}))
-                .and_then(|_| self.host.execute("composer.insert", &json!({"text": text}))),
+            Focus::Sidebar | Focus::Timeline | Focus::Reader => {
+                self.host.execute("focus.set", &json!({"pane": "composer"})).and_then(|_| self.host.execute("composer.paste", &json!({"text": text})))
+            }
         };
         if let Err(e) = outcome {
             let _ = self.host.execute("notice.show", &json!({"text": e}));
@@ -322,11 +388,34 @@ impl ChatApp {
         }
         let mut actions = Actions::new();
         draw(ui, &view, &theme, &mut actions);
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            let target = if view.focus == Focus::Thread {
+                view.thread.as_ref().map(|t| t.title.as_str()).unwrap_or("thread")
+            } else {
+                view.composer.as_ref().map(|c| c.target.as_str()).unwrap_or("current conversation")
+            };
+            composer::draw_drop_overlay(ui.ctx(), target, &theme);
+        }
         if ui.ctx().will_discard() {
             return;
         }
         let any = !actions.is_empty();
         for (id, params) in actions {
+            if id == "__ui.pickFile" {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(picker) = self.file_picker.as_mut() {
+                    let paths = picker();
+                    for path in paths {
+                        let p = hallway_automation::file_params(&path);
+                        self.stage_attachment(p);
+                    }
+                    continue;
+                }
+                let _ = self
+                    .host
+                    .execute("notice.show", &json!({"text": "Drop files or images onto the window, paste an image, or use /upload <path>."}));
+                continue;
+            }
             if let Err(e) = self.host.execute(&id, &params) {
                 let _ = self.host.execute("notice.show", &json!({"text": e}));
             }

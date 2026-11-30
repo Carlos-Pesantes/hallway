@@ -198,6 +198,17 @@ pub(crate) struct Ui {
     /// The message the timeline cursor is on.
     pub(crate) cursor: Option<MessageId>,
     pub(crate) drafts: HashMap<DraftKey, String>,
+    /// Cursor and optional selection range inside each draft.
+    pub(crate) draft_cursors: HashMap<DraftKey, crate::composer::DraftSelection>,
+    /// Undo/redo stacks per draft.
+    pub(crate) draft_history: HashMap<DraftKey, crate::composer::DraftHistory>,
+    /// Files and images staged in each draft, sent together with the message on `composer.send`.
+    pub(crate) draft_attachments: HashMap<DraftKey, Vec<crate::composer::StagedAttachment>>,
+    /// Counter for unique staged attachment ids.
+    pub(crate) next_attachment: u64,
+    /// User toggled the composer's formatting toolbar hidden (`Aa` button); false by default so
+    /// the toolbar expands automatically once the composer is focused.
+    pub(crate) toolbar_hidden: bool,
     /// Accepted `@mentions` in each draft, so Backspace can shorten full names to first names
     /// while keeping the mention bound to its person when sent.
     pub(crate) draft_mentions: HashMap<DraftKey, Vec<DraftMention>>,
@@ -296,12 +307,15 @@ pub(crate) struct Ui {
     pub(crate) outbox: crate::notify::Outbox,
 }
 
-/// Text typing turned into an emoji: in which box, the draft before and after.
+/// Text typing turned into an emoji or live Markdown: in which box, the draft and cursor before
+/// and after, so Backspace right after puts back what was typed.
 #[derive(Clone, Debug)]
 pub(crate) struct Converted {
     pub(crate) key: DraftKey,
     pub(crate) before: String,
+    pub(crate) before_cursor: usize,
     pub(crate) after: String,
+    pub(crate) after_cursor: usize,
 }
 
 /// Where a chosen emoji in the picker goes.
@@ -309,6 +323,7 @@ pub(crate) struct Converted {
 pub(crate) enum PickerTarget {
     React { conversation: ConversationId, message: MessageId },
     Status,
+    Composer,
 }
 
 /// The emoji picker: what it picks for, what is typed, the emoji under the cursor, and

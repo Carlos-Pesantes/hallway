@@ -187,7 +187,8 @@ pub enum ProviderRequest {
     /// Messages of a conversation, newest last; `before` pages back from that message.
     #[serde(rename_all = "camelCase")]
     LoadMessages { conversation: ConversationId, before: Option<MessageId>, limit: u32 },
-    /// Post a message, a reply (`reply_to`) or a quoting message (`quotes`).
+    /// Post a message, a reply (`reply_to`) or a quoting message (`quotes`), optionally with
+    /// inline images (`images`, sent as Graph `hostedContents`).
     /// `client_ref` comes back with the posted message, so a pending message can be matched.
     #[serde(rename_all = "camelCase")]
     Send {
@@ -197,6 +198,8 @@ pub enum ProviderRequest {
         mentions: Vec<OutgoingMention>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         channel_mentions: Vec<OutgoingChannelMention>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<hallway_model::OutgoingImage>,
         reply_to: Option<MessageId>,
         quotes: Option<MessageId>,
         client_ref: String,
@@ -491,6 +494,7 @@ mod tests {
             body: "hi".into(),
             mentions: Vec::new(),
             channel_mentions: Vec::new(),
+            images: Vec::new(),
             reply_to: None,
             quotes: None,
             client_ref: "r1".into(),

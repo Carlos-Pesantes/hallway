@@ -263,6 +263,32 @@ pub fn is_markdown_name(name: &str) -> bool {
     matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd")
 }
 
+/// Largest image (in raw bytes) sent inline via Microsoft Graph `hostedContents`; larger images
+/// fall back to OneDrive/SharePoint file attachments so Graph's ~4 MB payload cap is never hit.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 3 << 20;
+
+/// The MIME type of an image format Microsoft Graph `hostedContents` accepts inline (`png`,
+/// `jpg`/`jpeg`, `gif`); `None` for other files (which go out as file attachments instead).
+pub fn inline_image_mime(name: &str) -> Option<&'static str> {
+    let clean = name.split(['?', '#']).next().unwrap_or(name);
+    let (_, ext) = clean.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// An inline image sent with a message body (Graph `hostedContents`, rendered inline in Teams).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingImage {
+    pub name: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Human-readable byte size ("420 B", "12 KB", "1.4 MB", "2.1 GB").
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;

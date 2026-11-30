@@ -1207,10 +1207,37 @@ pub struct ThreadView {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StagedAttachmentView {
+    pub id: String,
+    pub name: String,
+    pub size: String,
+    /// Synthetic image id in `Session::image(...)` when a thumbnail preview is ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_image: Option<ImageId>,
+    /// True when this image will go inline via Graph `hostedContents`; false for file uploads.
+    pub inline_image: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ComposerView {
     /// The placeholder: "Message #general".
     pub target: String,
     pub draft: String,
+    /// Cursor position in UTF-8 bytes inside `draft`.
+    pub cursor: usize,
+    /// Selection anchor in UTF-8 bytes when text is selected (`anchor != cursor`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<usize>,
+    /// Whether the formatting toolbar is expanded (true by default when focused unless hidden via `Aa`).
+    pub toolbar: bool,
+    /// Formatting active at the cursor, for highlighting toolbar controls.
+    pub active_formats: crate::composer::ActiveFormats,
+    /// Files and images staged to go out with the message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<StagedAttachmentView>,
+    pub can_undo: bool,
+    pub can_redo: bool,
     pub quoting: Option<String>,
     pub can_send: bool,
     pub reason: Option<String>,
@@ -2643,6 +2670,26 @@ fn composer(state: &State, conv: &Conversation, thread: bool) -> ComposerView {
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+    let sel = state.ui.draft_cursors.get(&key).copied().map_or_else(|| crate::composer::DraftSelection::collapsed(draft.len()), |s| s.clamp(&draft));
+    let active_formats = crate::composer::active_formats(&draft, sel);
+    let attachments: Vec<StagedAttachmentView> = state
+        .ui
+        .draft_attachments
+        .get(&key)
+        .map(|list| {
+            list.iter()
+                .map(|a| StagedAttachmentView {
+                    id: a.id.clone(),
+                    name: a.name.clone(),
+                    size: hallway_model::format_bytes(u64::try_from(a.bytes.len()).unwrap_or(0)),
+                    preview_image: a.preview_image.clone(),
+                    inline_image: a.inline_image,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let toolbar = !state.ui.toolbar_hidden && (focused || !draft.is_empty() || !attachments.is_empty() || editing);
+    let (can_undo, can_redo) = state.ui.draft_history.get(&key).map_or((false, false), |h| (!h.undo.is_empty(), !h.redo.is_empty()));
     ComposerView {
         suggestions,
         mention_suggestions,
@@ -2651,6 +2698,13 @@ fn composer(state: &State, conv: &Conversation, thread: bool) -> ComposerView {
         editing,
         hint: if editing { None } else { crate::slash::hint(&draft) },
         target,
+        cursor: sel.cursor,
+        anchor: sel.anchor,
+        toolbar,
+        active_formats,
+        attachments,
+        can_undo,
+        can_redo,
         draft,
         quoting,
         can_send,

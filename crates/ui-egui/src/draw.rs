@@ -7,14 +7,14 @@ use hallway_engine::{
 use serde_json::{Value, json};
 
 use crate::Theme;
-use crate::markup::{layout, layout_with};
+use crate::markup::layout;
 
 /// Commands the person asked for with the pointer this frame.
 pub type Actions = Vec<(String, Value)>;
 
 /// Where the uploaded pictures are kept for drawing: image id to texture and size.
 pub(crate) const PICTURES: &str = "hallway-pictures";
-type Pictures = std::sync::Arc<std::collections::HashMap<String, (egui::TextureId, egui::Vec2)>>;
+pub(crate) type Pictures = std::sync::Arc<std::collections::HashMap<String, (egui::TextureId, egui::Vec2)>>;
 
 /// Widest and tallest a picture is drawn in a message, in points.
 const PICTURE_MAX: egui::Vec2 = egui::vec2(360.0, 280.0);
@@ -579,10 +579,10 @@ fn document_viewer(ui: &mut Ui, doc: &hallway_engine::DocumentView, theme: &Them
     }
 }
 
-const BODY: f32 = 15.0;
-const SMALL: f32 = 13.0;
+pub(crate) const BODY: f32 = 15.0;
+pub(crate) const SMALL: f32 = 13.0;
 
-fn act(actions: &mut Actions, id: &str, params: Value) {
+pub(crate) fn act(actions: &mut Actions, id: &str, params: Value) {
     actions.push((id.to_string(), params));
 }
 
@@ -1771,12 +1771,12 @@ fn draft_mark(ui: &mut Ui, theme: &Theme) {
 
 /// Clicked by the pointer or a screen reader. Enter and Space on a focused row belong to the
 /// keymap (as in the terminal), so egui's own "the focused widget was pressed" does not count.
-fn pointed(ui: &Ui, r: &egui::Response) -> bool {
+pub(crate) fn pointed(ui: &Ui, r: &egui::Response) -> bool {
     r.clicked() && !ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space))
 }
 
 /// The focused pane takes Tab, arrows and Esc itself: they go to the keymap, not egui's focus.
-fn keep_keys(ui: &Ui, id: egui::Id) {
+pub(crate) fn keep_keys(ui: &Ui, id: egui::Id) {
     ui.memory_mut(|m| {
         m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
     });
@@ -2398,115 +2398,7 @@ fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, the
 }
 
 fn composer(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Theme, actions: &mut Actions) {
-    if c.editing {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Editing your message: Enter saves, Esc cancels").size(SMALL).color(theme.muted));
-            if ui.small_button("Cancel").clicked() {
-                act(actions, "composer.cancelEdit", json!({}));
-            }
-        });
-    }
-    if let Some(q) = &c.quoting {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Quoting: {q}")).size(SMALL).color(theme.muted));
-            if ui.small_button("Cancel").clicked() {
-                act(actions, "composer.cancelQuote", json!({}));
-            }
-        });
-    }
-    let stroke = Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { theme.accent } else { theme.control_border });
-    let inner = Frame::new().fill(theme.surface).stroke(stroke).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if c.draft.is_empty() {
-            let hint = c.reason.clone().unwrap_or_else(|| c.target.clone());
-            ui.add(egui::Label::new(RichText::new(hint).color(theme.muted).size(BODY)).truncate());
-        } else {
-            let job = layout_with(&c.draft, theme, BODY, &c.mentions, None);
-            ui.add(egui::Label::new(if focused { with_caret(job, theme) } else { job }).wrap());
-        }
-    });
-    let r = inner.response.interact(Sense::click());
-    // Named by what the box is for ("Message #general", "Editing message …"), as it reads when empty.
-    r.widget_info(|| {
-        let mut info = WidgetInfo::text_edit(c.can_send, &c.draft, &c.draft, &c.target);
-        info.label = Some(c.target.clone());
-        info
-    });
-    if focused {
-        r.request_focus();
-        keep_keys(ui, r.id);
-    }
-    if pointed(ui, &r) {
-        act(actions, "focus.set", json!({"pane": pane}));
-    }
-    if let Some(h) = &c.hint {
-        ui.label(RichText::new(h).size(SMALL).color(theme.muted));
-    }
-    if !c.suggestions.is_empty() {
-        emoji_suggestions(ui, &c.suggestions, theme, actions);
-    }
-    if !c.mention_suggestions.is_empty() {
-        mention_suggestions(ui, &c.mention_suggestions, theme, actions);
-    }
-    if !c.channel_suggestions.is_empty() {
-        channel_suggestions(ui, &c.channel_suggestions, theme, actions);
-    }
-}
-
-/// The emoji suggested for the `:name` being typed: Tab or Enter takes the one marked, a click
-/// any of them.
-fn emoji_suggestions(ui: &mut Ui, list: &[hallway_engine::EmojiSuggestion], theme: &Theme, actions: &mut Actions) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Tab").size(SMALL).color(theme.muted));
-        for (i, s) in list.iter().enumerate() {
-            let b = egui::Button::new(RichText::new(format!("{} {}", s.emoji, s.code)).size(SMALL).color(theme.text)).selected(s.selected);
-            let r = ui.add(b);
-            r.widget_info(|| WidgetInfo::selected(Role::Button, true, s.selected, format!("{} {}", s.emoji, s.code)));
-            if pointed(ui, &r) {
-                act(actions, "composer.complete", json!({"index": i}));
-            }
-        }
-    });
-}
-
-/// People suggested for the `@name` being typed: Tab or Enter takes the one marked, a click any
-/// of them.
-fn mention_suggestions(ui: &mut Ui, list: &[hallway_engine::MentionSuggestion], theme: &Theme, actions: &mut Actions) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Tab").size(SMALL).color(theme.muted));
-        for (i, s) in list.iter().enumerate() {
-            let label = format!("@{}", s.name);
-            let b = egui::Button::new(RichText::new(&label).size(SMALL).color(theme.text)).selected(s.selected);
-            let mut r = ui.add(b);
-            if let Some(detail) = &s.detail {
-                r = r.on_hover_text(detail);
-            }
-            r.widget_info(|| WidgetInfo::selected(Role::Button, true, s.selected, label.clone()));
-            if pointed(ui, &r) {
-                act(actions, "composer.complete", json!({"index": i}));
-            }
-        }
-    });
-}
-
-/// Channels suggested for the `#name` being typed: Tab or Enter takes the one marked, a click any
-/// of them. Picking the current channel notifies it; picking another inserts a link to open it.
-fn channel_suggestions(ui: &mut Ui, list: &[hallway_engine::ChannelSuggestion], theme: &Theme, actions: &mut Actions) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Tab").size(SMALL).color(theme.muted));
-        for (i, s) in list.iter().enumerate() {
-            let label = if s.notify { format!("#{} (notify)", s.name) } else { format!("#{}", s.name) };
-            let b = egui::Button::new(RichText::new(&label).size(SMALL).color(theme.text)).selected(s.selected);
-            let mut r = ui.add(b);
-            if let Some(detail) = &s.detail {
-                r = r.on_hover_text(detail);
-            }
-            r.widget_info(|| WidgetInfo::selected(Role::Button, true, s.selected, label.clone()));
-            if pointed(ui, &r) {
-                act(actions, "composer.complete", json!({"index": i}));
-            }
-        }
-    });
+    crate::composer::draw(ui, c, pane, focused, theme, actions);
 }
 
 fn thread_panel(ui: &mut Ui, t: &ThreadView, focused: bool, theme: &Theme, actions: &mut Actions) {

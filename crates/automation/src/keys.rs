@@ -26,6 +26,8 @@ pub enum KeyCode {
     Down,
     Left,
     Right,
+    Home,
+    End,
     PageUp,
     PageDown,
     Delete,
@@ -221,6 +223,8 @@ pub fn chord_of(key: KeyEvent) -> Option<Chord> {
         KeyCode::Down => Key::Down,
         KeyCode::Left => Key::Left,
         KeyCode::Right => Key::Right,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
         KeyCode::PageUp => Key::PageUp,
         KeyCode::PageDown => Key::PageDown,
         KeyCode::Delete => Key::Delete,
@@ -529,12 +533,66 @@ fn search_keys(view: &View, key: KeyEvent) -> Input {
     }
 }
 
+fn composer_shortcut(key: KeyEvent) -> Option<Input> {
+    if !key.modifiers.ctrl {
+        return None;
+    }
+    let m = key.modifiers;
+    match key.code {
+        KeyCode::Char('a' | 'A') if !m.shift && !m.alt => Some(one("composer.selectAll", json!({}))),
+        KeyCode::Char('z' | 'Z') if m.shift && !m.alt => Some(one("composer.redo", json!({}))),
+        KeyCode::Char('z' | 'Z') if !m.shift && !m.alt => Some(one("composer.undo", json!({}))),
+        KeyCode::Char('y' | 'Y') if !m.shift && !m.alt => Some(one("composer.redo", json!({}))),
+        KeyCode::Char('b' | 'B') if !m.shift && !m.alt => Some(one("composer.format", json!({"kind": "bold"}))),
+        KeyCode::Char('i' | 'I') if !m.shift && !m.alt => Some(one("composer.format", json!({"kind": "italic"}))),
+        KeyCode::Char('e' | 'E') if !m.shift && !m.alt => Some(one("composer.format", json!({"kind": "code"}))),
+        KeyCode::Char('x' | 'X') if m.shift && !m.alt => Some(one("composer.format", json!({"kind": "strike"}))),
+        KeyCode::Char('c' | 'C') if m.shift || m.alt => Some(one("composer.format", json!({"kind": "codeBlock"}))),
+        KeyCode::Char('7' | '&') if m.shift => Some(one("composer.format", json!({"kind": "orderedList"}))),
+        KeyCode::Char('8' | '*') if m.shift => Some(one("composer.format", json!({"kind": "bulletList"}))),
+        KeyCode::Char('9' | '(') if m.shift => Some(one("composer.format", json!({"kind": "quote"}))),
+        KeyCode::Char('u' | 'U') if m.shift && !m.alt => Some(one("composer.format", json!({"kind": "link"}))),
+        KeyCode::Char('f' | 'F') if m.shift && !m.alt => Some(one("composer.toggleToolbar", json!({}))),
+        KeyCode::Enter => Some(one("composer.send", json!({}))),
+        _ => None,
+    }
+}
+
+fn composer_cursor_key(key: KeyEvent, draft_empty: bool) -> Option<Input> {
+    let m = key.modifiers;
+    let unit = if m.ctrl {
+        "line"
+    } else if m.alt {
+        "word"
+    } else {
+        "char"
+    };
+    match key.code {
+        KeyCode::Left => Some(one("composer.moveCursor", json!({"delta": -1, "unit": unit, "extend": m.shift}))),
+        KeyCode::Right => Some(one("composer.moveCursor", json!({"delta": 1, "unit": unit, "extend": m.shift}))),
+        KeyCode::Home => Some(one("composer.moveCursor", json!({"delta": -1, "unit": if m.ctrl { "all" } else { "line" }, "extend": m.shift}))),
+        KeyCode::End => Some(one("composer.moveCursor", json!({"delta": 1, "unit": if m.ctrl { "all" } else { "line" }, "extend": m.shift}))),
+        KeyCode::Up if !draft_empty => Some(one("composer.moveCursor", json!({"delta": -1, "unit": "lineVert", "extend": m.shift}))),
+        KeyCode::Down if !draft_empty => Some(one("composer.moveCursor", json!({"delta": 1, "unit": "lineVert", "extend": m.shift}))),
+        KeyCode::Delete => {
+            let del_unit = if m.alt || m.ctrl { "word" } else { "char" };
+            Some(one("composer.delete", json!({"direction": "forward", "unit": del_unit})))
+        }
+        KeyCode::Backspace if m.ctrl => Some(one("composer.delete", json!({"direction": "backward", "unit": "line"}))),
+        KeyCode::Backspace if m.alt => Some(one("composer.delete", json!({"direction": "backward", "unit": "word"}))),
+        _ => None,
+    }
+}
+
 fn composer_keys(view: &View, key: KeyEvent) -> Input {
     let in_thread = view.focus == Focus::Thread;
     let composer = if in_thread { view.thread.as_ref().map(|t| &t.composer) } else { view.composer.as_ref() };
     let draft_empty = composer.is_none_or(|c| c.draft.is_empty());
     if let Some(c) = plain_char(&key) {
         return one("composer.insert", json!({"text": c.to_string()}));
+    }
+    if let Some(input) = composer_shortcut(key) {
+        return input;
     }
     // Emoji (`:name`), people (`@name`), or channels (`#name`) suggested: Tab or Enter takes one, ↑/↓ move, Esc hides them.
     let suggesting = composer.is_some_and(|c| !c.suggestions.is_empty() || !c.mention_suggestions.is_empty() || !c.channel_suggestions.is_empty());
@@ -546,10 +604,14 @@ fn composer_keys(view: &View, key: KeyEvent) -> Input {
         KeyCode::Esc if suggesting => return one("composer.dismissSuggestions", json!({})),
         _ => {}
     }
+    if let Some(input) = composer_cursor_key(key, draft_empty) {
+        return input;
+    }
+    let in_code_block = composer.is_some_and(|c| c.active_formats.code_block);
     match key.code {
         // Terminals without the kitty keyboard protocol send Shift+Enter as Enter; Alt+Enter
-        // reaches every one of them.
-        KeyCode::Enter if key.modifiers.shift || key.modifiers.alt => one("composer.insert", json!({"text": "\n"})),
+        // reaches every one of them. Inside a fenced code block, Enter adds a line too.
+        KeyCode::Enter if key.modifiers.shift || key.modifiers.alt || in_code_block => one("composer.newline", json!({})),
         KeyCode::Enter => one("composer.send", json!({})),
         KeyCode::Backspace => one("composer.backspace", json!({})),
         KeyCode::Tab => one("focus.next", json!({})),
@@ -606,6 +668,8 @@ pub fn parse_key(s: &str) -> Option<KeyEvent> {
         "down" => KeyCode::Down,
         "left" => KeyCode::Left,
         "right" => KeyCode::Right,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
         "pageup" | "pgup" => KeyCode::PageUp,
         "pagedown" | "pgdn" => KeyCode::PageDown,
         "delete" | "del" => KeyCode::Delete,

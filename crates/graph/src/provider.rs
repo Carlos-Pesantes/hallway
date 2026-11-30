@@ -1553,7 +1553,7 @@ impl GraphProvider {
         &mut self,
         conversation: &ConversationId,
         text: &str,
-        mentions: (&[hallway_model::OutgoingMention], &[hallway_model::OutgoingChannelMention]),
+        extras: (&[hallway_model::OutgoingMention], &[hallway_model::OutgoingChannelMention], &[hallway_model::OutgoingImage]),
         reply_to: Option<&MessageId>,
         quotes: Option<&MessageId>,
         client_ref: &str,
@@ -1579,7 +1579,7 @@ impl GraphProvider {
             }
             (Target::Channel { team, channel }, None) => self.url(&format!("/teams/{}/channels/{}/messages", seg(team), seg(channel))),
         };
-        let body = self.message_body(&typed, mentions.0, mentions.1);
+        let body = self.message_body(&typed, extras.0, extras.1, extras.2);
         self.start(Job::Send { conversation: conversation.clone(), client_ref: client }, Request::post_json(url, &body));
     }
 
@@ -2139,8 +2139,8 @@ impl Provider for GraphProvider {
                 }
             }
             ProviderRequest::LoadMessages { conversation, before, limit } => self.load(conversation, before.as_ref(), *limit),
-            ProviderRequest::Send { conversation, body, mentions, channel_mentions, reply_to, quotes, client_ref } => {
-                self.send(conversation, body, (mentions, channel_mentions), reply_to.as_ref(), quotes.as_ref(), client_ref);
+            ProviderRequest::Send { conversation, body, mentions, channel_mentions, images, reply_to, quotes, client_ref } => {
+                self.send(conversation, body, (mentions, channel_mentions, images), reply_to.as_ref(), quotes.as_ref(), client_ref);
             }
             ProviderRequest::React { conversation, message, emoji, on } => self.react(conversation, message, emoji, *on),
             ProviderRequest::MarkRead { conversation, message } => self.read(conversation, message),

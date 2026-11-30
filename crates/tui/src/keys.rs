@@ -16,6 +16,8 @@ pub fn key_of(e: CtEvent) -> Option<KeyEvent> {
         Ct::Down => KeyCode::Down,
         Ct::Left => KeyCode::Left,
         Ct::Right => KeyCode::Right,
+        Ct::Home => KeyCode::Home,
+        Ct::End => KeyCode::End,
         Ct::PageUp => KeyCode::PageUp,
         Ct::PageDown => KeyCode::PageDown,
         Ct::Delete => KeyCode::Delete,

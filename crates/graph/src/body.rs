@@ -536,16 +536,31 @@ fn inline_html(
             _ if run.code => escape(&run.text),
             _ => linked(&run.text),
         };
-        let (open, close) = match (run.bold, run.italic, run.strike, run.code) {
-            (true, ..) => ("<b>", "</b>"),
-            (_, true, ..) => ("<i>", "</i>"),
-            (_, _, true, _) => ("<s>", "</s>"),
-            (.., true) => ("<code>", "</code>"),
-            _ => ("", ""),
-        };
-        out.push_str(open);
+        if run.bold {
+            out.push_str("<b>");
+        }
+        if run.italic {
+            out.push_str("<i>");
+        }
+        if run.strike {
+            out.push_str("<s>");
+        }
+        if run.code {
+            out.push_str("<code>");
+        }
         out.push_str(&body);
-        out.push_str(close);
+        if run.code {
+            out.push_str("</code>");
+        }
+        if run.strike {
+            out.push_str("</s>");
+        }
+        if run.italic {
+            out.push_str("</i>");
+        }
+        if run.bold {
+            out.push_str("</b>");
+        }
     }
     out
 }
@@ -738,5 +753,12 @@ mod tests {
         assert_eq!(to_html("a < b\nnext"), "a &lt; b<br>next");
         assert_eq!(to_html("> quoted\nreply"), "<blockquote>quoted</blockquote>reply");
         assert_eq!(to_markup(&to_html("> quoted\nreply *x*"), true), "> quoted\nreply *x*");
+    }
+
+    #[test]
+    fn nested_inline_styles_round_trip_with_teams_html() {
+        let html = to_html("check *_bold italic_* now");
+        assert!(html.contains("<b><i>bold italic</i></b>"), "{html}");
+        assert_eq!(to_markup(&html, true), "check *_bold italic_* now");
     }
 }

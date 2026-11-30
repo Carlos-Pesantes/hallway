@@ -24,6 +24,6 @@ hallway-control = { workspace = true }
 hallway-auth = { workspace = true }
 hallway-net = { workspace = true }
 egui = { workspace = true }
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11"] }
 clap = { workspace = true }
 serde_json = { workspace = true }

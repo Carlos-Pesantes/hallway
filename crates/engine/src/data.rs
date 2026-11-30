@@ -72,8 +72,9 @@ pub(crate) fn request_people(state: &mut State) {
         .then(|| {
             let key = state.ui.draft_key()?;
             let draft = state.ui.drafts.get(&key).map(String::as_str).unwrap_or_default();
+            let cursor = state.ui.draft_cursors.get(&key).map_or(draft.len(), |s| s.clamp(draft).cursor);
             let existing = state.ui.draft_mentions.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-            crate::mentions::completing(draft, existing).map(|(_, q)| q.to_string())
+            crate::mentions::completing(&draft[..cursor], existing).map(|(_, q)| q.to_string())
         })
         .flatten();
     let query = state
@@ -417,7 +418,7 @@ fn forget_pictures(data: &mut Data, wanted: &[ImageId]) {
         let mut old: Vec<(u64, ImageId)> = data
             .images
             .iter()
-            .filter(|(id, p)| matches!(p, Pic::Ready(_)) && !wanted.contains(id))
+            .filter(|(id, p)| matches!(p, Pic::Ready(_)) && !wanted.contains(id) && !id.as_str().starts_with("draft-attachment:"))
             .map(|(id, _)| (data.image_used.get(id).copied().unwrap_or(0), id.clone()))
             .collect();
         old.sort();
@@ -486,6 +487,7 @@ pub(crate) struct Pending {
     pub(crate) message: Message,
     pub(crate) mentions: Vec<OutgoingMention>,
     pub(crate) channel_mentions: Vec<OutgoingChannelMention>,
+    pub(crate) images: Vec<hallway_model::OutgoingImage>,
     pub(crate) failed: Option<String>,
     /// The file it shares, if it shares one: its name and bytes, kept to send again.
     pub(crate) file: Option<(String, Arc<Vec<u8>>)>,

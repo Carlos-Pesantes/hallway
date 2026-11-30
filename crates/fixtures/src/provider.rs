@@ -1,7 +1,9 @@
 //! The fixture provider: the provider contract answered from a [`Scenario`], with no network.
 
+use std::collections::HashMap;
+
 use chrono::Duration;
-use hallway_model::{Conversation, ConversationId, ConversationKind, Message, MessageId, PersonId, Reaction};
+use hallway_model::{Conversation, ConversationId, ConversationKind, ImageId, ImageRef, Message, MessageId, PersonId, Reaction};
 use hallway_provider::{CapabilitySet, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
 
 use crate::Scenario;
@@ -16,6 +18,8 @@ pub struct FixtureProvider {
     incoming: Vec<ProviderEvent>,
     /// What `saveSettings` kept.
     settings: Option<serde_json::Value>,
+    /// Inline images sent via `ProviderRequest::Send { images, .. }`, keyed by synthetic `ImageId`.
+    uploaded_images: HashMap<ImageId, (String, Vec<u8>)>,
 }
 
 impl FixtureProvider {
@@ -23,7 +27,7 @@ impl FixtureProvider {
         let capabilities = CapabilitySet::of(&scenario.capabilities);
         let fail_once = scenario.fail_once.clone();
         let settings = scenario.settings.clone();
-        Self { scenario, capabilities, sent: 0, fail_once, incoming: Vec::new(), settings }
+        Self { scenario, capabilities, sent: 0, fail_once, incoming: Vec::new(), settings, uploaded_images: HashMap::new() }
     }
 
     /// The settings kept with the account, as the last `saveSettings` left them.
@@ -395,6 +399,9 @@ impl Provider for FixtureProvider {
                 Vec::new()
             }
             ProviderRequest::LoadImage { id } => {
+                if let Some((media_type, bytes)) = self.uploaded_images.get(id) {
+                    return vec![ProviderEvent::Image { id: id.clone(), media_type: Some(media_type.clone()), bytes: bytes.clone() }];
+                }
                 let size = if id.as_str().starts_with("fixture-avatar/") {
                     Some((96, 96))
                 } else {
@@ -403,7 +410,7 @@ impl Provider for FixtureProvider {
                 vec![crate::pictures::answer(id, size)]
             }
             ProviderRequest::LoadPreview { url } => vec![fixture_preview(&self.scenario, url)],
-            ProviderRequest::Send { conversation, body, mentions, channel_mentions, reply_to, quotes, client_ref } => {
+            ProviderRequest::Send { conversation, body, mentions, channel_mentions, images, reply_to, quotes, client_ref } => {
                 if !self.scenario.conversations.iter().any(|c| &c.id == conversation) {
                     return vec![ProviderEvent::Failed {
                         request: "send".into(),
@@ -424,6 +431,12 @@ impl Provider for FixtureProvider {
                         mentioned.push(p.id.clone());
                     }
                 }
+                let mut image_refs = Vec::with_capacity(images.len());
+                for (idx, img) in images.iter().enumerate() {
+                    let img_id = ImageId::new(format!("fixture-inline/sent-{}-{}", self.sent, idx + 1));
+                    self.uploaded_images.insert(img_id.clone(), (img.content_type.clone(), img.bytes.clone()));
+                    image_refs.push(ImageRef { id: img_id, alt: Some(img.name.clone()), width: None, height: None, link: None, preview: false });
+                }
                 let message = Message {
                     id: MessageId::new(format!("sent-{}", self.sent)),
                     conversation: conversation.clone(),
@@ -435,7 +448,7 @@ impl Provider for FixtureProvider {
                     mentions: mentioned,
                     channel_mentions: recorded_channels,
                     reactions: Vec::new(),
-                    images: Vec::new(),
+                    images: image_refs,
                     attachments: Vec::new(),
                     edited: false,
                     deleted: false,

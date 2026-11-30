@@ -776,3 +776,74 @@ fn markdown_file_renders_formatted_inline_preview_and_opens_full_viewer() {
     h.run_steps(3);
     assert!(h.state().host.session.view().document.is_none());
 }
+
+#[test]
+fn composer_toolbar_expands_on_focus_formats_live_and_stages_pasted_images() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+
+    // Unfocused & empty: formatting toolbar stays collapsed.
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "sidebar"})).unwrap();
+    h.run_steps(3);
+    assert!(!h.state().host.session.view().composer.unwrap().toolbar);
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Bold")).is_none());
+
+    // Focusing the composer expands the formatting toolbar automatically.
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().composer.unwrap().toolbar);
+    for label in [
+        "Bold",
+        "Italic",
+        "Strikethrough",
+        "Inline code",
+        "Numbered list",
+        "Bulleted list",
+        "Blockquote",
+        "Code block",
+        "Link",
+        "Insert emoji",
+        "Send message",
+    ] {
+        assert!(
+            h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some(label)).is_some(),
+            "composer toolbar exposes accessible button `{label}`"
+        );
+    }
+
+    // Paste text via egui::Event::Paste, select all, click Bold button.
+    h.event(egui::Event::Paste("ship it".into()));
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.view().composer.unwrap().draft, "ship it");
+    h.state_mut().host.execute("composer.selectAll", &serde_json::json!({})).unwrap();
+    h.run_steps(2);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Bold")).click();
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.view().composer.unwrap().draft, "*ship it*");
+
+    // Paste an image via egui::Event::PasteImage -> stages preview thumbnail with remove button.
+    let img = std::sync::Arc::new(egui::ColorImage::filled([8, 8], egui::Color32::from_rgb(40, 120, 200)));
+    h.event(egui::Event::PasteImage(img));
+    h.run_steps(4);
+    assert_eq!(h.state().host.session.view().composer.unwrap().attachments.len(), 1);
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Remove pasted-image-1.png")).is_some(),
+        "staged pasted image shows remove control"
+    );
+
+    // Clicking Send posts the formatted caption + inline image together and clears the tray.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Send message")).click();
+    h.run_steps(4);
+    let c = h.state().host.session.view().composer.unwrap();
+    assert!(c.draft.is_empty() && c.attachments.is_empty());
+    let sent_with_img = h
+        .state()
+        .host
+        .session
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .any(|r| matches!(r, hallway_engine::TimelineRow::Message(m) if m.body == "*ship it*" && m.images.len() == 1));
+    assert!(sent_with_img, "formatted text and pasted inline image arrived together");
+}

@@ -121,6 +121,45 @@ fn main() {
     }
 }
 
+/// Ask the operating system's native file chooser for one or more files to stage in the composer.
+fn pick_files() -> Vec<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"set chosen to choose file with prompt "Attach files" with multiple selections allowed
+set out to ""
+repeat with f in chosen
+    set out to out & POSIX path of f & linefeed
+end repeat
+return out"#;
+        let Ok(out) = std::process::Command::new("osascript").args(["-e", script]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        return String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(std::path::PathBuf::from).collect();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) =
+            std::process::Command::new("zenity").args(["--file-selection", "--multiple", "--separator=\n", "--title=Attach files"]).output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(std::path::PathBuf::from).collect();
+        }
+        if let Ok(out) = std::process::Command::new("kdialog").args(["--getopenfilename", ".", "--multiple", "--separate-output"]).output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(std::path::PathBuf::from).collect();
+        }
+        Vec::new()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
 fn graph_host(client_id: Option<String>, tenant: Option<String>) -> Result<Host, String> {
     let config = hallway_auth::Config::resolve(client_id, tenant)?;
     let provider = hallway_net::with_web_previews(hallway_net::graph_provider(config)?);
@@ -180,6 +219,7 @@ fn run(args: Args) -> Result<(), String> {
     app.dark = args.dark;
     app.follow_system = !args.dark;
     app.macos_titlebar = cfg!(target_os = "macos");
+    app.set_file_picker(pick_files);
     // The desktop's notifications, or why there are none (macOS and Windows need the installed app).
     app.set_notifier(hallway_notify::native());
     let viewport = egui::ViewportBuilder::default()
