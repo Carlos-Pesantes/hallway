@@ -24,7 +24,7 @@ pub fn picture(a: &ChatAttachment) -> Option<hallway_model::ImageRef> {
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         // A picture shows itself; a document shows Graph's picture of its first page.
         let preview = match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => false,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "heic" | "heif" | "tif" | "tiff" | "jfif" => false,
             "pdf" | "doc" | "docx" | "ppt" | "pptx" | "xls" | "xlsx" | "html" | "htm" | "odt" | "ods" | "odp" | "rtf" | "csv" => true,
             _ => return None,
         };
@@ -184,10 +184,37 @@ fn text_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// `url` if it is an https address with no spaces or control characters in it.
+/// `url` if it is an https address with no control characters and a clean authority.
+///
+/// Microsoft Graph often returns SharePoint/OneDrive `contentUrl` values with unencoded spaces
+/// (e.g. `Shared Documents` or macOS screenshot narrow no-break spaces `U+202F`). Percent-encode
+/// any whitespace in the path/query/fragment so downstream `/shares/u!...` encoding and link
+/// opening work without double-encoding already-escaped sequences.
 fn https(url: &str) -> Option<String> {
-    let ok = url.starts_with("https://") && url.len() < 4096 && !url.chars().any(|c| c.is_whitespace() || c.is_control());
-    ok.then(|| url.to_string())
+    let rest = url.strip_prefix("https://")?;
+    if url.chars().any(char::is_control) {
+        return None;
+    }
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(split);
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let mut encoded = String::with_capacity(url.len());
+    encoded.push_str("https://");
+    encoded.push_str(authority);
+    for c in tail.chars() {
+        if c.is_whitespace() {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).as_bytes() {
+                use std::fmt::Write as _;
+                let _ = write!(encoded, "%{b:02X}");
+            }
+        } else {
+            encoded.push(c);
+        }
+    }
+    (encoded.len() < 4096).then_some(encoded)
 }
 
 /// The last path segment of a URL, undecoded, for a file that came without a name.
@@ -240,6 +267,22 @@ mod tests {
         assert!(picture(&file("example.com", "plan.pdf")).is_none(), "non-Microsoft hosts don't go to Graph's shares API");
         assert!(picture(&file("contoso.sharepoint.com", "notes.zip")).is_none(), "nothing to show for an archive");
         assert!(picture(&file("contoso.sharepoint.com", "photo.png")).is_some_and(|p| !p.preview), "a picture is itself, not a preview");
+        // SharePoint contentUrls often arrive with unencoded spaces (and macOS screenshot U+202F).
+        let spaced = ChatAttachment {
+            content_type: Some("reference".into()),
+            content_url: Some("https://contoso.sharepoint.com/sites/eng/Shared Documents/Tech Leadership/Shot 7.15\u{202f}AM.png".into()),
+            name: Some("Shot 7.15\u{202f}AM.png".into()),
+            ..ChatAttachment::default()
+        };
+        let pic = picture(&spaced).expect("SharePoint image with unencoded spaces resolves");
+        assert!(!pic.preview);
+        assert_eq!(
+            pic.link.as_deref(),
+            Some("https://contoso.sharepoint.com/sites/eng/Shared%20Documents/Tech%20Leadership/Shot%207.15%E2%80%AFAM.png")
+        );
+        assert!(crate::body::graph_picture(&pic.id));
+        let Some(Attachment::File { url, .. }) = attachment(&spaced) else { panic!("attachment kept") };
+        assert_eq!(url, "https://contoso.sharepoint.com/sites/eng/Shared%20Documents/Tech%20Leadership/Shot%207.15%E2%80%AFAM.png");
     }
 
     #[test]
@@ -249,10 +292,13 @@ mod tests {
             content_url: Some("https://contoso.example/sites/x/Shared%20Documents/plan.docx".into()),
             ..ChatAttachment::default()
         };
-        assert!(matches!(attachment(&f), Some(Attachment::File { name, .. }) if name == "plan.docx"));
-        let bad =
-            ChatAttachment { content_type: Some("reference".into()), content_url: Some("file:///etc/passwd".into()), ..ChatAttachment::default() };
-        assert!(attachment(&bad).is_none());
+        assert!(matches!(attachment(&f), Some(Attachment::File { name, url, .. }) if name == "plan.docx" && url.contains("Shared%20Documents")));
+        for bad_url in
+            ["file:///etc/passwd", "https://bad host.example/a.png", "https://contoso.example/a\nb.png", "https://contoso.example/a\tb.png"]
+        {
+            let bad = ChatAttachment { content_type: Some("reference".into()), content_url: Some(bad_url.into()), ..ChatAttachment::default() };
+            assert!(attachment(&bad).is_none(), "{bad_url}");
+        }
         let mut deep = json!({"type": "TextBlock", "text": "bottom"});
         for _ in 0..200 {
             deep = json!({"type": "Container", "items": [deep]});

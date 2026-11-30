@@ -8,6 +8,7 @@ use hallway_model::{ImageId, ImageRef};
 
 /// Where Graph serves a message's pictures. An image id is the path after it.
 const GRAPH_V1: &str = "https://graph.microsoft.com/v1.0/";
+const GRAPH_BETA: &str = "https://graph.microsoft.com/beta/";
 
 /// Plain markup from a Graph body. `html` is false for `contentType: text`.
 #[cfg(test)]
@@ -18,12 +19,52 @@ pub fn to_markup(content: &str, html: bool) -> String {
 /// The picture a hosted-content address names, as an image id; `None` for any other address,
 /// so nothing outside Graph is ever fetched for a message.
 pub(crate) fn hosted_content(src: &str) -> Option<ImageId> {
-    let path = src.strip_prefix(GRAPH_V1)?;
-    let clean = path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-        && !path.contains(['?', '#', '\\', '%'])
+    let path = src.strip_prefix(GRAPH_V1).or_else(|| src.strip_prefix(GRAPH_BETA))?;
+    let clean = !path.contains(['?', '#', '\\'])
+        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
         && path.contains("/hostedContents/")
-        && path.ends_with("/$value");
+        && path.ends_with("/$value")
+        && path.split('/').all(safe_hosted_segment);
     clean.then(|| ImageId::new(path))
+}
+
+/// One path segment of a Graph hosted-content URL: allows valid percent-encoding (such as
+/// `19%3A…%40thread.tacv2` or `%3D`), while rejecting empty segments, dot segments, slashes,
+/// query/fragment/control characters even after decoding, or malformed `%` escapes.
+fn safe_hosted_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    let bytes = seg.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some((hi, lo)) = bytes.get(i + 1).and_then(|&h| hex_nibble(h)).zip(bytes.get(i + 2).and_then(|&l| hex_nibble(l))) else {
+                return false;
+            };
+            decoded.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let Ok(text) = std::str::from_utf8(&decoded) else { return false };
+    !text.is_empty()
+        && text != "."
+        && text != ".."
+        && !text.contains(['/', '\\', '?', '#'])
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The profile photo of user `user` (a directory object id), as an image id; `None` for an id
@@ -637,8 +678,20 @@ mod tests {
         assert_eq!(images.len(), 1, "only the hosted content is a picture");
         assert_eq!(images[0].alt.as_deref(), Some("build graph"));
         assert!(text.contains("[elsewhere]") && !text.contains("build graph"), "{text}");
+        for valid in [
+            "https://graph.microsoft.com/v1.0/teams/t1/channels/19%3Aabc%40thread.tacv2/messages/m1/hostedContents/aWQ9MQ%3D%3D/$value",
+            "https://graph.microsoft.com/beta/teams/t1/channels/19%3Aabc%40thread.tacv2/messages/m1/hostedContents/h1/$value",
+        ] {
+            let (_, images) = read(&format!(r#"<img src="{valid}">"#), true);
+            assert_eq!(images.len(), 1, "{valid}");
+            assert!(graph_picture(&images[0].id), "{valid}");
+        }
         for sneaky in [
             "https://graph.microsoft.com/v1.0/chats/c1/../../me/hostedContents/h/$value",
+            "https://graph.microsoft.com/v1.0/chats/c1/%2e%2e/me/hostedContents/h/$value",
+            "https://graph.microsoft.com/v1.0/chats/c1/a%2fb/messages/m/hostedContents/h/$value",
+            "https://graph.microsoft.com/v1.0/chats/c1/a%5cb/messages/m/hostedContents/h/$value",
+            "https://graph.microsoft.com/v1.0/chats/c1/bad%ZZ/messages/m/hostedContents/h/$value",
             "https://graph.microsoft.com.evil.test/v1.0/chats/c/messages/m/hostedContents/h/$value",
             "https://graph.microsoft.com/v1.0/chats/c/messages/m/hostedContents/h/$value?x=1",
         ] {
