@@ -99,6 +99,57 @@ pub(crate) fn switcher_hits(state: &State, query: &str) -> Vec<Hit> {
     }
 }
 
+/// People who can be added to a new group chat: every known person (whether or not a 1:1 chat
+/// exists), excluding the signed-in user and anyone already in `picked`.
+pub(crate) fn group_people(state: &State, query: &str, picked: &[hallway_model::PersonId]) -> Vec<Hit> {
+    let q = query.trim().to_lowercase();
+    let data = &state.data;
+    // Rank recent 1:1 chat partners ahead of others when the query is empty.
+    let mut recency: std::collections::HashMap<&hallway_model::PersonId, i64> = std::collections::HashMap::new();
+    for c in &data.conversations {
+        if matches!(c.kind, hallway_model::ConversationKind::Direct)
+            && !c.meeting
+            && let Some(other) = data.other_person(c)
+        {
+            let ts = data.last_activity(&c.id).map_or(i64::MIN, |t| t.timestamp());
+            recency.entry(&other.id).and_modify(|v| *v = (*v).max(ts)).or_insert(ts);
+        }
+    }
+    let mut found: Vec<(i64, i64, String, hallway_model::PersonId)> = data
+        .people
+        .values()
+        .filter(|p| !data.is_me(&p.id) && !picked.contains(&p.id))
+        .filter_map(|p| {
+            let name = p.display_name.to_lowercase();
+            let s = if q.is_empty() { 1 } else { score(&q, &name, "") };
+            let r = recency.get(&p.id).copied().unwrap_or(i64::MIN);
+            (s > 0).then(|| (s, r, name, p.id.clone()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3)));
+    found.into_iter().take(MAX_RESULTS).map(|f| Hit::Person(f.3)).collect()
+}
+
+/// The active switcher's hits: normal conversations + people, or people-only when picking for a
+/// new group chat.
+pub(crate) fn switcher_hits_for(state: &State, sw: &crate::ui::Switcher) -> Vec<Hit> {
+    if sw.picked.is_empty() { switcher_hits(state, &sw.query) } else { group_people(state, &sw.query, &sw.picked) }
+}
+
+/// The person a switcher hit refers to, if it is a person or a 1:1 direct chat (eligible to add
+/// to a group chat).
+pub(crate) fn hit_person(state: &State, hit: &Hit) -> Option<hallway_model::PersonId> {
+    match hit {
+        Hit::Person(p) => Some(p.clone()),
+        Hit::Conversation(id) => {
+            let c = state.data.conversation(id)?;
+            (matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting)
+                .then(|| state.data.other_person(c).map(|p| p.id.clone()))
+                .flatten()
+        }
+    }
+}
+
 /// A browser's rows: as [`browse`], with people to start a chat with when searching chats.
 pub(crate) fn browse_hits(state: &State, kind: BrowseKind, query: &str) -> Vec<Hit> {
     let ids = browse(state, kind, query);

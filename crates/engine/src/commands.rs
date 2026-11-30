@@ -518,7 +518,7 @@ fn run_prev_unread(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
 fn run_quick_switch(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let query = opt_str(p, "query")?.unwrap_or("").to_string();
     let ui = &mut s.state_mut().ui;
-    ui.switcher = Some(Switcher { query, selected: 0 });
+    ui.switcher = Some(Switcher { query, selected: 0, picked: Vec::new() });
     ui.focus = Focus::QuickSwitcher;
     Ok(Value::Null)
 }
@@ -534,7 +534,7 @@ fn run_switch_query(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 
 fn run_switch_move(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let delta = opt_i64(p, "delta")?.unwrap_or(1);
-    let count = switcher::switcher_hits(s.state(), s.state().ui.switcher.as_ref().map_or("", |w| w.query.as_str())).len();
+    let count = s.state().ui.switcher.as_ref().map_or(0, |sw| switcher::switcher_hits_for(s.state(), sw).len());
     if let Some(sw) = s.state_mut().ui.switcher.as_mut()
         && count > 0
     {
@@ -547,9 +547,19 @@ fn run_switch_move(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 
 fn run_switch_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let Some(sw) = s.state().ui.switcher.clone() else { return Err(CommandError("the quick switcher is not open".into())) };
-    let index = opt_i64(p, "index")?.map_or(sw.selected, |i| usize::try_from(i).unwrap_or(usize::MAX));
-    let results = switcher::switcher_hits(s.state(), &sw.query);
+    let explicit_index = opt_i64(p, "index")?;
+    if !sw.picked.is_empty() && explicit_index.is_none() && sw.query.trim().is_empty() {
+        return run_switch_start_chat(s, p);
+    }
+    let index = explicit_index.map_or(sw.selected, |i| usize::try_from(i).unwrap_or(usize::MAX));
+    let results = switcher::switcher_hits_for(s.state(), &sw);
     let hit = results.get(index).cloned().ok_or_else(|| CommandError(format!("no result {index}; there are {}", results.len())))?;
+    if !sw.picked.is_empty() {
+        let Some(person) = switcher::hit_person(s.state(), &hit) else {
+            return Err(CommandError("pick a person to add to the new chat".into()));
+        };
+        return pick_person_in_switcher(s, person);
+    }
     let state = s.state_mut();
     state.ui.switcher = None;
     state.ui.focus = Focus::Composer;
@@ -560,6 +570,60 @@ fn run_switch_accept(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
         }
         switcher::Hit::Person(person) => start_chat(s, vec![person]),
     }
+}
+
+fn pick_person_in_switcher(s: &mut Session, person: PersonId) -> Result<Value, CommandError> {
+    if !s.state().data.has(Capability::StartChats) {
+        return Err(CommandError("this provider cannot start new chats".into()));
+    }
+    if s.state().data.is_me(&person) {
+        return Err(CommandError("you are already in every chat you start".into()));
+    }
+    let Some(sw) = s.state_mut().ui.switcher.as_mut() else { return Err(CommandError("the quick switcher is not open".into())) };
+    if !sw.picked.contains(&person) {
+        sw.picked.push(person);
+    }
+    sw.query.clear();
+    sw.selected = 0;
+    Ok(json!({"picked": sw.picked}))
+}
+
+fn run_switch_pick(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let Some(sw) = s.state().ui.switcher.clone() else { return Err(CommandError("the quick switcher is not open".into())) };
+    let person = match opt_str(p, "person")? {
+        Some(id) => PersonId::new(id),
+        None => {
+            let index = opt_i64(p, "index")?.map_or(sw.selected, |i| usize::try_from(i).unwrap_or(usize::MAX));
+            let results = switcher::switcher_hits_for(s.state(), &sw);
+            let hit = results.get(index).cloned().ok_or_else(|| CommandError(format!("no result {index}; there are {}", results.len())))?;
+            switcher::hit_person(s.state(), &hit).ok_or_else(|| CommandError("only people can be added to a group chat".into()))?
+        }
+    };
+    pick_person_in_switcher(s, person)
+}
+
+fn run_switch_unpick(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let person = opt_str(p, "person")?.map(PersonId::new);
+    let Some(sw) = s.state_mut().ui.switcher.as_mut() else { return Err(CommandError("the quick switcher is not open".into())) };
+    match person {
+        Some(id) => sw.picked.retain(|p| p != &id),
+        None => {
+            sw.picked.pop();
+        }
+    }
+    sw.selected = 0;
+    Ok(json!({"picked": sw.picked}))
+}
+
+fn run_switch_start_chat(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let Some(sw) = s.state().ui.switcher.clone() else { return Err(CommandError("the quick switcher is not open".into())) };
+    if sw.picked.is_empty() {
+        return Err(CommandError("pick at least one person first".into()));
+    }
+    let state = s.state_mut();
+    state.ui.switcher = None;
+    state.ui.focus = Focus::Composer;
+    start_chat(s, sw.picked)
 }
 
 fn run_switch_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
@@ -1650,8 +1714,8 @@ fn run_browse_group(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 
 fn run_switch_group(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let Some(sw) = s.state().ui.switcher.clone() else { return Err(CommandError("the quick switcher is not open".into())) };
-    let ranked = switcher::switcher_hits(s.state(), &sw.query);
-    let groups = if switcher::grouped(&sw.query) { switcher::groups(s.state(), &ranked) } else { Vec::new() };
+    let ranked = switcher::switcher_hits_for(s.state(), &sw);
+    let groups = if sw.picked.is_empty() && switcher::grouped(&sw.query) { switcher::groups(s.state(), &ranked) } else { Vec::new() };
     if let Some(start) = group_start(&groups, sw.selected, p)?
         && let Some(open) = s.state_mut().ui.switcher.as_mut()
     {
@@ -2864,6 +2928,39 @@ pub static COMMANDS: &[CommandSpec] = &[
         true,
         || props(json!({"index": {"type": "integer"}}), &[]),
         run_switch_accept,
+        switcher_open
+    ),
+    cmd!(
+        "quickSwitch.pick",
+        "Add person to new chat",
+        "Add the selected (or given) person to the new group chat list in the quick switcher.",
+        Edits,
+        Some(Capability::StartChats),
+        true,
+        || props(json!({"index": {"type": "integer"}, "person": {"type": "string"}}), &[]),
+        run_switch_pick,
+        switcher_open
+    ),
+    cmd!(
+        "quickSwitch.unpick",
+        "Remove person from new chat",
+        "Remove a picked person (or the last one) from the new group chat list in the quick switcher.",
+        Edits,
+        None,
+        true,
+        || props(json!({"person": {"type": "string"}}), &[]),
+        run_switch_unpick,
+        switcher_open
+    ),
+    cmd!(
+        "quickSwitch.startChat",
+        "Start chat with picked people",
+        "Start a one-to-one or group chat with the people picked in the quick switcher.",
+        Edits,
+        Some(Capability::StartChats),
+        true,
+        none,
+        run_switch_start_chat,
         switcher_open
     ),
     cmd!(

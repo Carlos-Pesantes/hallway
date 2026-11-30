@@ -135,6 +135,8 @@ impl BrowseKind {
 pub(crate) struct Switcher {
     pub(crate) query: String,
     pub(crate) selected: usize,
+    /// People picked for a new (group) chat (`quickSwitch.pick` / `quickSwitch.unpick`).
+    pub(crate) picked: Vec<PersonId>,
 }
 
 /// The search panel: what was typed, the result under the cursor, and the provider search

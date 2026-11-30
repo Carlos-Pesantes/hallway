@@ -1827,7 +1827,26 @@ fn switcher(f: &mut Frame, area: Rect, sw: &QuickSwitcherView, t: &Tokens, pics:
     f.render_widget(block, rect);
     let iw = usize::from(inner.width);
     let mut lines = vec![Line::from(vec![Span::styled("> ", Style::new().fg(t.accent)), Span::raw(sw.query.clone()), Span::raw("▏")])];
-    if sw.groups.is_empty() {
+    if !sw.picked.is_empty() {
+        let y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+        let names: String = sw.picked.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+        let start = if sw.picked.len() > 1 { "[Start group chat]" } else { "[Start chat]" };
+        let prefix = "To: ";
+        let avail = iw.saturating_sub(prefix.width() + start.width() + 2);
+        let shown = truncate(&names, avail);
+        let start_x = inner.x + u16::try_from(prefix.width() + shown.width() + 2).unwrap_or(0);
+        pics.mouse.run(
+            Rect { x: start_x, y, width: u16::try_from(start.width()).unwrap_or(0), height: 1 },
+            "quickSwitch.startChat",
+            serde_json::json!({}),
+        );
+        lines.push(Line::from(vec![
+            Span::styled(prefix, t.dim()),
+            Span::raw(shown),
+            Span::raw("  "),
+            Span::styled(start, Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+        ]));
+    } else if sw.groups.is_empty() {
         lines.push(Line::raw(""));
     } else {
         let y = inner.y + u16::try_from(lines.len()).unwrap_or(0);

@@ -1052,6 +1052,13 @@ pub struct ChannelSuggestion {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PickedPerson {
+    pub id: PersonId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickSwitcherView {
     pub query: String,
     pub placeholder: String,
@@ -1063,6 +1070,12 @@ pub struct QuickSwitcherView {
     /// Tab and Shift+Tab (`quickSwitch.group`) jump between them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<ResultGroup>,
+    /// People picked so far for a new (group) chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picked: Vec<PickedPerson>,
+    /// Whether the provider supports starting new (group) chats.
+    #[serde(default)]
+    pub can_group_chat: bool,
 }
 
 /// The search panel.
@@ -1105,6 +1118,9 @@ pub struct SwitcherResult {
     /// Someone to start a chat with (no conversation yet): accepting the result starts it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person: Option<PersonId>,
+    /// Person id when this row can be added to a new group chat (`quickSwitch.pick`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickable: Option<PersonId>,
     pub conversation: ConversationId,
     pub prefix: String,
     pub label: String,
@@ -2554,8 +2570,10 @@ fn search_view(state: &State, now: chrono::DateTime<chrono::Utc>) -> Option<Sear
 fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
     let sw = state.ui.switcher.as_ref()?;
     let data = &state.data;
-    let ranked = switcher::switcher_hits(state, &sw.query);
-    let groups = if switcher::grouped(&sw.query) { switcher::groups(state, &ranked) } else { Vec::new() };
+    let can_group_chat = data.has(Capability::StartChats);
+    let picking = !sw.picked.is_empty();
+    let ranked = switcher::switcher_hits_for(state, sw);
+    let groups = if !picking && switcher::grouped(&sw.query) { switcher::groups(state, &ranked) } else { Vec::new() };
     let slug = !state.ui.channel_slugs_off;
     let mut seen: HashMap<String, usize> = HashMap::new();
     for hit in &ranked {
@@ -2570,6 +2588,7 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
         .iter()
         .enumerate()
         .filter_map(|(i, hit)| {
+            let pickable = can_group_chat.then(|| switcher::hit_person(state, hit)).flatten();
             let id = match hit {
                 switcher::Hit::Conversation(id) => id,
                 switcher::Hit::Person(p) => {
@@ -2577,10 +2596,11 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
                     return Some(SwitcherResult {
                         group: starts_group(&groups, i),
                         person: Some(p.clone()),
+                        pickable,
                         conversation: ConversationId::new(""),
                         prefix: presence_dot(person.presence).into(),
                         label: person.display_name.clone(),
-                        detail: Some(START_CHAT.into()),
+                        detail: Some(if picking { "Add to chat".into() } else { START_CHAT.into() }),
                         unread: 0,
                         mentions: 0,
                         unread_known: true,
@@ -2600,6 +2620,7 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
             Some(SwitcherResult {
                 group: starts_group(&groups, i),
                 person: None,
+                pickable,
                 conversation: id.clone(),
                 prefix,
                 label,
@@ -2612,10 +2633,18 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
             })
         })
         .collect();
-    let empty = results.is_empty().then(|| format!("Nothing matches \"{}\".", sw.query));
+    let empty = results.is_empty().then(|| {
+        if picking {
+            if sw.query.trim().is_empty() { "No other people to add.".into() } else { format!("No other people match \"{}\".", sw.query) }
+        } else {
+            format!("Nothing matches \"{}\".", sw.query)
+        }
+    });
     let note = listing_note(state).map(|_| "Still finding channels; more may appear.".to_string());
     let groups = result_groups(&groups, sw.selected);
-    Some(QuickSwitcherView { query: sw.query.clone(), placeholder: "Jump to…".into(), results, empty, note, groups })
+    let picked = sw.picked.iter().map(|id| PickedPerson { id: id.clone(), name: data.person_name(id) }).collect();
+    let placeholder = if picking { "Add another person, or Enter to start…".into() } else { "Jump to…".into() };
+    Some(QuickSwitcherView { query: sw.query.clone(), placeholder, results, empty, note, groups, picked, can_group_chat })
 }
 
 const OPTIONAL: [(Capability, &str, &str); 7] = [

@@ -2167,6 +2167,35 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
     let ctx = ui.ctx().clone();
     egui::Modal::new(egui::Id::unique("quick-switcher")).show(&ctx, |ui| {
         ui.set_width(460.0);
+        if !sw.picked.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("To:").size(SMALL).strong().color(theme.muted));
+                for person in &sw.picked {
+                    let chip_text = format!("{} ×", person.name);
+                    let r = ui
+                        .add(
+                            egui::Button::new(RichText::new(&chip_text).size(SMALL).color(theme.text))
+                                .fill(theme.chip)
+                                .stroke(Stroke::new(1.0, theme.control_border))
+                                .corner_radius(10),
+                        )
+                        .on_hover_text(format!("Remove {}", person.name));
+                    let remove_label = format!("Remove {}", person.name);
+                    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &remove_label));
+                    if r.clicked() {
+                        act(actions, "quickSwitch.unpick", json!({"person": person.id}));
+                    }
+                }
+                let start_label = if sw.picked.len() > 1 { "Start group chat" } else { "Start chat" };
+                let start_btn =
+                    ui.add(egui::Button::new(RichText::new(start_label).size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(6));
+                start_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, start_label));
+                if start_btn.clicked() {
+                    act(actions, "quickSwitch.startChat", json!({}));
+                }
+            });
+            ui.add_space(6.0);
+        }
         let r = Frame::new().stroke(Stroke::new(2.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if sw.query.is_empty() {
@@ -2190,10 +2219,23 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
             }
             let rt = RichText::new(&res.label).size(BODY).color(theme.text);
             let rt = if res.unread > 0 { strong(ui, rt) } else { rt };
+            let show_add = sw.can_group_chat && sw.picked.is_empty() && res.pickable.is_some();
             let b = ui
                 .horizontal(|ui| {
-                    let w = ui.available_width();
-                    row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme)
+                    let add_w = if show_add { 30.0 } else { 0.0 };
+                    let w = (ui.available_width() - add_w).max(60.0);
+                    let row = row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme);
+                    if show_add {
+                        let add_btn = ui
+                            .add_sized(egui::vec2(24.0, 24.0), egui::Button::new(RichText::new("+").size(BODY).color(theme.muted)).frame(false))
+                            .on_hover_text("Add to a new group chat (Ctrl+Enter)");
+                        let add_label = format!("Add {} to group chat", res.label);
+                        add_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &add_label));
+                        if add_btn.clicked() {
+                            act(actions, "quickSwitch.pick", json!({"index": i}));
+                        }
+                    }
+                    row
                 })
                 .inner;
             b.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, res.selected, &res.label));

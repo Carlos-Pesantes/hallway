@@ -322,11 +322,15 @@ fn shortcut(keymap: &Keymap, view: &View, key: KeyEvent) -> Option<CommandRef> {
 
 fn switcher_keys(view: &View, key: KeyEvent) -> Input {
     let query = view.quick_switcher.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+    let has_picked = view.quick_switcher.as_ref().is_some_and(|s| !s.picked.is_empty());
     if let Some(c) = plain_char(&key) {
         return one("quickSwitch.setQuery", json!({"query": format!("{query}{c}")}));
     }
     match key.code {
         KeyCode::Backspace => {
+            if query.is_empty() && has_picked {
+                return one("quickSwitch.unpick", json!({}));
+            }
             let mut q = query;
             q.pop();
             one("quickSwitch.setQuery", json!({"query": q}))
@@ -336,6 +340,7 @@ fn switcher_keys(view: &View, key: KeyEvent) -> Input {
         KeyCode::BackTab if grouped_switcher(view) => one("quickSwitch.group", json!({"delta": -1})),
         KeyCode::Down | KeyCode::Tab => one("quickSwitch.move", json!({"delta": 1})),
         KeyCode::Up | KeyCode::BackTab => one("quickSwitch.move", json!({"delta": -1})),
+        KeyCode::Enter if key.modifiers.ctrl => one("quickSwitch.pick", json!({})),
         KeyCode::Enter => one("quickSwitch.accept", json!({})),
         KeyCode::Esc => one("quickSwitch.close", json!({})),
         _ => Input::Nothing,

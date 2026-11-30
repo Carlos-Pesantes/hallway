@@ -162,3 +162,47 @@ fn someone_never_chatted_with_is_found_by_name_and_a_chat_with_them_starts_there
     assert_eq!(h.view().timeline.unwrap().conversation, open);
     assert_eq!(h.provider.scenario().conversations.len(), count);
 }
+
+#[test]
+fn picking_multiple_people_in_quick_switcher_starts_a_group_chat() {
+    use hallway_model::ConversationKind;
+    let mut h = Harness::new("busy-org");
+    let s = h.provider.scenario().clone();
+    let others: Vec<_> = s.people.iter().filter(|p| p.id != s.me).take(2).cloned().collect();
+    assert_eq!(others.len(), 2);
+
+    h.run("nav.quickSwitch", json!({}));
+    h.run("quickSwitch.setQuery", json!({"query": others[0].display_name}));
+    let sw = h.view().quick_switcher.unwrap();
+    let first_idx = sw.results.iter().position(|r| r.pickable.as_ref() == Some(&others[0].id)).expect("first person pickable");
+    h.run("quickSwitch.pick", json!({"index": first_idx}));
+
+    let sw = h.view().quick_switcher.unwrap();
+    assert_eq!(sw.picked.len(), 1);
+    assert_eq!(sw.picked[0].id, others[0].id);
+    assert!(sw.query.is_empty(), "query clears ready for the next name");
+    assert!(sw.results.iter().all(|r| r.pickable.as_ref() != Some(&others[0].id)), "already-picked person is hidden");
+
+    // In picking mode, typing the second person and accepting adds them to the list.
+    h.run("quickSwitch.setQuery", json!({"query": others[1].display_name}));
+    let sw = h.view().quick_switcher.unwrap();
+    let second_idx = sw.results.iter().position(|r| r.pickable.as_ref() == Some(&others[1].id)).expect("second person offered");
+    h.run("quickSwitch.accept", json!({"index": second_idx}));
+    assert_eq!(h.view().quick_switcher.unwrap().picked.len(), 2);
+
+    // Unpick and re-pick verifies chip removal.
+    h.run("quickSwitch.unpick", json!({"person": others[1].id}));
+    assert_eq!(h.view().quick_switcher.unwrap().picked.len(), 1);
+    h.run("quickSwitch.pick", json!({"person": others[1].id}));
+    assert_eq!(h.view().quick_switcher.unwrap().picked.len(), 2);
+
+    // Accepting with an empty query starts the group chat.
+    h.run("quickSwitch.accept", json!({}));
+    let v = h.view();
+    assert!(v.quick_switcher.is_none());
+    let open = v.timeline.expect("the new group chat opens").conversation;
+    let chat = h.provider.scenario().conversations.iter().find(|c| c.id == open).unwrap().clone();
+    assert!(matches!(chat.kind, ConversationKind::Group));
+    assert!(chat.members.contains(&others[0].id) && chat.members.contains(&others[1].id));
+    assert_eq!(v.focus, Focus::Composer);
+}
