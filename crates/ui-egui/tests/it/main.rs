@@ -610,3 +610,16 @@ fn channel_details_modal_opens_from_header_and_lists_description_members_and_fil
     h.run_steps(3);
     assert!(h.state().host.session.view().channel_details.is_none(), "channel details modal closed");
 }
+
+#[test]
+fn inline_message_links_expose_link_role_and_open_on_click() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut()
+        .host
+        .execute("chat.send", &serde_json::json!({"text": "Read <https://example.com/handbook|the team handbook> please"}))
+        .unwrap();
+    h.run_steps(4);
+    h.get_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("the team handbook")).click();
+    h.run_steps(3);
+    assert!(ran(&h, "link.open"), "clicking the accessible inline link runs link.open");
+}

@@ -1831,21 +1831,34 @@ fn linked_text(ui: &mut Ui, text: &str, size: f32, mentions: &[String], theme: &
     job.wrap.max_width = ui.available_width();
     let galley = ui.painter().layout_job(job);
     let r = ui.add(egui::Label::new(galley.clone()));
-    let Some(pointer) = r.hover_pos().filter(|_| !links.is_empty()) else { return };
-    let local = pointer - r.rect.left_top();
-    let on_row = galley.rows.iter().any(|row| row.rect().contains(local.to_pos2()));
-    if !on_row {
+    if links.is_empty() {
         return;
     }
-    let at = galley.cursor_from_pos(local).index.0;
-    // The character under the pointer: the cursor falls before or after it.
-    let under = |range: &std::ops::Range<usize>| range.contains(&at) || (at > 0 && range.contains(&(at - 1)) && range.end == at);
-    if let Some((_, url)) = links.iter().find(|(range, _)| under(range)) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        if r.clicked() {
+    let origin = r.rect.left_top().to_vec2();
+    let full_text = galley.text();
+    for (i, (range, url)) in links.iter().enumerate() {
+        if range.is_empty() {
+            continue;
+        }
+        let label: String = full_text.chars().skip(range.start).take(range.len()).collect();
+        let start_rect = galley.pos_from_cursor(egui::text::CCursor::new(range.start));
+        let end_rect = galley.pos_from_cursor(egui::text::CCursor::new(range.end));
+        let local_rect = if (start_rect.top() - end_rect.top()).abs() < 1.0 {
+            egui::Rect::from_min_max(start_rect.min, end_rect.max)
+        } else {
+            egui::Rect::from_min_max(egui::pos2(0.0, start_rect.top()), egui::pos2(galley.size().x.max(end_rect.right()), end_rect.bottom()))
+        };
+        let rect = local_rect.translate(origin).intersect(r.rect);
+        if rect.width() < 1.0 || rect.height() < 1.0 {
+            continue;
+        }
+        let link_r = ui.interact(rect, r.id.with(("inline-link", i)), Sense::click());
+        let accessible = if label.is_empty() { url.clone() } else { label };
+        link_r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &accessible));
+        let link_r = link_r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(url);
+        if link_r.clicked() {
             act(actions, "link.open", json!({"url": url}));
         }
-        r.on_hover_text(url);
     }
 }
 
