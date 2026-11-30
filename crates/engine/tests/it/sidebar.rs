@@ -488,17 +488,30 @@ fn drafts_show_in_sidebar_and_drafts_reader_and_messages_carry_full_timestamps()
         .unwrap();
     assert!(first_msg.full_time.contains(" at ") && first_msg.full_time.contains(&first_msg.time), "{}", first_msg.full_time);
 
-    // No Drafts shortcut until an unsent draft exists.
+    // No Drafts shortcut until an unsent draft is left behind.
     assert!(h.view().sidebar.shortcuts.iter().all(|s| s.label != "Drafts"));
 
     h.run("composer.setText", json!({"text": "follow up tomorrow"}));
     let v = h.view();
     let row = v.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.conversation == conv).unwrap();
-    assert!(row.has_draft, "sidebar marks conversations with unsent drafts");
+    assert!(!row.has_draft, "typing in the active conversation does not badge it as a draft yet");
+    assert!(v.sidebar.shortcuts.iter().all(|s| s.label != "Drafts"), "draft count stays 0 until leaving the conversation");
+
+    // Switching away leaves the draft behind and increments the Drafts count.
+    let other = v.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.conversation != conv).unwrap().conversation.clone();
+    h.run("nav.select", json!({"conversation": other}));
+    let v = h.view();
+    let row = v.sidebar.sections.iter().flat_map(|s| &s.rows).find(|r| r.conversation == conv).unwrap();
+    assert!(row.has_draft, "sidebar marks conversations with unsent drafts once left");
     let shortcut = v.sidebar.shortcuts.iter().find(|s| s.label == "Drafts").expect("Drafts shortcut appears");
     assert_eq!(shortcut.new, 1);
 
-    // Opening the Drafts reader lists the draft and lets the user discard it.
+    // Returning to the conversation clears the sidebar draft notification while actively editing it.
+    h.run("nav.select", json!({"conversation": conv}));
+    assert!(h.view().sidebar.shortcuts.iter().all(|s| s.label != "Drafts"));
+
+    // Leaving again and opening the Drafts reader lists the draft and lets the user discard it.
+    h.run("nav.select", json!({"conversation": other}));
     h.run("reader.open", json!({"kind": "drafts"}));
     let reader = h.view().reader.unwrap();
     assert_eq!(reader.kind, hallway_engine::ReaderKind::Drafts);

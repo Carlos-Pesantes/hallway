@@ -1531,7 +1531,7 @@ fn sidebar(state: &State) -> SidebarView {
                     // A meeting chat is quiet: unread only when it mentions the person.
                     let unread = if c.meeting && mentions == 0 { 0 } else { unread };
                     let other = data.other_person(c);
-                    let has_draft = unsent_drafts(state).iter().any(|(cid, _, _)| cid == &c.id);
+                    let has_draft = left_drafts(state).iter().any(|(cid, _, _)| cid == &c.id);
                     let loc = local(&state.ui);
                     let other_badge = other.and_then(|p| status_badge(p, state.now, &loc));
                     SidebarRow {
@@ -1583,7 +1583,7 @@ fn sidebar(state: &State) -> SidebarView {
         .collect();
     let threads = crate::switcher::threads(state, "");
     let reading = state.ui.reader.as_ref().map(|r| r.kind);
-    let draft_count = unsent_drafts(state).len();
+    let draft_count = left_drafts(state).len();
     let mut shortcuts = vec![
         SidebarShortcut {
             label: "Unreads".into(),
@@ -1813,6 +1813,22 @@ const READER_ROWS: usize = 20;
 const READER_REPLIES: usize = 3;
 /// People a thread block names before "and N more".
 const THREAD_NAMES: usize = 3;
+
+/// Whether `(cid, root)` is the composer the user is actively viewing right now (not left behind).
+fn is_active_draft(state: &State, cid: &ConversationId, root: Option<&MessageId>) -> bool {
+    if state.ui.reader.is_some() || state.ui.selected.as_ref() != Some(cid) {
+        return false;
+    }
+    match root {
+        None => true,
+        Some(r) => state.ui.thread.as_ref() == Some(r),
+    }
+}
+
+/// Unsent drafts left behind in other conversations or closed threads.
+fn left_drafts(state: &State) -> Vec<(ConversationId, Option<MessageId>, String)> {
+    unsent_drafts(state).into_iter().filter(|(cid, root, _)| !is_active_draft(state, cid, root.as_ref())).collect()
+}
 
 /// Every non-empty unsent draft (excluding an active message edit buffer, using its stashed draft
 /// instead), sorted deterministically by conversation label and thread id.
