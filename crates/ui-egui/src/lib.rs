@@ -281,6 +281,10 @@ impl ChatApp {
                 let draft = self.host.session.view().status_editor.map(|s| s.text).unwrap_or_default();
                 self.host.execute("status.setDraft", &json!({"text": draft + text}))
             }
+            Focus::ChannelRename => {
+                let draft = self.host.session.view().channel_rename.map(|r| r.text).unwrap_or_default();
+                self.host.execute("channel.renameSetText", &json!({"text": draft + text}))
+            }
             Focus::Sidebar | Focus::Timeline | Focus::Reader => self
                 .host
                 .execute("focus.set", &json!({"pane": "composer"}))

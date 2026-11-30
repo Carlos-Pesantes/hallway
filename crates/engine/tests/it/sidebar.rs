@@ -118,6 +118,33 @@ fn duplicate_channels_disambiguate_as_team_colon_channel_and_support_local_renam
     let channels = h.view().sidebar.sections.iter().find(|sec| sec.id == "channels").unwrap().rows.clone();
     assert!(channels.iter().any(|r| r.conversation.as_str() == "t-app-crit" && r.label == "application-support:critical-incidents"));
     assert!(channels.iter().any(|r| r.conversation.as_str() == "t-ops-crit" && r.label == "platform-ops:critical-incidents"));
+
+    // Local channel rename modal updates sidebar, header, and switcher while keeping original Teams name searchable.
+    h.run("channel.renameOpen", json!({"conversation": "t-app-crit"}));
+    assert_eq!(h.view().focus, hallway_engine::Focus::ChannelRename);
+    assert_eq!(h.view().channel_rename.as_ref().unwrap().original, "Application Support › Critical Incidents");
+    h.run("channel.renameSetText", json!({"text": "#app-p1"}));
+    h.run("channel.renameSave", json!({}));
+    assert!(h.view().channel_rename.is_none());
+    let v = h.view();
+    let renamed_row = v.sidebar.sections.iter().flat_map(|sec| &sec.rows).find(|r| r.conversation.as_str() == "t-app-crit").unwrap();
+    assert_eq!(renamed_row.label, "app-p1");
+    assert!(renamed_row.custom_name);
+    assert_eq!(renamed_row.full_name, "Application Support › Critical Incidents");
+
+    // Quick switcher matches both the new local name and the original Teams name.
+    h.run("nav.quickSwitch", json!({"query": "app-p1"}));
+    assert_eq!(h.view().quick_switcher.unwrap().results.first().map(|r| r.conversation.as_str()), Some("t-app-crit"));
+    h.run("quickSwitch.setQuery", json!({"query": "Application Support Critical"}));
+    assert_eq!(h.view().quick_switcher.unwrap().results.first().map(|r| r.conversation.as_str()), Some("t-app-crit"));
+    h.run("quickSwitch.close", json!({}));
+
+    // Resetting restores the original name.
+    h.run("channel.renameOpen", json!({"conversation": "t-app-crit"}));
+    h.run("channel.renameReset", json!({}));
+    let restored_row = h.view().sidebar.sections.iter().flat_map(|sec| &sec.rows).find(|r| r.conversation.as_str() == "t-app-crit").unwrap().clone();
+    assert!(!restored_row.custom_name);
+    assert_eq!(restored_row.label, "application-support:critical-incidents");
 }
 
 #[test]

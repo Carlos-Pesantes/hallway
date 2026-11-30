@@ -29,6 +29,8 @@ pub enum Focus {
     Pinned,
     /// Setting your own status message and availability (`status.open`).
     Status,
+    /// Setting a local display name for a channel (`channel.renameOpen`).
+    ChannelRename,
 }
 
 impl Focus {
@@ -49,6 +51,7 @@ impl Focus {
             Focus::Profile => "profile",
             Focus::Pinned => "pinned",
             Focus::Status => "status",
+            Focus::ChannelRename => "channelRename",
         }
     }
 
@@ -66,6 +69,7 @@ impl Focus {
             Focus::Profile,
             Focus::Pinned,
             Focus::Status,
+            Focus::ChannelRename,
         ]
         .into_iter()
         .find(|f| f.id() == s)
@@ -167,6 +171,10 @@ pub(crate) struct Ui {
     pub(crate) pinned: Option<(ConversationId, usize, Focus)>,
     /// The open status modal (`status.open`).
     pub(crate) status_editor: Option<crate::status::StatusEditor>,
+    /// Renaming a channel locally (`channel.renameOpen`).
+    pub(crate) channel_rename: Option<ChannelRename>,
+    /// Local display name overrides for channels (kept with the account, never changes Teams).
+    pub(crate) channel_names: BTreeMap<ConversationId, String>,
     /// User-saved custom status presets (roamed with the account).
     pub(crate) status_presets: Vec<crate::status::StatusPreset>,
     /// Recent custom statuses applied by the person (roamed with the account, newest first).
@@ -296,6 +304,14 @@ pub(crate) struct Picker {
     pub(crate) target: PickerTarget,
     pub(crate) query: String,
     pub(crate) selected: usize,
+    pub(crate) back: Focus,
+}
+
+/// The local channel rename dialog: which channel, the typed name, and where focus returns.
+#[derive(Clone, Debug)]
+pub(crate) struct ChannelRename {
+    pub(crate) conversation: ConversationId,
+    pub(crate) text: String,
     pub(crate) back: Focus,
 }
 

@@ -30,6 +30,7 @@ pub(crate) fn to_json(ui: &Ui) -> Value {
         "statusPresets": ui.status_presets,
         "recentStatuses": ui.recent_statuses,
         "threadsSeen": ui.threads_seen.iter().map(|(id, at)| (id.to_string(), json!(at.to_rfc3339()))).collect::<serde_json::Map<String, Value>>(),
+        "channelNames": ui.channel_names.iter().map(|(id, name)| (id.to_string(), json!(name))).collect::<serde_json::Map<String, Value>>(),
     })
 }
 
@@ -117,6 +118,21 @@ pub(crate) fn apply(ui: &mut Ui, v: &Value) {
             ui.threads_seen.insert(MessageId::new(id.to_string()), at);
         }
     }
+    if let Some(names) = v.get("channelNames").and_then(Value::as_object) {
+        ui.channel_names = names
+            .iter()
+            .take(MAX_MEMBERS)
+            .filter_map(|(id, val)| {
+                let cleaned = clean_channel_name(val.as_str()?);
+                (!cleaned.is_empty()).then(|| (ConversationId::new(id.clone()), cleaned))
+            })
+            .collect();
+    }
+}
+
+/// Normalize a user-provided local channel name: strip leading `#`, trim, cap at 80 chars.
+pub(crate) fn clean_channel_name(raw: &str) -> String {
+    raw.trim().trim_start_matches('#').trim().chars().take(80).collect()
 }
 
 /// Conversation ids with a time each; malformed ones are skipped.

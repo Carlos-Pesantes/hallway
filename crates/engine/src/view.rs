@@ -91,6 +91,9 @@ pub struct View {
     /// The status editor modal (`status.open`; Esc closes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_editor: Option<StatusEditorView>,
+    /// The local channel rename modal (`channel.renameOpen`; Esc closes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_rename: Option<ChannelRenameView>,
     /// One line for the person: what just happened or went wrong.
     pub notice: Option<String>,
     /// Features no provider offers, shown disabled with this reason.
@@ -363,6 +366,9 @@ pub struct SidebarRow {
     /// True when the conversation (or one of its threads) has an unsent draft.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_draft: bool,
+    /// True when this channel has a local custom display name set by the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_name: bool,
     /// The whole name, for hover and screen readers: "Leadership › General".
     pub full_name: String,
     /// The other person in a one-to-one chat: their picture (or initials) and availability.
@@ -451,6 +457,18 @@ pub struct PinnedView {
 }
 
 /// The open status modal (`status.open`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelRenameView {
+    pub conversation: ConversationId,
+    /// Original Teams name (`"Team › Channel"`).
+    pub original: String,
+    /// Draft custom name currently in the input box.
+    pub text: String,
+    /// Whether this channel currently has a custom local name saved.
+    pub has_custom: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusEditorView {
@@ -1177,8 +1195,14 @@ pub(crate) fn disambiguated_channel_label(data: &Data, c: &Conversation, slug: b
     }
 }
 
-/// (prefix, label, detail) of a conversation, respecting `state`'s channel naming preference.
+/// (prefix, label, detail) of a conversation, respecting local channel renames and channel slug
+/// preferences.
 pub(crate) fn conversation_label_for(state: &State, c: &Conversation) -> (String, String, Option<String>) {
+    if c.is_channel()
+        && let Some(custom) = state.ui.channel_names.get(&c.id)
+    {
+        return ("#".into(), custom.clone(), Some(full_name(&state.data, c)));
+    }
     conversation_label(&state.data, c, !state.ui.channel_slugs_off)
 }
 
@@ -1377,9 +1401,10 @@ fn sidebar(state: &State) -> SidebarView {
                 .map(|c| {
                     let (prefix, label, detail) = conversation_label_for(state, c);
                     let full_name = full_name(data, c);
+                    let custom_name = c.is_channel() && state.ui.channel_names.contains_key(&c.id);
                     let (label, detail) = if c.is_channel() {
                         let clash = seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1);
-                        let shown = if clash { disambiguated_channel_label(data, c, slug) } else { label };
+                        let shown = if clash && !custom_name { disambiguated_channel_label(data, c, slug) } else { label };
                         (shown, None)
                     } else {
                         (label, detail)
@@ -1403,6 +1428,7 @@ fn sidebar(state: &State) -> SidebarView {
                         selected: state.ui.reader.is_none() && state.ui.selected.as_ref() == Some(&c.id),
                         muted: state.is_muted(c) || (c.meeting && mentions == 0),
                         has_draft,
+                        custom_name,
                         full_name,
                         avatar: other.map(|p| Avatar { initials: initials(&p.display_name), photo: data.ready_photo(&p.id) }),
                         presence: other.map(|p| p.presence),
@@ -1590,7 +1616,7 @@ fn browser(state: &State, now: DateTime<Utc>) -> Option<BrowserView> {
             };
             let c = data.conversation(id)?;
             let (prefix, label, detail) = conversation_label_for(state, c);
-            let label = if c.is_channel() && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
+            let label = if c.is_channel() && !state.ui.channel_names.contains_key(&c.id) && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
                 disambiguated_channel_label(data, c, slug)
             } else {
                 label
@@ -2565,7 +2591,7 @@ fn quick_switcher(state: &State) -> Option<QuickSwitcherView> {
             };
             let c = data.conversation(id)?;
             let (prefix, label, detail) = conversation_label_for(state, c);
-            let label = if c.is_channel() && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
+            let label = if c.is_channel() && !state.ui.channel_names.contains_key(&c.id) && seen.get(&label.to_lowercase()).is_some_and(|n| *n > 1) {
                 disambiguated_channel_label(data, c, slug)
             } else {
                 label
@@ -2664,6 +2690,7 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         profile: profile_view(&ctx),
         pinned: pinned_view(&ctx),
         status_editor: status_editor_view(&ctx),
+        channel_rename: channel_rename_view(state),
         reader: state.ui.reader.as_ref().map(|r| reader(&ctx, r)),
         notice: state.ui.notice.clone(),
         unavailable: unavailable(data),
@@ -2713,6 +2740,17 @@ fn profile_view(ctx: &Ctx<'_>) -> Option<ProfileView> {
         loading: data.loading_profile.contains(id),
         is_me,
         can_message: !is_me && !id.as_str().contains(':') && data.has(Capability::StartChats),
+    })
+}
+
+fn channel_rename_view(state: &State) -> Option<ChannelRenameView> {
+    let r = state.ui.channel_rename.as_ref()?;
+    let original = state.data.conversation(&r.conversation).map_or_else(|| r.conversation.to_string(), |c| full_name(&state.data, c));
+    Some(ChannelRenameView {
+        conversation: r.conversation.clone(),
+        original,
+        text: r.text.clone(),
+        has_custom: state.ui.channel_names.contains_key(&r.conversation),
     })
 }
 

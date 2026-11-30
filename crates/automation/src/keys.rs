@@ -97,10 +97,11 @@ pub fn panel(focus: Focus) -> &'static str {
         Focus::Profile => "Profile",
         Focus::Pinned => "Pinned",
         Focus::Status => "Status",
+        Focus::ChannelRename => "ChannelRename",
     }
 }
 
-const PANELS: [Focus; 13] = [
+const PANELS: [Focus; 14] = [
     Focus::Sidebar,
     Focus::Timeline,
     Focus::Composer,
@@ -114,6 +115,7 @@ const PANELS: [Focus; 13] = [
     Focus::Profile,
     Focus::Pinned,
     Focus::Status,
+    Focus::ChannelRename,
 ];
 
 /// Rows PageUp and PageDown move in a long list.
@@ -141,6 +143,7 @@ const CATALOG: &[Entry] = &[
     ("reader.markAllRead", None, "Mark all read", Some("Reader"), &["Shift+Escape"]),
     ("reader.go", None, "Go to it", Some("Reader"), &["Enter", "O"]),
     ("sidebar.remove", None, "Remove from sidebar", Some("Sidebar"), &["Delete", "Backspace"]),
+    ("channel.renameOpen", None, "Rename channel locally", Some("Sidebar"), &["F2"]),
     ("nav.next", None, "Next conversation", None, &["Alt+Down", "Sidebar: Down"]),
     ("nav.prev", None, "Previous conversation", None, &["Alt+Up", "Sidebar: Up"]),
     ("nav.nextUnread", None, "Next unread conversation", None, &["Alt+Shift+Down"]),
@@ -282,6 +285,7 @@ pub fn input(host: &Host, key: KeyEvent) -> Input {
         Focus::Profile => profile_keys(key),
         Focus::Pinned => pinned_keys(key),
         Focus::Status => status_keys(&view, key),
+        Focus::ChannelRename => channel_rename_keys(&view, key),
         Focus::Composer | Focus::Thread => composer_keys(&view, key),
         Focus::Timeline | Focus::Sidebar | Focus::Reader => Input::Nothing,
     }
@@ -293,7 +297,15 @@ fn shortcut(keymap: &Keymap, view: &View, key: KeyEvent) -> Option<CommandRef> {
     let chord = chord_of(key)?;
     let overlay = matches!(
         view.focus,
-        Focus::QuickSwitcher | Focus::Search | Focus::Browser | Focus::Viewer | Focus::Picker | Focus::Profile | Focus::Pinned | Focus::Status
+        Focus::QuickSwitcher
+            | Focus::Search
+            | Focus::Browser
+            | Focus::Viewer
+            | Focus::Picker
+            | Focus::Profile
+            | Focus::Pinned
+            | Focus::Status
+            | Focus::ChannelRename
     );
     if overlay && !chord.has_command() {
         return None;
@@ -392,6 +404,25 @@ fn status_keys(view: &View, key: KeyEvent) -> Input {
         KeyCode::Char('x' | 'X') if key.modifiers.ctrl => one("status.clear", json!({})),
         KeyCode::Enter => one("status.apply", json!({})),
         KeyCode::Esc => one("status.close", json!({})),
+        _ => Input::Nothing,
+    }
+}
+
+/// The local channel rename modal: type to edit name, Ctrl+U clears, Enter saves, Esc closes.
+fn channel_rename_keys(view: &View, key: KeyEvent) -> Input {
+    let Some(r) = view.channel_rename.as_ref() else { return Input::Nothing };
+    if let Some(c) = plain_char(&key) {
+        return one("channel.renameSetText", json!({"text": format!("{}{c}", r.text)}));
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            let mut t = r.text.clone();
+            t.pop();
+            one("channel.renameSetText", json!({"text": t}))
+        }
+        KeyCode::Char('u' | 'U') if key.modifiers.ctrl => one("channel.renameSetText", json!({"text": ""})),
+        KeyCode::Enter => one("channel.renameSave", json!({})),
+        KeyCode::Esc => one("channel.renameClose", json!({})),
         _ => Input::Nothing,
     }
 }

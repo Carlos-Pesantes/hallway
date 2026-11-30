@@ -95,6 +95,9 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     if let Some(ed) = &view.status_editor {
         dialogs.push(status_overlay(f, area, ed, view.picker.is_none(), t, pics));
     }
+    if let Some(r) = &view.channel_rename {
+        dialogs.push(channel_rename_overlay(f, area, r, t, pics));
+    }
     if let Some(p) = &view.picker {
         dialogs.push(emoji_picker(f, area, p, view.status_editor.is_some(), t, pics));
     }
@@ -168,6 +171,31 @@ fn emoji_picker(f: &mut Frame, area: Rect, p: &hallway_engine::PickerView, for_s
         lines.push(Line::raw(""));
     }
     lines.push(Line::styled(truncate(&name, usize::from(inner.width)), t.dim()));
+    f.render_widget(Paragraph::new(lines), inner);
+    rect
+}
+
+fn channel_rename_overlay(f: &mut Frame, area: Rect, r: &hallway_engine::ChannelRenameView, t: &Tokens, pics: &Pictures) -> Rect {
+    let w = area.width.saturating_sub(4).min(62);
+    let h = 6u16.min(area.height.saturating_sub(2));
+    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    pics.mouse.cover(rect);
+    let block = frame_block("Rename channel locally", true, t);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let iw = usize::from(inner.width);
+    let text_room = iw.saturating_sub(4);
+    let draft = if r.text.is_empty() {
+        Span::styled(truncate("Blank restores Teams name", text_room), t.dim())
+    } else {
+        Span::raw(truncate(&r.text, text_room))
+    };
+    let lines = vec![
+        Line::styled(truncate(&format!("Teams: {}", r.original), iw), t.dim()),
+        Line::from(vec![Span::styled("# ", Style::new().fg(t.accent)), draft, Span::raw("▏")]),
+        Line::styled(truncate("Local only (never changes Teams).", iw), t.dim()),
+    ];
     f.render_widget(Paragraph::new(lines), inner);
     rect
 }
@@ -528,6 +556,7 @@ fn hint_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens) {
             ("Enter", "save"),
             ("Esc", "close"),
         ],
+        Focus::ChannelRename => &[("type", "local name"), ("Ctrl+U", "clear"), ("Enter", "save"), ("Esc", "cancel")],
         Focus::Profile => &[("Esc", "close")],
         Focus::Pinned => &[("↑↓", "choose"), ("Enter", "jump to message"), ("Esc", "close")],
         Focus::Reader => &[("↑↓", "move"), ("R", "mark read"), ("Enter", "open"), ("Esc", "close"), ("Shift+Esc", "mark all read"), ("F6", "pane")],

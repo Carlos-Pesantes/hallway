@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{CommandError, Session};
 
 /// Every slash command: name, how to use it, what it does.
-pub(crate) const SLASH: [(&str, &str, &str); 16] = [
+pub(crate) const SLASH: [(&str, &str, &str); 17] = [
     ("status", "/status [emoji/text] [for 30m|2h|until 5pm|today|clear]", "Set your status, open the status editor, or clear it"),
     ("away", "/away [for 1h]", "Show as away"),
     ("brb", "/brb [for 30m]", "Show as be right back"),
@@ -18,6 +18,7 @@ pub(crate) const SLASH: [(&str, &str, &str); 16] = [
     ("active", "/active", "Show as available, as the service decides"),
     ("search", "/search query", "Search messages (from:@name in:#channel before: has:file)"),
     ("open", "/open name", "Open a conversation"),
+    ("rename", "/rename [name|reset]", "Rename the current channel locally, or reset to its Teams name"),
     ("remind", "/remind me [to] what in 20m|at 15:30|tomorrow", "A reminder in your tasks"),
     ("upload", "/upload path", "Share a file from this computer"),
     ("meet", "/meet [subject]", "Start a meeting now and share its link"),
@@ -95,6 +96,15 @@ pub(crate) fn run(s: &mut Session, text: &str) -> Result<Outcome, CommandError> 
                 .next()
                 .ok_or_else(|| CommandError(format!("no conversation matches \"{args}\"")))?;
             exec(s, "nav.select", json!({"conversation": best}))
+        }
+        "rename" => {
+            if args.is_empty() {
+                exec(s, "channel.renameOpen", json!({}))
+            } else if args.eq_ignore_ascii_case("reset") {
+                exec(s, "channel.rename", json!({"name": ""}))
+            } else {
+                exec(s, "channel.rename", json!({"name": args}))
+            }
         }
         "remind" => {
             let now = s.clock.now();

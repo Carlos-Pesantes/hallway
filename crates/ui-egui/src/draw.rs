@@ -403,6 +403,9 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     if let Some(ed) = &view.status_editor {
         status_modal(ui, ed, view.picker.is_none(), theme, actions);
     }
+    if let Some(r) = &view.channel_rename {
+        channel_rename_modal(ui, r, theme, actions);
+    }
     if let Some(p) = &view.picker {
         emoji_picker(ui, p, view.status_editor.is_some(), theme, actions);
     }
@@ -610,6 +613,61 @@ fn status_modal(ui: &mut Ui, ed: &hallway_engine::StatusEditorView, focused: boo
     });
     if modal.should_close() && focused {
         act(actions, "status.close", json!({}));
+    }
+}
+
+fn channel_rename_modal(ui: &mut Ui, rename: &hallway_engine::ChannelRenameView, theme: &Theme, actions: &mut Actions) {
+    let ctx = ui.ctx().clone();
+    let modal = egui::Modal::new(egui::Id::unique("channel-rename")).show(&ctx, |ui| {
+        ui.set_width(400.0);
+        let h = ui.label(strong(ui, RichText::new("Rename channel locally").size(16.0)).color(theme.text));
+        h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Rename channel locally"));
+        ui.add_space(2.0);
+        ui.label(RichText::new(format!("Teams name: {}", rename.original)).size(SMALL).color(theme.muted));
+        ui.add_space(8.0);
+        let box_r = Frame::new().stroke(Stroke::new(2.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("#").size(BODY).color(theme.muted));
+                if rename.text.is_empty() {
+                    ui.label(RichText::new("Enter a local name (blank restores Teams name)").size(BODY).color(theme.muted));
+                } else {
+                    ui.label(with_caret(layout(&rename.text, theme, BODY), theme));
+                }
+            });
+        });
+        let r = box_r.response.interact(Sense::focusable_noninteractive());
+        r.widget_info(|| WidgetInfo::text_edit(true, &rename.text, &rename.text, "Local channel name"));
+        r.request_focus();
+        keep_keys(ui, r.id);
+        ui.add_space(6.0);
+        ui.label(RichText::new("Only changes how this channel appears in Hallway; never renames it in Teams.").size(SMALL).color(theme.muted));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if rename.has_custom {
+                let reset = ui.button(RichText::new("Reset to original").size(SMALL).color(theme.muted));
+                reset.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset to original"));
+                if pointed(ui, &reset) {
+                    act(actions, "channel.renameReset", json!({}));
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save = egui::Button::new(RichText::new("Save").size(BODY).color(theme.on_accent)).fill(theme.accent);
+                let sr = ui.add(save).on_hover_text("Save local name (Enter)");
+                sr.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save"));
+                if pointed(ui, &sr) {
+                    act(actions, "channel.renameSave", json!({}));
+                }
+                let cr = ui.button("Cancel");
+                cr.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Cancel"));
+                if pointed(ui, &cr) {
+                    act(actions, "channel.renameClose", json!({}));
+                }
+            });
+        });
+    });
+    if modal.should_close() {
+        act(actions, "channel.renameClose", json!({}));
     }
 }
 
@@ -1123,6 +1181,16 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
             act(actions, "nav.select", json!({"conversation": row.conversation}));
         }
         r.context_menu(|ui| {
+            if row.prefix == "#" {
+                if ui.button("Rename channel…").clicked() {
+                    act(actions, "channel.renameOpen", json!({"conversation": row.conversation}));
+                    ui.close();
+                }
+                if row.custom_name && ui.button("Reset channel name").clicked() {
+                    act(actions, "channel.rename", json!({"conversation": row.conversation, "name": ""}));
+                    ui.close();
+                }
+            }
             if ui.button("Remove from sidebar").clicked() {
                 act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
                 ui.close();

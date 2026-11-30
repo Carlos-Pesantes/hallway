@@ -882,6 +882,95 @@ fn run_channel_slugs(s: &mut Session, p: &Value) -> Result<Value, CommandError> 
     Ok(json!({"slugNames": on}))
 }
 
+fn channel_rename_open(s: &Session) -> Result<(), String> {
+    if s.state().ui.channel_rename.is_some() { Ok(()) } else { Err("channel rename dialog is not open".into()) }
+}
+
+fn resolve_channel(s: &Session, p: &Value) -> Result<ConversationId, CommandError> {
+    let id = match opt_str(p, "conversation")? {
+        Some(id) => ConversationId::new(id),
+        None => s.state().ui.selected.clone().ok_or_else(|| CommandError("no channel is selected".into()))?,
+    };
+    let conv = s.state().data.conversation(&id).ok_or_else(|| CommandError(format!("unknown conversation {id}")))?;
+    if !conv.is_channel() {
+        return Err(CommandError("only channels can be renamed locally".into()));
+    }
+    Ok(id)
+}
+
+fn apply_channel_rename(s: &mut Session, id: &ConversationId, raw: &str) -> Value {
+    let cleaned = crate::settings::clean_channel_name(raw);
+    let state = s.state_mut();
+    if cleaned.is_empty() {
+        let removed = state.ui.channel_names.remove(id).is_some();
+        if removed {
+            state.ui.settings_dirty = true;
+            state.ui.notice = Some("Restored original channel name.".into());
+        }
+        json!({"conversation": id, "name": Value::Null})
+    } else {
+        state.ui.channel_names.insert(id.clone(), cleaned.clone());
+        state.ui.settings_dirty = true;
+        state.ui.notice = Some(format!("Renamed to #{cleaned} (local only)."));
+        json!({"conversation": id, "name": cleaned})
+    }
+}
+
+fn run_channel_rename(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let id = resolve_channel(s, p)?;
+    let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+    Ok(apply_channel_rename(s, &id, name))
+}
+
+fn run_channel_rename_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let id = resolve_channel(s, p)?;
+    let initial = s
+        .state()
+        .ui
+        .channel_names
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| s.state().data.conversation(&id).map(|c| crate::view::conversation_label_for(s.state(), c).1).unwrap_or_default());
+    let state = s.state_mut();
+    let back =
+        if state.ui.focus == Focus::ChannelRename { state.ui.channel_rename.as_ref().map_or(Focus::Sidebar, |r| r.back) } else { state.ui.focus };
+    state.ui.channel_rename = Some(crate::ui::ChannelRename { conversation: id.clone(), text: initial, back });
+    state.ui.focus = Focus::ChannelRename;
+    Ok(json!({"conversation": id}))
+}
+
+fn run_channel_rename_set_text(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let text: String = str_param(p, "text")?.chars().take(80).collect();
+    if let Some(r) = s.state_mut().ui.channel_rename.as_mut() {
+        r.text = text;
+    }
+    Ok(Value::Null)
+}
+
+fn run_channel_rename_save(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let Some(r) = s.state_mut().ui.channel_rename.take() else {
+        return Err(CommandError("channel rename dialog is not open".into()));
+    };
+    s.state_mut().ui.focus = r.back;
+    Ok(apply_channel_rename(s, &r.conversation, &r.text))
+}
+
+fn run_channel_rename_reset(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let Some(r) = s.state_mut().ui.channel_rename.take() else {
+        return Err(CommandError("channel rename dialog is not open".into()));
+    };
+    s.state_mut().ui.focus = r.back;
+    Ok(apply_channel_rename(s, &r.conversation, ""))
+}
+
+fn run_channel_rename_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let state = s.state_mut();
+    if let Some(r) = state.ui.channel_rename.take() {
+        state.ui.focus = r.back;
+    }
+    Ok(Value::Null)
+}
+
 fn run_skin_tone(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let tone = p
         .get("tone")
@@ -3215,6 +3304,72 @@ pub static COMMANDS: &[CommandSpec] = &[
         || props(json!({"on": {"type": "boolean"}}), &["on"]),
         run_channel_slugs,
         always
+    ),
+    cmd!(
+        "channel.rename",
+        "Rename channel locally",
+        "Set or clear a local display name for a channel (empty name restores the Teams name; kept with your account settings, never changes Teams).",
+        Edits,
+        None,
+        true,
+        || props(json!({"conversation": {"type": "string"}, "name": {"type": "string"}}), &[]),
+        run_channel_rename,
+        always
+    ),
+    cmd!(
+        "channel.renameOpen",
+        "Open channel rename dialog",
+        "Open the modal to set or reset a local display name for a channel.",
+        Edits,
+        None,
+        true,
+        || props(json!({"conversation": {"type": "string"}}), &[]),
+        run_channel_rename_open,
+        always
+    ),
+    cmd!(
+        "channel.renameSetText",
+        "Set channel rename draft",
+        "Replace the typed name in the open channel rename dialog.",
+        Edits,
+        None,
+        true,
+        || props(json!({"text": {"type": "string"}}), &["text"]),
+        run_channel_rename_set_text,
+        channel_rename_open
+    ),
+    cmd!(
+        "channel.renameSave",
+        "Save channel rename",
+        "Apply the typed local name in the channel rename dialog and close it.",
+        Edits,
+        None,
+        true,
+        none,
+        run_channel_rename_save,
+        channel_rename_open
+    ),
+    cmd!(
+        "channel.renameReset",
+        "Reset channel rename",
+        "Remove the local name override in the channel rename dialog and restore the Teams name.",
+        Edits,
+        None,
+        true,
+        none,
+        run_channel_rename_reset,
+        channel_rename_open
+    ),
+    cmd!(
+        "channel.renameClose",
+        "Close channel rename dialog",
+        "Dismiss the channel rename dialog without saving.",
+        Edits,
+        None,
+        true,
+        none,
+        run_channel_rename_close,
+        channel_rename_open
     ),
     cmd!(
         "composer.backspace",
