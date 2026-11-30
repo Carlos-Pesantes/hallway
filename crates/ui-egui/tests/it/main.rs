@@ -751,7 +751,11 @@ fn markdown_file_renders_formatted_inline_preview_and_opens_full_viewer() {
         .unwrap();
     h.run_steps(5);
 
-    // Inline formatted Markdown preview renders the heading and clickable link.
+    // Inline formatted Markdown preview stays compact and renders heading + clickable link.
+    let preview_btn = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Preview release-notes.md")).rect();
+    let show_full = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Show full preview of release-notes.md")).rect();
+    let inline_height = show_full.top() - preview_btn.bottom();
+    assert!(inline_height < 220.0, "inline Markdown preview must stay compact in the timeline, got height={inline_height}");
     assert!(
         h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("release notes")).is_some(),
         "formatted Markdown heading renders in inline preview"

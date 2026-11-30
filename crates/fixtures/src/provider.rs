@@ -560,7 +560,7 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
         });
         let markdown = is_md.then(|| {
             format!(
-                "# {}\n\nA **formatted** preview for `{name}` with _inline_ styles and [a link](https://example.com/docs).\n\n## Checklist\n\n- [x] Verify **Graph** content fetch\n- [ ] Review `deployment.yaml`\n\n> Keep release notes concise.\n\n```toml\n[release]\nchannel = \"stable\"\n```\n",
+                "# {}\n\nA **formatted** preview for `{name}` with _inline_ styles and [a link](https://example.com/docs).\n\n## Checklist\n\n- [x] Verify **Graph** content fetch\n- [ ] Review `deployment.yaml`\n\n| Service | Owner | Status |\n| --- | --- | --- |\n| Graph API | Platform | Ready |\n| Desktop UI | Client | Shipped |\n\n> Keep release notes concise.\n\n```toml\n[release]\nchannel = \"stable\"\n```\n",
                 name.trim_end_matches(".md").replace(['-', '_'], " ")
             )
         });

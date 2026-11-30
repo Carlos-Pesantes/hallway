@@ -117,21 +117,32 @@ fn attachment(
     });
 }
 
+/// Maximum size (points) for a compact inline Markdown preview inside a message card.
+const INLINE_MD_MAX_WIDTH: f32 = 360.0;
+const INLINE_MD_MAX_HEIGHT: f32 = 120.0;
+
 /// Compact formatted Markdown preview block shown inside a file attachment or SharePoint link card.
 fn markdown_inline_preview(ui: &mut Ui, url: &str, title: &str, source: &str, theme: &Theme, actions: &mut Actions) {
     ui.add_space(4.0);
-    ui.set_max_width(PICTURE_MAX.x * 1.5);
-    let truncated = Frame::new()
+    let card_w = INLINE_MD_MAX_WIDTH.min(ui.available_width()).max(200.0);
+    ui.set_max_width(card_w);
+    let (truncated, clipped) = Frame::new()
         .fill(theme.surface)
         .stroke(Stroke::new(1.0, theme.rule))
         .corner_radius(4)
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_max_width((PICTURE_MAX.x * 1.5 - 24.0).max(160.0));
-            crate::markdown::render(ui, source, true, theme, actions)
+            let inner_w = (card_w - 18.0).max(160.0);
+            ui.set_max_width(inner_w);
+            let out = ScrollArea::neither().id_salt(("md-inline", url)).max_height(INLINE_MD_MAX_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+                ui.set_max_width(inner_w);
+                crate::markdown::render(ui, source, true, theme, actions)
+            });
+            let clipped = out.content_size.y > out.inner_rect.height() + 1.0;
+            (out.inner, clipped)
         })
         .inner;
-    if truncated {
+    if truncated || clipped {
         ui.add_space(2.0);
         let more = ui.add(egui::Button::new(RichText::new("Show full preview").size(SMALL).color(theme.accent)).frame(false));
         more.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Show full preview of {title}")));
@@ -145,7 +156,8 @@ fn markdown_inline_preview(ui: &mut Ui, url: &str, title: &str, source: &str, th
 /// document or folder, or a linked Teams message).
 fn link_preview(ui: &mut Ui, p: &hallway_engine::LinkPreviewView, theme: &Theme, actions: &mut Actions) {
     Frame::new().stroke(Stroke::new(1.0, theme.control_border)).corner_radius(4).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-        ui.set_max_width(PICTURE_MAX.x * 1.5);
+        let max_w = if p.markdown.is_some() { INLINE_MD_MAX_WIDTH } else { PICTURE_MAX.x * 1.4 };
+        ui.set_max_width(max_w);
         if let Some(img) = p.image.as_ref().filter(|i| matches!(i.state, hallway_engine::ImageState::Ready { .. })) {
             picture(ui, img, LINK_PREVIEW_MAX, theme, actions);
         }
@@ -524,8 +536,8 @@ fn viewer(ui: &mut Ui, image: &hallway_engine::ImageView, theme: &Theme, actions
 fn document_viewer(ui: &mut Ui, doc: &hallway_engine::DocumentView, theme: &Theme, actions: &mut Actions) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect().size();
-    let width = (screen.x * 0.82).clamp(360.0, 780.0);
-    let max_h = (screen.y * 0.72).max(240.0);
+    let width = (screen.x * 0.88).clamp(480.0, 960.0);
+    let max_h = (screen.y * 0.78).max(260.0);
     let modal = egui::Modal::new(egui::Id::unique("document-viewer")).show(&ctx, |ui| {
         ui.set_width(width);
         ui.horizontal(|ui| {
