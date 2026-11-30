@@ -248,6 +248,16 @@ pub struct LinkPreview {
     /// File size in bytes, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Formatted Markdown source fetched for a `.md` / `.markdown` file preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+/// Whether `name` (a filename or URL path) looks like a Markdown document.
+pub fn is_markdown_name(name: &str) -> bool {
+    let clean = name.split(['?', '#']).next().unwrap_or(name);
+    let Some((_, ext)) = clean.rsplit_once('.') else { return false };
+    matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd")
 }
 
 /// Human-readable byte size ("420 B", "12 KB", "1.4 MB", "2.1 GB").

@@ -741,3 +741,34 @@ fn sidebar_header_shows_hallway_icon_left_of_title_and_never_microsoft_graph() {
         "sidebar must not show limitation caveats at the bottom"
     );
 }
+
+#[test]
+fn markdown_file_renders_formatted_inline_preview_and_opens_full_viewer() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut()
+        .host
+        .execute("chat.send", &serde_json::json!({"text": "Read https://contoso.sharepoint.com/sites/eng/Shared%20Documents/release-notes.md"}))
+        .unwrap();
+    h.run_steps(5);
+
+    // Inline formatted Markdown preview renders the heading and clickable link.
+    assert!(
+        h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("release notes")).is_some(),
+        "formatted Markdown heading renders in inline preview"
+    );
+    assert!(
+        h.query_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("a link")).is_some(),
+        "inline Markdown link is exposed as Role::Link"
+    );
+
+    // Open full Markdown viewer modal via the Preview button.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Preview release-notes.md")).click();
+    h.run_steps(4);
+    assert_eq!(h.state().host.session.focus(), Focus::Document);
+    assert!(h.state().host.session.view().document.as_ref().and_then(|d| d.markdown.as_deref()).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("release-notes.md")).is_some());
+
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().document.is_none());
+}

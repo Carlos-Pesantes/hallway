@@ -19,6 +19,8 @@ pub enum Focus {
     Browser,
     /// A picture shown big, over everything.
     Viewer,
+    /// A formatted Markdown document preview (`document.open`).
+    Document,
     /// The reader in the main pane: unread messages, or threads (`reader.open`).
     Reader,
     /// Choosing an emoji to react with (`react.pick`).
@@ -48,6 +50,7 @@ impl Focus {
             Focus::Search => "search",
             Focus::Browser => "browser",
             Focus::Viewer => "viewer",
+            Focus::Document => "document",
             Focus::Reader => "reader",
             Focus::Picker => "picker",
             Focus::Profile => "profile",
@@ -68,6 +71,7 @@ impl Focus {
             Focus::Search,
             Focus::Browser,
             Focus::Viewer,
+            Focus::Document,
             Focus::Reader,
             Focus::Profile,
             Focus::Pinned,
@@ -171,6 +175,8 @@ pub(crate) struct Ui {
     pub(crate) reader: Option<Reader>,
     /// A picture shown big (`image.open`), and the focus to go back to.
     pub(crate) viewer: Option<(hallway_model::ImageRef, Focus)>,
+    /// A formatted Markdown document shown in the viewer (`document.open`): URL, fallback title, return focus.
+    pub(crate) document: Option<(String, String, Focus)>,
     /// A person's profile card (`profile.open`), and the focus to go back to.
     pub(crate) profile: Option<(PersonId, Focus)>,
     /// A chat's pinned messages modal (`pinned.open`): conversation, selected index, return focus.

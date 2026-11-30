@@ -242,6 +242,7 @@ fn channel_mentions_render_with_slug_names_and_hash_autocomplete_notifies_curren
             site: Some("teams.microsoft.com".into()),
             image: None,
             size: None,
+            markdown: None,
         },
     });
     let sent_row_after = h

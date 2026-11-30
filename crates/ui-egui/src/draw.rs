@@ -46,8 +46,16 @@ fn fit(size: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
     size * s
 }
 
-/// A file (a button that opens it) or a card (its title, text and links), framed.
-fn attachment(ui: &mut Ui, a: &hallway_model::Attachment, images: &[hallway_engine::ImageView], theme: &Theme, actions: &mut Actions) {
+/// A file (a button that opens it, plus an inline formatted preview for Markdown files or first
+/// page thumbnail for documents) or a card (its title, text and links), framed.
+fn attachment(
+    ui: &mut Ui,
+    a: &hallway_model::Attachment,
+    images: &[hallway_engine::ImageView],
+    documents: &[hallway_engine::DocumentPreviewView],
+    theme: &Theme,
+    actions: &mut Actions,
+) {
     use hallway_model::Attachment;
     Frame::new().stroke(Stroke::new(1.0, theme.control_border)).corner_radius(4).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| match a {
         Attachment::File { name, url, size } => {
@@ -58,21 +66,34 @@ fn attachment(ui: &mut Ui, a: &hallway_model::Attachment, images: &[hallway_engi
             {
                 picture(ui, p, PREVIEW_MAX, theme, actions);
             }
+            let doc = documents.iter().find(|d| d.url == *url);
             let label = match size {
                 Some(bytes) => format!("File: {name} · {}", hallway_model::format_bytes(*bytes)),
                 None => format!("File: {name}"),
             };
-            let r = ui.add(egui::Button::new(RichText::new(&label).size(SMALL).color(theme.accent)).frame(false));
-            r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &label));
-            // A picture's file shows the picture, as clicking the picture does; a document opens.
-            match images.iter().find(|i| !i.preview && i.link.as_ref() == Some(url)) {
-                Some(image) => picture_clicks(&r, image, actions),
-                None => {
-                    let r = r.on_hover_text(url);
-                    if r.clicked() {
-                        act(actions, "link.open", json!({"url": url}));
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::Button::new(RichText::new(&label).size(SMALL).color(theme.accent)).frame(false));
+                r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &label));
+                // A picture's file shows the picture, as clicking the picture does; a document opens.
+                match images.iter().find(|i| !i.preview && i.link.as_ref() == Some(url)) {
+                    Some(image) => picture_clicks(&r, image, actions),
+                    None => {
+                        let r = r.on_hover_text(url);
+                        if r.clicked() {
+                            act(actions, "link.open", json!({"url": url}));
+                        }
                     }
                 }
+                if doc.is_some() || hallway_model::is_markdown_name(name) {
+                    let pb = ui.add(egui::Button::new(RichText::new("Preview").size(SMALL).color(theme.muted)).frame(false));
+                    pb.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Preview {name}")));
+                    if pb.on_hover_text("Open formatted Markdown preview").clicked() {
+                        act(actions, "document.open", json!({"url": url, "title": name}));
+                    }
+                }
+            });
+            if let Some(doc) = doc {
+                markdown_inline_preview(ui, &doc.url, &doc.title, &doc.markdown, theme, actions);
             }
         }
         Attachment::Card { title, text, actions: links } => {
@@ -96,19 +117,52 @@ fn attachment(ui: &mut Ui, a: &hallway_model::Attachment, images: &[hallway_engi
     });
 }
 
+/// Compact formatted Markdown preview block shown inside a file attachment or SharePoint link card.
+fn markdown_inline_preview(ui: &mut Ui, url: &str, title: &str, source: &str, theme: &Theme, actions: &mut Actions) {
+    ui.add_space(4.0);
+    ui.set_max_width(PICTURE_MAX.x * 1.5);
+    let truncated = Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0, theme.rule))
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_max_width((PICTURE_MAX.x * 1.5 - 24.0).max(160.0));
+            crate::markdown::render(ui, source, true, theme, actions)
+        })
+        .inner;
+    if truncated {
+        ui.add_space(2.0);
+        let more = ui.add(egui::Button::new(RichText::new("Show full preview").size(SMALL).color(theme.accent)).frame(false));
+        more.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Show full preview of {title}")));
+        if more.clicked() {
+            act(actions, "document.open", json!({"url": url, "title": title}));
+        }
+    }
+}
+
 /// A resolved preview card for a Microsoft link pasted in a message body (OneDrive/SharePoint
 /// document or folder, or a linked Teams message).
 fn link_preview(ui: &mut Ui, p: &hallway_engine::LinkPreviewView, theme: &Theme, actions: &mut Actions) {
     Frame::new().stroke(Stroke::new(1.0, theme.control_border)).corner_radius(4).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
-        ui.set_max_width(PICTURE_MAX.x * 1.4);
+        ui.set_max_width(PICTURE_MAX.x * 1.5);
         if let Some(img) = p.image.as_ref().filter(|i| matches!(i.state, hallway_engine::ImageState::Ready { .. })) {
             picture(ui, img, LINK_PREVIEW_MAX, theme, actions);
         }
-        let r = ui.add(egui::Button::new(RichText::new(&p.title).strong().size(SMALL).color(theme.accent)).frame(false)).on_hover_text(&p.url);
-        r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &p.title));
-        if r.clicked() {
-            act(actions, "link.open", json!({"url": p.url}));
-        }
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::Button::new(RichText::new(&p.title).strong().size(SMALL).color(theme.accent)).frame(false)).on_hover_text(&p.url);
+            r.widget_info(|| WidgetInfo::labeled(Role::Link, true, &p.title));
+            if r.clicked() {
+                act(actions, "link.open", json!({"url": p.url}));
+            }
+            if p.markdown.is_some() {
+                let pb = ui.add(egui::Button::new(RichText::new("Preview").size(SMALL).color(theme.muted)).frame(false));
+                pb.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Preview {}", p.title)));
+                if pb.on_hover_text("Open formatted Markdown preview").clicked() {
+                    act(actions, "document.open", json!({"url": p.url, "title": p.title}));
+                }
+            }
+        });
         let meta = match (&p.subtitle, &p.site) {
             (Some(sub), Some(site)) => Some(format!("{sub} · {site}")),
             (Some(sub), None) => Some(sub.clone()),
@@ -117,6 +171,9 @@ fn link_preview(ui: &mut Ui, p: &hallway_engine::LinkPreviewView, theme: &Theme,
         };
         if let Some(meta) = meta {
             ui.add(egui::Label::new(RichText::new(meta).size(SMALL).color(theme.muted)).wrap());
+        }
+        if let Some(md) = p.markdown.as_deref() {
+            markdown_inline_preview(ui, &p.url, &p.title, md, theme, actions);
         }
     });
 }
@@ -463,6 +520,53 @@ fn viewer(ui: &mut Ui, image: &hallway_engine::ImageView, theme: &Theme, actions
     }
 }
 
+/// A formatted Markdown document viewer modal (`document.open`; Esc or clicking outside closes it).
+fn document_viewer(ui: &mut Ui, doc: &hallway_engine::DocumentView, theme: &Theme, actions: &mut Actions) {
+    let ctx = ui.ctx().clone();
+    let screen = ctx.content_rect().size();
+    let width = (screen.x * 0.82).clamp(360.0, 780.0);
+    let max_h = (screen.y * 0.72).max(240.0);
+    let modal = egui::Modal::new(egui::Id::unique("document-viewer")).show(&ctx, |ui| {
+        ui.set_width(width);
+        ui.horizontal(|ui| {
+            let heading = ui.add(egui::Label::new(RichText::new(&doc.title).size(17.0).strong().color(theme.text)).truncate());
+            heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &doc.title));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close = ui.button("Close");
+                close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+                if close.clicked() {
+                    act(actions, "document.close", json!({}));
+                }
+                let open = ui.add(egui::Button::new(RichText::new("Open file").size(SMALL).color(theme.accent)).frame(false));
+                open.widget_info(|| WidgetInfo::labeled(Role::Link, true, "Open file"));
+                if open.on_hover_text(&doc.url).clicked() {
+                    act(actions, "link.open", json!({"url": doc.url}));
+                }
+            });
+        });
+        if let Some(sub) = &doc.subtitle {
+            ui.label(RichText::new(sub).size(SMALL).color(theme.muted));
+        }
+        ui.add_space(4.0);
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, theme.rule));
+        ui.add_space(6.0);
+        ScrollArea::vertical().id_salt("document-viewer-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            if doc.loading {
+                ui.label(RichText::new("Loading Markdown preview…").size(BODY).color(theme.muted));
+            } else if let Some(md) = doc.markdown.as_deref() {
+                crate::markdown::render(ui, md, false, theme, actions);
+            } else if let Some(err) = &doc.error {
+                ui.label(RichText::new(err).size(BODY).color(theme.muted));
+            }
+        });
+    });
+    if modal.should_close() {
+        act(actions, "document.close", json!({}));
+    }
+}
+
 const BODY: f32 = 15.0;
 const SMALL: f32 = 13.0;
 
@@ -561,6 +665,9 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     }
     if let Some(image) = &view.viewer {
         viewer(ui, image, theme, actions);
+    }
+    if let Some(doc) = &view.document {
+        document_viewer(ui, doc, theme, actions);
     }
     if let Some(ed) = &view.status_editor {
         status_modal(ui, ed, view.picker.is_none(), theme, actions);
@@ -1052,11 +1159,20 @@ fn channel_details_panel(ui: &mut Ui, d: &hallway_engine::ChannelDetailsView, th
                 }
                 let label =
                     if meta_parts.is_empty() { format!("{prefix}{}", f.name) } else { format!("{prefix}{} · {}", f.name, meta_parts.join(" · ")) };
-                let btn = ui.add(egui::Button::new(RichText::new(&label).size(SMALL).color(theme.accent)).frame(false));
-                btn.widget_info(|| WidgetInfo::labeled(Role::Link, true, &label));
-                if btn.on_hover_text(&f.url).clicked() {
-                    act(actions, "link.open", json!({"url": f.url}));
-                }
+                ui.horizontal(|ui| {
+                    let btn = ui.add(egui::Button::new(RichText::new(&label).size(SMALL).color(theme.accent)).frame(false));
+                    btn.widget_info(|| WidgetInfo::labeled(Role::Link, true, &label));
+                    if btn.on_hover_text(&f.url).clicked() {
+                        act(actions, "link.open", json!({"url": f.url}));
+                    }
+                    if !f.folder && hallway_model::is_markdown_name(&f.name) {
+                        let pb = ui.add(egui::Button::new(RichText::new("Preview").size(SMALL).color(theme.muted)).frame(false));
+                        pb.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Preview {}", f.name)));
+                        if pb.on_hover_text("Open formatted Markdown preview").clicked() {
+                            act(actions, "document.open", json!({"url": f.url, "title": f.name}));
+                        }
+                    }
+                });
             }
         }
     });
@@ -2136,7 +2252,7 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
                             }
                         }
                         for a in &m.attachments {
-                            attachment(ui, a, &m.images, theme, actions);
+                            attachment(ui, a, &m.images, &m.documents, theme, actions);
                         }
                         for p in &m.previews {
                             link_preview(ui, p, theme, actions);

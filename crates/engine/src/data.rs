@@ -250,7 +250,8 @@ pub(crate) fn request_previews(state: &mut State) {
     for m in visible_messages(state) {
         let mut per_msg = 0usize;
         for a in &m.attachments {
-            if let hallway_model::Attachment::File { url, size: None, .. } = a
+            if let hallway_model::Attachment::File { name, url, size } = a
+                && (size.is_none() || hallway_model::is_markdown_name(name))
                 && is_microsoft_preview_url(url)
                 && !m.images.iter().any(|i| !i.preview && i.link.as_ref() == Some(url))
                 && per_msg < MAX_PREVIEWS_PER_MESSAGE

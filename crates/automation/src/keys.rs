@@ -92,6 +92,7 @@ pub fn panel(focus: Focus) -> &'static str {
         Focus::Search => "Search",
         Focus::Browser => "Channels",
         Focus::Viewer => "Picture",
+        Focus::Document => "Document",
         Focus::Reader => "Reader",
         Focus::Picker => "Emoji",
         Focus::Profile => "Profile",
@@ -102,7 +103,7 @@ pub fn panel(focus: Focus) -> &'static str {
     }
 }
 
-const PANELS: [Focus; 15] = [
+const PANELS: [Focus; 16] = [
     Focus::Sidebar,
     Focus::Timeline,
     Focus::Composer,
@@ -111,6 +112,7 @@ const PANELS: [Focus; 15] = [
     Focus::Search,
     Focus::Browser,
     Focus::Viewer,
+    Focus::Document,
     Focus::Reader,
     Focus::Picker,
     Focus::Profile,
@@ -283,6 +285,7 @@ pub fn input(host: &Host, key: KeyEvent) -> Input {
         Focus::Search => search_keys(&view, key),
         Focus::Browser => browser_keys(&view, key),
         Focus::Viewer => viewer_keys(&view, key),
+        Focus::Document => document_keys(&view, key),
         Focus::Picker => picker_keys(&view, key),
         Focus::Profile => profile_keys(key),
         Focus::Pinned => pinned_keys(key),
@@ -304,6 +307,7 @@ fn shortcut(keymap: &Keymap, view: &View, key: KeyEvent) -> Option<CommandRef> {
             | Focus::Search
             | Focus::Browser
             | Focus::Viewer
+            | Focus::Document
             | Focus::Picker
             | Focus::Profile
             | Focus::Pinned
@@ -365,6 +369,15 @@ fn viewer_keys(view: &View, key: KeyEvent) -> Input {
     match key.code {
         KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q' | 'Q') => one("image.close", json!({})),
         KeyCode::Char('o' | 'O') => link.map_or(Input::Nothing, |url| one("link.open", json!({"url": url}))),
+        _ => Input::Nothing,
+    }
+}
+
+fn document_keys(view: &View, key: KeyEvent) -> Input {
+    let url = view.document.as_ref().map(|d| d.url.clone());
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => one("document.close", json!({})),
+        KeyCode::Char('o' | 'O') => url.map_or(Input::Nothing, |url| one("link.open", json!({"url": url}))),
         _ => Input::Nothing,
     }
 }

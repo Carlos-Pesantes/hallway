@@ -79,6 +79,9 @@ pub struct View {
     /// A picture shown big, over everything (`image.open`; Esc closes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub viewer: Option<ImageView>,
+    /// A formatted Markdown document shown in the viewer (`document.open`; Esc closes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentView>,
     /// Choosing an emoji to react with (`react.pick`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub picker: Option<PickerView>,
@@ -638,6 +641,9 @@ pub struct MessageRow {
     /// Files and cards, after the pictures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<hallway_model::Attachment>,
+    /// Formatted Markdown previews for attached `.md` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub documents: Vec<DocumentPreviewView>,
     /// Rich previews resolved for Microsoft links in the body (SharePoint/OneDrive docs, linked Teams messages).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previews: Vec<LinkPreviewView>,
@@ -904,6 +910,32 @@ pub struct LinkPreviewView {
     pub site: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+/// Inline formatted Markdown preview for an attached `.md` file.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentPreviewView {
+    pub url: String,
+    pub title: String,
+    pub markdown: String,
+}
+
+/// A full Markdown document shown in the viewer modal (`document.open`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentView {
+    pub url: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    pub loading: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Whether a picture can be drawn.
@@ -1046,10 +1078,56 @@ fn link_previews(state: &State, m: &Message) -> Vec<LinkPreviewView> {
                 .as_ref()
                 .map(|i| image_view(data, i))
                 .filter(|i| !matches!(i.state, ImageState::Failed { .. } | ImageState::Unavailable { .. }));
-            out.push(LinkPreviewView { url: p.url.clone(), title: p.title.clone(), subtitle: p.subtitle.clone(), site: p.site.clone(), image });
+            out.push(LinkPreviewView {
+                url: p.url.clone(),
+                title: p.title.clone(),
+                subtitle: p.subtitle.clone(),
+                site: p.site.clone(),
+                image,
+                markdown: p.markdown.clone(),
+            });
         }
     }
     out
+}
+
+/// Resolved Markdown previews for attached `.md` files on `m`.
+fn attachment_documents(data: &Data, m: &Message) -> Vec<DocumentPreviewView> {
+    let mut out = Vec::new();
+    for a in &m.attachments {
+        let hallway_model::Attachment::File { name, url, .. } = a else { continue };
+        if let Some(crate::data::PreviewState::Ready(p)) = data.previews.get(url)
+            && let Some(markdown) = &p.markdown
+        {
+            out.push(DocumentPreviewView { url: url.clone(), title: name.clone(), markdown: markdown.clone() });
+        }
+    }
+    out
+}
+
+fn document_view(state: &State) -> Option<DocumentView> {
+    let (url, fallback_title, _) = state.ui.document.as_ref()?;
+    match state.data.previews.get(url) {
+        Some(crate::data::PreviewState::Ready(p)) => Some(DocumentView {
+            url: url.clone(),
+            title: if p.title.is_empty() { fallback_title.clone() } else { p.title.clone() },
+            subtitle: p.subtitle.clone(),
+            markdown: p.markdown.clone(),
+            loading: false,
+            error: p.markdown.is_none().then(|| "Markdown preview isn't available for this file.".to_string()),
+        }),
+        Some(crate::data::PreviewState::Loading) => {
+            Some(DocumentView { url: url.clone(), title: fallback_title.clone(), subtitle: None, markdown: None, loading: true, error: None })
+        }
+        Some(crate::data::PreviewState::Failed) | None => Some(DocumentView {
+            url: url.clone(),
+            title: fallback_title.clone(),
+            subtitle: None,
+            markdown: None,
+            loading: false,
+            error: Some("Couldn't load the Markdown preview for this file.".to_string()),
+        }),
+    }
 }
 
 fn image_view(data: &crate::data::Data, i: &hallway_model::ImageRef) -> ImageView {
@@ -2140,6 +2218,7 @@ impl Ctx<'_> {
             reactions: reactions_view(data, &m.reactions),
             avatar: Avatar { initials: initials(&data.person_name(&m.author)), photo: data.ready_photo(&m.author) },
             attachments: if m.deleted { Vec::new() } else { enrich_attachments(data, &m.attachments) },
+            documents: if m.deleted { Vec::new() } else { attachment_documents(data, m) },
             previews: if m.deleted { Vec::new() } else { link_previews(self.state, m) },
             meeting: if m.deleted { None } else { crate::commands::meeting_link(&m.body) },
             images: if m.deleted {
@@ -2901,6 +2980,7 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         search: search_view(state, now),
         browser: browser(state, now),
         viewer: state.ui.viewer.as_ref().map(|(i, _)| image_view(data, i)),
+        document: document_view(state),
         picker: picker(state),
         profile: profile_view(&ctx),
         pinned: pinned_view(&ctx),

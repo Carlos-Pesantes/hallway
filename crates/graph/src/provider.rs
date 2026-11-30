@@ -171,6 +171,9 @@ enum Job {
     LinkPreview {
         url: String,
     },
+    MarkdownContent {
+        preview: Box<hallway_model::LinkPreview>,
+    },
     MessagePreview {
         url: String,
     },
@@ -421,7 +424,7 @@ const MAX_REDIRECTS: u8 = 2;
 
 /// Whether a request's answer may be a redirect to a file host: downloads only.
 fn follows_redirect(job: &Job) -> bool {
-    matches!(job, Job::LoadSettings | Job::Image { .. })
+    matches!(job, Job::LoadSettings | Job::Image { .. } | Job::MarkdownContent { .. })
 }
 
 /// Where a redirect sends a download, when that is an https address on a Microsoft file host.
@@ -724,6 +727,7 @@ impl GraphProvider {
             }
             Job::Image { id } => self.out.push(ProviderEvent::ImageFailed { id, error }),
             Job::LinkPreview { url } | Job::MessagePreview { url } => self.out.push(ProviderEvent::LinkPreviewFailed { url }),
+            Job::MarkdownContent { preview } => self.out.push(ProviderEvent::LinkPreview { preview: *preview }),
             Job::Profile { person } => {
                 let display_name = self.people.get(&person).map_or_else(|| person.to_string(), |p| p.display_name.clone());
                 self.out.push(ProviderEvent::Profile {
@@ -849,8 +853,21 @@ impl GraphProvider {
                 Ok(())
             }
             Job::LinkPreview { url } => parse::<wire::DriveItem>(text).map(|item| {
-                self.out.push(ProviderEvent::LinkPreview { preview: crate::previews::from_drive_item(&url, &item) });
+                let preview = crate::previews::from_drive_item(&url, &item);
+                if crate::previews::is_markdown_item(&url, &item)
+                    && let Some(path) = crate::previews::share_content_path(&url)
+                {
+                    self.start(Job::MarkdownContent { preview: Box::new(preview) }, Request::get(self.url(&path)));
+                } else {
+                    self.out.push(ProviderEvent::LinkPreview { preview });
+                }
             }),
+            Job::MarkdownContent { preview } => {
+                let mut preview = *preview;
+                preview.markdown = crate::previews::decode_markdown(&response.body);
+                self.out.push(ProviderEvent::LinkPreview { preview });
+                Ok(())
+            }
             Job::MessagePreview { url } => parse::<wire::ChatMessage>(text).map(|m| match crate::previews::from_message(&url, &m) {
                 Some(preview) => self.out.push(ProviderEvent::LinkPreview { preview }),
                 None => self.out.push(ProviderEvent::LinkPreviewFailed { url }),
@@ -2221,7 +2238,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::MarkRead { .. } => "markRead",
         Job::MarkUnread => "markUnread",
         Job::Image { .. } | Job::Photos { .. } => "loadImage",
-        Job::LinkPreview { .. } | Job::MessagePreview { .. } => "loadPreview",
+        Job::LinkPreview { .. } | Job::MarkdownContent { .. } | Job::MessagePreview { .. } => "loadPreview",
         Job::FilesFolder { .. } | Job::Upload { .. } | Job::Invite { .. } => "sendFile",
         Job::Search { .. } => "search",
         Job::Chat => "chat",

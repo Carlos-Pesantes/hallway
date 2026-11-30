@@ -1620,3 +1620,64 @@ fn channel_header_shows_real_member_count_from_graph_members() {
     let d = r.view().channel_details.expect("channel details");
     assert_eq!(d.members.len(), 3);
 }
+
+#[test]
+fn markdown_file_attachment_fetches_content_and_opens_formatted_preview() {
+    let md_url = "https://contoso.sharepoint.com/sites/studio/Shared%20Documents/RUNBOOK.md";
+    let msgs = json!({"value": [{
+        "id": "m-md",
+        "createdDateTime": "2026-10-01T10:00:00Z",
+        "from": {"user": {"id": "u-rosa", "displayName": "Rosa Diaz"}},
+        "body": {"contentType": "html", "content": "<p>Updated the runbook</p>"},
+        "attachments": [{
+            "id": "att-md",
+            "contentType": "reference",
+            "contentUrl": md_url,
+            "name": "RUNBOOK.md"
+        }]
+    }]});
+    let item = json!({
+        "name": "RUNBOOK.md",
+        "size": 96,
+        "file": {"mimeType": "text/markdown"},
+        "lastModifiedBy": {"user": {"displayName": "Rosa Diaz"}}
+    });
+    let md_body = "# Kiln Runbook\n\nCheck **cone 6** before opening.\n";
+    let transport = tenant()
+        .once(Method::Get, "/teams/t-1/channels/ch-gen/messages", Ok(Response::new(200, msgs.to_string())))
+        .on(Method::Get, "/driveItem?$select=name,size,file", 200, &item.to_string())
+        .once(
+            Method::Get,
+            "/driveItem/content",
+            Ok(Response::new(302, "").with_header("Location", "https://contoso.sharepoint.com/download/runbook.md")),
+        )
+        .on(Method::Get, "https://contoso.sharepoint.com/download/runbook.md", 200, md_body);
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+
+    let v = r.view();
+    let msg = v
+        .timeline
+        .expect("timeline")
+        .rows
+        .into_iter()
+        .find_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) if m.id.as_str() == "m-md" => Some(*m),
+            _ => None,
+        })
+        .expect("markdown message");
+    assert_eq!(msg.documents.len(), 1, "attached .md file resolves formatted Markdown preview");
+    assert_eq!(msg.documents[0].title, "RUNBOOK.md");
+    assert!(msg.documents[0].markdown.contains("# Kiln Runbook"));
+
+    r.run("document.open", json!({"url": md_url, "title": "RUNBOOK.md"}));
+    let v = r.view();
+    assert_eq!(v.focus, hallway_engine::Focus::Document);
+    let doc = v.document.expect("document viewer open");
+    assert_eq!(doc.title, "RUNBOOK.md");
+    assert_eq!(doc.markdown.as_deref(), Some("# Kiln Runbook\n\nCheck **cone 6** before opening."));
+
+    r.run("document.close", json!({}));
+    assert!(r.view().document.is_none());
+}

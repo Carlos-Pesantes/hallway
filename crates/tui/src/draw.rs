@@ -101,6 +101,9 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     if let Some(d) = &view.channel_details {
         dialogs.push(channel_details_overlay(f, area, d, t, pics));
     }
+    if let Some(doc) = &view.document {
+        dialogs.push(document_overlay(f, area, doc, t, pics));
+    }
     if let Some(p) = &view.picker {
         dialogs.push(emoji_picker(f, area, p, view.status_editor.is_some(), t, pics));
     }
@@ -436,6 +439,116 @@ fn pinned_overlay(f: &mut Frame, area: Rect, p: &hallway_engine::PinnedView, t: 
     rect
 }
 
+fn document_overlay(f: &mut Frame, area: Rect, doc: &hallway_engine::DocumentView, t: &Tokens, pics: &Pictures) -> Rect {
+    let w = area.width.saturating_sub(4).min(88);
+    let h = area.height.saturating_sub(4).min(28);
+    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    pics.mouse.cover(rect);
+    let block = frame_block(&doc.title, true, t);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let iw = usize::from(inner.width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if let Some(sub) = &doc.subtitle {
+        lines.push(Line::styled(truncate(sub, iw), t.dim()));
+        lines.push(Line::raw(""));
+    }
+    if doc.loading {
+        lines.push(Line::styled("Loading Markdown preview…", t.dim()));
+    } else if let Some(md) = doc.markdown.as_deref() {
+        for b in hallway_engine::markdown::parse(md) {
+            render_md_block_tui(&b, iw, 0, t, &mut lines);
+            if lines.len() >= usize::from(inner.height) {
+                break;
+            }
+        }
+    } else if let Some(err) = &doc.error {
+        lines.push(Line::styled(truncate(err, iw), t.dim()));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    rect
+}
+
+fn render_md_block_tui(block: &hallway_engine::markdown::Block, iw: usize, indent: usize, t: &Tokens, lines: &mut Vec<Line<'static>>) {
+    use hallway_engine::markdown::Block;
+    let pad = " ".repeat(indent);
+    match block {
+        Block::Heading { spans, .. } => {
+            let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+            lines.push(Line::styled(truncate(&format!("{pad}{text}"), iw), t.bold()));
+            lines.push(Line::raw(""));
+        }
+        Block::Paragraph(spans) => {
+            lines.push(render_md_spans_tui(&pad, spans, t));
+            lines.push(Line::raw(""));
+        }
+        Block::CodeBlock { code, .. } => {
+            for l in code.lines().take(12) {
+                lines.push(Line::styled(truncate(&format!("{pad}  {l}"), iw), t.dim()));
+            }
+            lines.push(Line::raw(""));
+        }
+        Block::BlockQuote(children) => {
+            for c in children {
+                render_md_block_tui(c, iw, indent + 2, t, lines);
+            }
+        }
+        Block::List { ordered, start, items } => {
+            for (i, item) in items.iter().enumerate() {
+                let bullet = match item.checked {
+                    Some(true) => "[x] ".to_string(),
+                    Some(false) => "[ ] ".to_string(),
+                    None if *ordered => format!("{}. ", start.saturating_add(u32::try_from(i).unwrap_or(0))),
+                    None => "• ".to_string(),
+                };
+                lines.push(render_md_spans_tui(&format!("{pad}{bullet}"), &item.spans, t));
+                for c in &item.children {
+                    render_md_block_tui(c, iw, indent + 2, t, lines);
+                }
+            }
+            lines.push(Line::raw(""));
+        }
+        Block::Table { headers, rows } => {
+            let head: Vec<String> = headers.iter().map(|c| c.iter().map(|s| s.text.as_str()).collect()).collect();
+            lines.push(Line::styled(truncate(&format!("{pad}{}", head.join(" | ")), iw), t.bold()));
+            for row in rows.iter().take(8) {
+                let cols: Vec<String> = row.iter().map(|c| c.iter().map(|s| s.text.as_str()).collect()).collect();
+                lines.push(Line::raw(truncate(&format!("{pad}{}", cols.join(" | ")), iw)));
+            }
+            lines.push(Line::raw(""));
+        }
+        Block::Rule => lines.push(Line::styled("─".repeat(iw.min(40)), t.dim())),
+    }
+}
+
+fn render_md_spans_tui(prefix: &str, spans: &[hallway_engine::markdown::Span], t: &Tokens) -> Line<'static> {
+    let mut out = Vec::new();
+    if !prefix.is_empty() {
+        out.push(Span::styled(prefix.to_string(), t.dim()));
+    }
+    for s in spans {
+        let mut st = Style::new();
+        if s.bold {
+            st = st.add_modifier(Modifier::BOLD);
+        }
+        if s.italic {
+            st = st.add_modifier(Modifier::ITALIC);
+        }
+        if s.strike {
+            st = st.add_modifier(Modifier::CROSSED_OUT);
+        }
+        if s.code {
+            st = t.dim();
+        }
+        if s.link.is_some() {
+            st = st.fg(t.accent).add_modifier(Modifier::UNDERLINED);
+        }
+        out.push(Span::styled(s.text.clone(), st));
+    }
+    Line::from(out)
+}
+
 fn channel_details_overlay(f: &mut Frame, area: Rect, d: &hallway_engine::ChannelDetailsView, t: &Tokens, pics: &Pictures) -> Rect {
     let w = area.width.saturating_sub(4).min(72);
     let h = area.height.saturating_sub(4).min(22);
@@ -609,6 +722,7 @@ fn hint_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens) {
     let hints: &[(&str, &str)] = match view.focus {
         Focus::QuickSwitcher => &[("type", "filter"), ("↑↓", "choose"), ("Enter", "open"), ("Esc", "close")],
         Focus::Viewer => &[("Esc", "close"), ("O", "open the file where it's kept")],
+        Focus::Document => &[("Esc", "close"), ("O", "open file in browser")],
         Focus::Picker if view.status_editor.is_some() => {
             &[("type", "find"), ("←↑↓→", "choose"), ("Enter", "pick emoji"), ("Ctrl+T", "skin tone"), ("Esc", "back")]
         }

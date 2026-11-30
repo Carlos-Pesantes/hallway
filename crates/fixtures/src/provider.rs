@@ -524,6 +524,7 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
                     site: Some("Teams message".into()),
                     image: None,
                     size: None,
+                    markdown: None,
                 },
             };
         }
@@ -533,26 +534,34 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
     if host.ends_with(".sharepoint.com") || host.ends_with(".sharepoint.us") || host == "1drv.ms" || host == "onedrive.live.com" {
         let name = url.split(['?', '#']).next().and_then(|p| p.rsplit('/').find(|s| !s.is_empty())).unwrap_or("document.pdf").to_string();
         let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        let is_md = hallway_model::is_markdown_name(&name);
         let kind = match ext.as_str() {
             "pdf" => Some("PDF"),
             "doc" | "docx" => Some("Word"),
             "ppt" | "pptx" => Some("PowerPoint"),
             "xls" | "xlsx" => Some("Excel"),
             "loop" => Some("Loop"),
+            "md" | "markdown" | "mdown" | "mkd" => Some("Markdown"),
             _ => None,
         };
-        let size = 430_080u64;
+        let size = if is_md { 1_840u64 } else { 430_080u64 };
         let subtitle = match kind {
             Some(k) => format!("{k} · {} · Updated by Ada", hallway_model::format_bytes(size)),
             None => format!("{} · Updated by Ada", hallway_model::format_bytes(size)),
         };
-        let image = kind.map(|_| hallway_model::ImageRef {
+        let image = (!is_md).then_some(()).and(kind).map(|_| hallway_model::ImageRef {
             id: hallway_model::ImageId::new(format!("fixture-image/preview/{name}")),
             alt: Some(name.clone()),
             width: Some(306),
             height: Some(396),
             link: Some(url.to_string()),
             preview: true,
+        });
+        let markdown = is_md.then(|| {
+            format!(
+                "# {}\n\nA **formatted** preview for `{name}` with _inline_ styles and [a link](https://example.com/docs).\n\n## Checklist\n\n- [x] Verify **Graph** content fetch\n- [ ] Review `deployment.yaml`\n\n> Keep release notes concise.\n\n```toml\n[release]\nchannel = \"stable\"\n```\n",
+                name.trim_end_matches(".md").replace(['-', '_'], " ")
+            )
         });
         return ProviderEvent::LinkPreview {
             preview: hallway_model::LinkPreview {
@@ -562,6 +571,7 @@ fn fixture_preview(scenario: &Scenario, url: &str) -> ProviderEvent {
                 site: Some(if host.contains("-my.sharepoint.") || host == "1drv.ms" { "OneDrive".into() } else { "SharePoint".into() }),
                 image,
                 size: Some(size),
+                markdown,
             },
         };
     }

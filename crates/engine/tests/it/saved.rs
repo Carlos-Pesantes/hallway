@@ -224,6 +224,7 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
                 preview: true,
             }),
             size: Some(120 * 1024),
+            markdown: None,
         },
     });
     session.settle(&mut provider);

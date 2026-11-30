@@ -14,6 +14,7 @@ mod commands;
 mod data;
 mod emoji;
 pub mod images;
+pub mod markdown;
 mod mentions;
 pub use hallway_model::markup;
 pub mod appearance;
@@ -44,10 +45,10 @@ pub use status::{StatusExpiry, StatusPreset};
 pub use ui::{BrowseKind, Focus, ReaderKind};
 pub use view::{
     Avatar, BrowserRow, BrowserView, ChannelDetailsView, ChannelMemberRow, ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView,
-    EmojiSuggestion, ImageState, ImageView, LinkPreviewView, MentionSuggestion, MessageAction, MessageRow, PickedPerson, PickerItem, PickerView,
-    PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup, SearchResult, SearchView, SectionAction,
-    SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow,
-    SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
+    DocumentPreviewView, DocumentView, EmojiSuggestion, ImageState, ImageView, LinkPreviewView, MentionSuggestion, MessageAction, MessageRow,
+    PickedPerson, PickerItem, PickerView, PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup,
+    SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StatusEditorView, StatusExpiryChoice,
+    StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
 };
 
 use data::Data;

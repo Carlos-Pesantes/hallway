@@ -190,6 +190,7 @@ pub(crate) fn open_in(state: &mut crate::State, conv: ConversationId) {
         state.ui.picker = None;
         state.ui.pinned = None;
         state.ui.channel_details = None;
+        state.ui.document = None;
     }
     state.ui.profile = None;
     state.ui.selected = Some(conv.clone());
@@ -224,7 +225,10 @@ pub(crate) fn open_in(state: &mut crate::State, conv: ConversationId) {
 
 impl crate::State {
     fn focus_is_overlay(&self) -> bool {
-        matches!(self.ui.focus, Focus::QuickSwitcher | Focus::Browser | Focus::Picker | Focus::Profile | Focus::Pinned | Focus::ChannelDetails)
+        matches!(
+            self.ui.focus,
+            Focus::QuickSwitcher | Focus::Browser | Focus::Picker | Focus::Profile | Focus::Pinned | Focus::ChannelDetails | Focus::Document
+        )
     }
 }
 
@@ -2066,6 +2070,51 @@ fn show_picture(s: &mut Session, image: hallway_model::ImageRef) {
     };
     ui.viewer = Some((image, back));
     ui.focus = Focus::Viewer;
+}
+
+fn document_open_check(s: &Session) -> Result<(), String> {
+    if s.state().ui.document.is_some() { Ok(()) } else { Err("no document preview is open".into()) }
+}
+
+fn document_params() -> Value {
+    json!({
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+            "url": {"type": "string"},
+            "title": {"type": "string"}
+        }
+    })
+}
+
+fn run_document_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let url = str_param(p, "url")?;
+    if !url.starts_with("https://") {
+        return Err(CommandError("document preview requires an https:// URL".into()));
+    }
+    let fallback = opt_str(p, "title")?.filter(|t| !t.trim().is_empty()).unwrap_or("Document").to_string();
+    let state = s.state_mut();
+    let back = match &state.ui.document {
+        Some((_, _, back)) => *back,
+        None => state.ui.focus,
+    };
+    state.ui.document = Some((url.to_string(), fallback, back));
+    state.ui.focus = Focus::Document;
+    if state.data.has(Capability::Images) && !state.data.previews.contains_key(url) {
+        state.data.previews.insert(url.to_string(), crate::data::PreviewState::Loading);
+        state.queue.push_back(ProviderRequest::LoadPreview { url: url.to_string() });
+    }
+    Ok(json!({"url": url}))
+}
+
+fn run_document_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    if let Some((_, _, back)) = ui.document.take()
+        && ui.focus == Focus::Document
+    {
+        ui.focus = back;
+    }
+    Ok(Value::Null)
 }
 
 fn run_image_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
@@ -4050,6 +4099,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         none,
         run_channel_details_close,
         channel_details_open
+    ),
+    cmd!(
+        "document.open",
+        "Preview document",
+        "Open a formatted Markdown file preview in the viewer.",
+        Edits,
+        None,
+        true,
+        document_params,
+        run_document_open,
+        always
+    ),
+    cmd!(
+        "document.close",
+        "Close document",
+        "Close the formatted Markdown document viewer.",
+        Edits,
+        None,
+        true,
+        none,
+        run_document_close,
+        document_open_check
     ),
     cmd!(
         "call.start",

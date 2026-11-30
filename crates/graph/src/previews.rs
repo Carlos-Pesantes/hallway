@@ -6,16 +6,67 @@ use hallway_model::{ImageRef, LinkPreview, format_bytes};
 
 use crate::{body, wire};
 
+/// Most bytes fetched for a Markdown file preview (256 KiB).
+const MAX_MARKDOWN_BYTES: u64 = 256 << 10;
+/// Most characters kept from a fetched Markdown file preview.
+const MAX_MARKDOWN_CHARS: usize = 32_768;
+
 /// Graph path for a OneDrive/SharePoint link's metadata and thumbnail dimensions, or `None` for
 /// any other URL.
 pub(crate) fn share_item_path(url: &str) -> Option<String> {
+    let encoded = encode_share_url(url)?;
+    Some(format!("/shares/u!{encoded}/driveItem?$select=name,size,file,folder,webUrl,lastModifiedBy&$expand=thumbnails"))
+}
+
+/// Graph path for downloading a shared OneDrive/SharePoint file's raw content.
+pub(crate) fn share_content_path(url: &str) -> Option<String> {
+    let encoded = encode_share_url(url)?;
+    Some(format!("/shares/u!{encoded}/driveItem/content"))
+}
+
+fn encode_share_url(url: &str) -> Option<String> {
     use base64::Engine as _;
     let clean = url.split('#').next().unwrap_or(url);
     if !body::is_share_url(clean) || clean.len() > 1500 {
         return None;
     }
-    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(clean);
-    Some(format!("/shares/u!{encoded}/driveItem?$select=name,size,file,folder,webUrl,lastModifiedBy&$expand=thumbnails"))
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(clean))
+}
+
+/// Whether `item` is a reasonably sized Markdown file whose content should be fetched for a
+/// formatted preview.
+pub(crate) fn is_markdown_item(url: &str, item: &wire::DriveItem) -> bool {
+    if item.folder.is_some() || item.size.is_some_and(|s| s > MAX_MARKDOWN_BYTES) {
+        return false;
+    }
+    if item.name.as_deref().is_some_and(hallway_model::is_markdown_name) || hallway_model::is_markdown_name(url) {
+        return true;
+    }
+    item.file
+        .as_ref()
+        .and_then(|f| f.mime_type.as_deref())
+        .is_some_and(|m| m.eq_ignore_ascii_case("text/markdown") || m.eq_ignore_ascii_case("text/x-markdown"))
+}
+
+/// Decode raw UTF-8 Markdown bytes into clean normalized text, rejecting binary content and
+/// bounding length.
+pub(crate) fn decode_markdown(bytes: &[u8]) -> Option<String> {
+    let limit = usize::try_from(MAX_MARKDOWN_BYTES).unwrap_or(usize::MAX);
+    if bytes.is_empty() || bytes.len() > limit || bytes.contains(&0) {
+        return None;
+    }
+    let raw = std::str::from_utf8(bytes).ok()?;
+    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = trimmed.trim_end();
+    if trimmed.trim().is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() > MAX_MARKDOWN_CHARS {
+        let cut: String = trimmed.chars().take(MAX_MARKDOWN_CHARS).collect();
+        Some(format!("{}\n\n…", cut.trim_end()))
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Where a `https://teams.microsoft.com/l/message/...` link points in Graph.
@@ -134,6 +185,7 @@ pub(crate) fn from_drive_item(url: &str, item: &wire::DriveItem) -> LinkPreview 
         site,
         image,
         size: item.size.filter(|&s| s > 0 && item.folder.is_none()),
+        markdown: None,
     }
 }
 
@@ -166,7 +218,7 @@ pub(crate) fn from_message(url: &str, m: &wire::ChatMessage) -> Option<LinkPrevi
         Some(subject) => format!("{author}: {subject}"),
         None => author.to_string(),
     };
-    Some(LinkPreview { url: url.to_string(), title, subtitle: snippet, site: Some("Teams message".into()), image: None, size: None })
+    Some(LinkPreview { url: url.to_string(), title, subtitle: snippet, site: Some("Teams message".into()), image: None, size: None, markdown: None })
 }
 
 fn share_site(url: &str) -> &'static str {
@@ -182,10 +234,12 @@ fn file_kind(name: &str, mime: Option<&str>) -> Option<&'static str> {
         "ppt" | "pptx" | "odp" => Some("PowerPoint"),
         "xls" | "xlsx" | "ods" | "csv" => Some("Excel"),
         "loop" | "fluid" => Some("Loop"),
+        "md" | "markdown" | "mdown" | "mkd" => Some("Markdown"),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" => Some("Image"),
         "mp4" | "mov" | "webm" => Some("Video"),
         _ => match mime.unwrap_or_default() {
             "application/pdf" => Some("PDF"),
+            "text/markdown" | "text/x-markdown" => Some("Markdown"),
             m if m.contains("wordprocessingml") => Some("Word"),
             m if m.contains("presentationml") => Some("PowerPoint"),
             m if m.contains("spreadsheetml") => Some("Excel"),
