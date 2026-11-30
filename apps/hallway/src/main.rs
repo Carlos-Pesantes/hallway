@@ -182,7 +182,11 @@ fn run(args: Args) -> Result<(), String> {
     app.macos_titlebar = cfg!(target_os = "macos");
     // The desktop's notifications, or why there are none (macOS and Windows need the installed app).
     app.set_notifier(hallway_notify::native());
-    let viewport = egui::ViewportBuilder::default().with_title("Hallway").with_inner_size([1280.0, 800.0]).with_min_inner_size([480.0, 360.0]);
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Hallway")
+        .with_icon(hallway_ui_egui::app_icon())
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([480.0, 360.0]);
     #[cfg(target_os = "macos")]
     let viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false);
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, ..Default::default() };

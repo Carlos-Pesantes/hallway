@@ -2866,7 +2866,10 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
     let me_status = me_person.and_then(|p| active_status(p, now, &ctx.local));
     let me_badge = me_person.and_then(|p| status_badge(p, now, &ctx.local));
     View {
-        workspace: data.provider.as_ref().map_or_else(|| "Connecting…".to_string(), |p| p.name.clone()),
+        workspace: data
+            .provider
+            .as_ref()
+            .map_or_else(|| "Hallway".to_string(), |p| if p.id == "graph" { "Hallway".to_string() } else { p.name.clone() }),
         me: data.me.as_ref().map(|m| data.person_name(m)),
         my_presence: me_person.map(|p| presence_word(p.presence).to_string()),
         my_presence_kind: me_person.map(|p| p.presence),

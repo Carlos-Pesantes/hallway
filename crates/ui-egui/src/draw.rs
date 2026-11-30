@@ -1201,8 +1201,12 @@ fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     let sidebar_w = ui.available_width();
     ui.horizontal(|ui| {
         ui.set_max_width(sidebar_w);
-        ui.label(RichText::new(&view.workspace).strong().size(16.0).color(theme.text));
+        ui.spacing_mut().item_spacing.x = 7.0;
+        crate::brand::paint_brand_icon(ui, 22.0);
+        let h = ui.label(RichText::new("Hallway").strong().size(16.0).color(theme.text));
+        h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Hallway"));
     });
+    ui.add_space(2.0);
     if let Some(me) = &view.me {
         let presence_text = match (&view.my_presence, &view.my_activity) {
             (Some(p), Some(a)) => Some(format!("{p} · {a}")),
@@ -1311,14 +1315,6 @@ fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
             ui.add_space(8.0);
             let r = ui.label(RichText::new(status).size(SMALL).italics().color(theme.muted));
             r.widget_info(|| WidgetInfo::labeled(Role::Status, true, status));
-        }
-        if !view.unavailable.is_empty() {
-            ui.add_space(12.0);
-            let names: Vec<&str> = view.unavailable.iter().map(|u| u.feature.as_str()).collect();
-            let reasons: Vec<String> = view.unavailable.iter().map(|u| format!("{}: {}", u.feature, u.reason)).collect();
-            let r =
-                ui.add(egui::Label::new(RichText::new(format!("Not available here: {}", names.join(", "))).size(SMALL).color(theme.muted)).wrap());
-            r.on_hover_text(reasons.join("\n"));
         }
     });
 }

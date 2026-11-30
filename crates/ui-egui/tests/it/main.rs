@@ -724,3 +724,20 @@ fn dm_status_icon_stays_steady_on_hover_and_header_uses_icon_not_glyph() {
     assert!(icon_rect.left() >= heading_rect.right() - 2.0, "status icon sits right of the header name");
     assert!(icon_rect.width() <= 20.0, "header status badge is a compact icon, not raw text: width={}", icon_rect.width());
 }
+
+#[test]
+fn sidebar_header_shows_hallway_icon_left_of_title_and_never_microsoft_graph() {
+    let h = harness("busy-org", (1280.0, 800.0));
+    let icon_rect = h.get_by(|n| n.role() == Role::Image && n.label().as_deref() == Some("Hallway icon")).rect();
+    let title_rect = h.get_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Hallway")).rect();
+    assert!((icon_rect.center().y - title_rect.center().y).abs() < 4.0, "brand icon aligns with Hallway title");
+    assert!(icon_rect.right() <= title_rect.left() + 1.0, "brand icon sits to the left of Hallway title");
+    assert!(
+        h.query_by(|n| n.label().as_deref() == Some("Microsoft Graph") || n.value().as_deref() == Some("Microsoft Graph")).is_none(),
+        "sidebar must not show 'Microsoft Graph'"
+    );
+    assert!(
+        h.query_by(|n| n.value().is_some_and(|v| v.starts_with("Not available here"))).is_none(),
+        "sidebar must not show limitation caveats at the bottom"
+    );
+}

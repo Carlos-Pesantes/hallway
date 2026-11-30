@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod brand;
 mod draw;
 pub mod fonts;
 mod keys;
@@ -21,6 +22,7 @@ use hallway_automation::{Host, dispatch};
 use hallway_engine::Focus;
 use serde_json::{Value, json};
 
+pub use brand::app_icon;
 pub use draw::{Actions, draw};
 pub use keys::key_of;
 pub use theme::{Theme, contrast};
