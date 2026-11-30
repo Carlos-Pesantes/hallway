@@ -1266,9 +1266,16 @@ pub(crate) fn shown_in_sidebar(state: &State, c: &Conversation, current: &HashSe
 }
 
 /// A meeting chat the Meetings section shows by itself: active in the last two weeks, or one
-/// that mentions the person and is unread.
+/// that mentions the person and is unread — unless removed since its last message.
 fn current_meeting(state: &State, c: &Conversation) -> bool {
-    c.meeting && (chat_activity(state, &c.id).is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.unread(c).1 > 0)
+    if !c.meeting {
+        return false;
+    }
+    let activity = chat_activity(state, &c.id);
+    if state.ui.hidden.get(&c.id).is_some_and(|at| activity.is_none_or(|a| a <= *at)) {
+        return false;
+    }
+    activity.is_some_and(|a| state.now - a < Duration::days(MEETING_DAYS)) || state.data.unread(c).1 > 0
 }
 
 /// `shown_in_sidebar` for one conversation.

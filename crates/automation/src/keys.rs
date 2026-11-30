@@ -140,7 +140,7 @@ const CATALOG: &[Entry] = &[
     ("reader.close", None, "Close the reader", Some("Reader"), &["Escape"]),
     ("reader.markAllRead", None, "Mark all read", Some("Reader"), &["Shift+Escape"]),
     ("reader.go", None, "Go to it", Some("Reader"), &["Enter", "O"]),
-    ("sidebar.remove", None, "Remove from sidebar", Some("Sidebar"), &["Delete"]),
+    ("sidebar.remove", None, "Remove from sidebar", Some("Sidebar"), &["Delete", "Backspace"]),
     ("nav.next", None, "Next conversation", None, &["Alt+Down", "Sidebar: Down"]),
     ("nav.prev", None, "Previous conversation", None, &["Alt+Up", "Sidebar: Up"]),
     ("nav.nextUnread", None, "Next unread conversation", None, &["Alt+Shift+Down"]),

@@ -1038,16 +1038,20 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         let mut text = RichText::new(&row.label).size(BODY);
         text = if unread { strong(ui, text).color(theme.text) } else { text.color(theme.muted) };
         let row_w = ui.available_width();
-        let r = ui
+        let row_id = ui.make_persistent_id(("sidebar-row", s.id.as_str(), row.conversation.as_str()));
+        let was_hovered: bool = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(false);
+        let has_badge = row.mentions > 0 || unread;
+        let show_remove = was_hovered && !has_badge;
+        let (r, row_rect, remove_hovered) = ui
             .horizontal(|ui| {
                 // The line as tall as the row from the start, so the mark is centred on the
                 // row's text and not on a shorter line; and close to the name it marks.
                 ui.set_min_height(height);
                 ui.set_max_width(row_w);
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let trailing = if row.mentions > 0 || unread {
+                let trailing = if has_badge {
                     40.0
-                } else if row.has_draft {
+                } else if row.has_draft || show_remove {
                     26.0
                 } else {
                     12.0
@@ -1064,16 +1068,29 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
                     let er = ui.add_sized(egui::vec2(20.0, height), egui::Label::new(RichText::new(emoji).size(BODY)).sense(Sense::hover()));
                     er.on_hover_text(tip);
                 }
-                if row.mentions > 0 {
+                let mut rm_hovered = false;
+                if show_remove {
+                    let rm = ui
+                        .add_sized(egui::vec2(20.0, height), egui::Button::new(RichText::new("x").size(SMALL).color(theme.muted)).frame(false))
+                        .on_hover_text("Remove from sidebar");
+                    rm.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove {} from sidebar", row.label)));
+                    rm_hovered = rm.hovered();
+                    if pointed(ui, &rm) {
+                        act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
+                    }
+                } else if row.mentions > 0 {
                     pill(ui, &format!("@{}", row.mentions), theme.mention, theme.mention_bg);
                 } else if unread {
                     pill(ui, &row.unread.to_string(), theme.on_accent, theme.accent);
                 } else if row.has_draft {
                     draft_mark(ui, theme);
                 }
-                b
+                let full_rect = egui::Rect::from_min_size(b.rect.left_top(), egui::vec2(row_w, height));
+                (b, full_rect, rm_hovered)
             })
             .inner;
+        let hovered_now = remove_hovered || r.hovered() || ui.rect_contains_pointer(row_rect);
+        ui.ctx().data_mut(|d| d.insert_temp(row_id, hovered_now));
         // Read as shown, then the whole name where the row shortens it.
         let mut label = row.label.clone();
         if row.full_name != row.label {
@@ -1105,6 +1122,30 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         if pointed(ui, &r) {
             act(actions, "nav.select", json!({"conversation": row.conversation}));
         }
+        r.context_menu(|ui| {
+            if ui.button("Remove from sidebar").clicked() {
+                act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
+                ui.close();
+            }
+            let star_label = if s.id == "starred" { "Unstar" } else { "Star" };
+            if ui.button(star_label).clicked() {
+                act(actions, "sidebar.star", json!({"conversation": row.conversation}));
+                ui.close();
+            }
+            let mute_label = if row.muted { "Unmute" } else { "Mute" };
+            if ui.button(mute_label).clicked() {
+                act(actions, "sidebar.mute", json!({"conversation": row.conversation}));
+                ui.close();
+            }
+            if row.unread > 0 && ui.button("Mark read").clicked() {
+                act(actions, "nav.markRead", json!({"conversation": row.conversation}));
+                ui.close();
+            }
+            if row.prefix != "#" && ui.button("Hide chat in Teams").clicked() {
+                act(actions, "chat.hide", json!({"conversation": row.conversation}));
+                ui.close();
+            }
+        });
     }
 }
 
