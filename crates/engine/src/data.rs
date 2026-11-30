@@ -999,6 +999,11 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
                 let p = keep_presence(state.data.people.get(&p.id), p.clone());
                 state.data.people.insert(p.id.clone(), p);
             }
+            if !details.members.is_empty()
+                && let Some(conv) = state.data.conversations.iter_mut().find(|c| c.id == details.conversation)
+            {
+                conv.members = details.members.iter().map(|p| p.id.clone()).collect();
+            }
             state.data.channel_details.insert(details.conversation.clone(), details);
         }
         ProviderEvent::Messages { conversation, messages, complete } => messages_loaded(state, conversation, messages, complete),

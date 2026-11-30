@@ -2590,7 +2590,17 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
     let loading = !data.loaded.contains(&conv.id) && unreadable.is_none() && rows.is_empty();
     let (title, subtitle) = match &conv.kind {
         // The header gives the whole name the sidebar may shorten: "Leadership › General".
-        ConversationKind::Channel { .. } => (format!("#{label}"), Some(format!("{} · {} members", full_name(data, conv), conv.members.len()))),
+        ConversationKind::Channel { .. } => {
+            let members = channel_member_ids(data, conv).len();
+            let sub = if members == 0 {
+                full_name(data, conv)
+            } else if members == 1 {
+                format!("{} · 1 member", full_name(data, conv))
+            } else {
+                format!("{} · {members} members", full_name(data, conv))
+            };
+            (format!("#{label}"), Some(sub))
+        }
         ConversationKind::Direct => {
             let sub = data.other_person(conv).and_then(|p| {
                 let mut parts = Vec::new();
@@ -3023,6 +3033,28 @@ fn status_editor_view(ctx: &Ctx<'_>) -> Option<StatusEditorView> {
     })
 }
 
+/// Members shown for a channel in both the timeline header and the channel details sidebar:
+/// prefers the authoritative list from `LoadChannelDetails`, then `conv.members` (from fixtures or
+/// providers that supply members up front), falling back to unique authors of loaded messages.
+fn channel_member_ids(data: &Data, conv: &Conversation) -> Vec<PersonId> {
+    if let Some(details) = data.channel_details.get(&conv.id)
+        && !details.members.is_empty()
+    {
+        return details.members.iter().map(|p| p.id.clone()).collect();
+    }
+    if !conv.members.is_empty() {
+        return conv.members.clone();
+    }
+    let mut ids = Vec::new();
+    for m in data.messages(&conv.id).iter().filter(|m| !m.deleted) {
+        if !ids.contains(&m.author) {
+            ids.push(m.author.clone());
+        }
+    }
+    ids.sort_by_key(|a| data.person_name(a).to_lowercase());
+    ids
+}
+
 fn channel_details_view(state: &State) -> Option<ChannelDetailsView> {
     let (conv_id, _) = state.ui.channel_details.as_ref()?;
     let data = &state.data;
@@ -3040,15 +3072,7 @@ fn channel_details_view(state: &State) -> Option<ChannelDetailsView> {
     });
     let description = details.and_then(|d| d.description.clone());
     let web_url = details.and_then(|d| d.web_url.clone());
-    let mut member_ids: Vec<PersonId> = details.map(|d| d.members.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
-    if member_ids.is_empty() {
-        for m in data.messages(conv_id).iter().filter(|m| !m.deleted) {
-            if !member_ids.contains(&m.author) {
-                member_ids.push(m.author.clone());
-            }
-        }
-        member_ids.sort_by_key(|a| data.person_name(a).to_lowercase());
-    }
+    let member_ids = channel_member_ids(data, conv);
     let loc = local(&state.ui);
     let members: Vec<ChannelMemberRow> = member_ids
         .into_iter()

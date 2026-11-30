@@ -1585,6 +1585,10 @@ fn channel_details_load_description_files_and_graceful_member_fallback() {
     assert_eq!(d.membership.as_deref(), Some("Standard channel"));
     assert!(d.members_note.is_some(), "reports missing ChannelMember.Read.All clearly");
     assert!(!d.members.is_empty(), "falls back to recent channel participants");
+    let tl_sub = v.timeline.as_ref().and_then(|t| t.subtitle.as_deref()).unwrap_or("");
+    assert!(!tl_sub.contains("0 members"), "channel header must never show 0 members: {tl_sub:?}");
+    let expected_count = if d.members.len() == 1 { "1 member".to_string() } else { format!("{} members", d.members.len()) };
+    assert!(tl_sub.contains(&expected_count), "channel header count matches details ({expected_count}): {tl_sub:?}");
     assert_eq!(d.files.len(), 2);
     assert!(d.files[0].folder && d.files[0].name == "Kiln logs", "folders sort first");
     assert_eq!(d.files[1].name, "Firing Schedule.pdf");
@@ -1592,4 +1596,27 @@ fn channel_details_load_description_files_and_graceful_member_fallback() {
 
     r.run("channel.detailsClose", json!({}));
     assert!(r.view().channel_details.is_none());
+}
+
+#[test]
+fn channel_header_shows_real_member_count_from_graph_members() {
+    let members = json!({"value": [
+        {"id": "m-1", "userId": "u-me", "displayName": "Avery Chen"},
+        {"id": "m-2", "userId": "u-rosa", "displayName": "Rosa Diaz"},
+        {"id": "m-3", "userId": "u-omar", "displayName": "Omar Farooq"}
+    ]});
+    let transport = tenant()
+        .on(Method::Get, "/teams/t-1/channels/ch-gen?$select=", 200, &json!({"id": "ch-gen", "displayName": "General"}).to_string())
+        .on(Method::Get, "/teams/t-1/channels/ch-gen/members?$top=50", 200, &members.to_string())
+        .on(Method::Get, "/teams/t-1/channels/ch-gen/filesFolder", 404, "{}");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+
+    let v = r.view();
+    let tl_sub = v.timeline.as_ref().and_then(|t| t.subtitle.as_deref()).unwrap_or("");
+    assert!(tl_sub.contains("3 members"), "opening a channel populates real member count in header: {tl_sub:?}");
+
+    r.run("channel.details", json!({}));
+    let d = r.view().channel_details.expect("channel details");
+    assert_eq!(d.members.len(), 3);
 }

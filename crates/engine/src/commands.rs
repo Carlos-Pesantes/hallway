@@ -207,6 +207,13 @@ pub(crate) fn open_in(state: &mut crate::State, conv: ConversationId) {
     {
         state.queue.push_back(ProviderRequest::LoadPinned { conversation: conv.clone() });
     }
+    if state.data.has(Capability::Messages)
+        && state.data.conversation(&conv).is_some_and(hallway_model::Conversation::is_channel)
+        && !state.data.channel_details.contains_key(&conv)
+        && state.data.loading_channel_details.insert(conv.clone())
+    {
+        state.queue.push_back(ProviderRequest::LoadChannelDetails { conversation: conv.clone() });
+    }
     if state.data.loaded.contains(&conv) {
         mark_read(state, &conv);
     } else {
