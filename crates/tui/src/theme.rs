@@ -15,6 +15,7 @@ pub struct Tokens {
     pub notice: Color,
     pub available: Color,
     pub selection: Style,
+    pub hover: Style,
     pub border: Color,
     pub border_focused: Color,
     /// The background and text of the whole screen; `None` keeps the terminal's.
@@ -34,6 +35,7 @@ impl Default for Tokens {
             notice: Color::Yellow,
             available: Color::Green,
             selection: Style::new().add_modifier(Modifier::REVERSED),
+            hover: Style::new().add_modifier(Modifier::UNDERLINED),
             border: Color::DarkGray,
             border_focused: Color::Cyan,
             screen: None,
@@ -67,7 +69,8 @@ impl Tokens {
     pub fn from_palette(p: &Palette) -> Self {
         let backs = [p.surface, p.sidebar];
         let selection_bg = appearance::mix(p.surface, p.accent, if p.dark { 0.3 } else { 0.2 });
-        let text = appearance::readable(p.text, &[p.surface, p.sidebar, selection_bg], 4.5);
+        let hover_bg = appearance::mix(p.surface, p.accent, if p.dark { 0.14 } else { 0.10 });
+        let text = appearance::readable(p.text, &[p.surface, p.sidebar, selection_bg, hover_bg], 4.5);
         let fg = |c: Rgb| rgb(appearance::readable(c, &backs, 4.5));
         Self {
             accent: fg(p.accent),
@@ -78,6 +81,7 @@ impl Tokens {
             notice: fg(p.mention),
             available: fg(p.success),
             selection: Style::new().bg(rgb(selection_bg)).fg(rgb(text)),
+            hover: Style::new().bg(rgb(hover_bg)).fg(rgb(text)),
             border: rgb(appearance::readable(appearance::mix(p.muted, p.surface, 0.4), &backs, 3.0)),
             border_focused: fg(p.accent),
             screen: Some(Style::new().bg(rgb(p.surface)).fg(rgb(text))),

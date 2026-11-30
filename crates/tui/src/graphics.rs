@@ -454,6 +454,128 @@ pub fn sixel(p: &Picture, pl: &Placement, cell: (u16, u16)) -> String {
     out
 }
 
+/// Emit OSC 8 native terminal hyperlinks over the cells `links` occupy in `buf`.
+///
+/// Called inside the synchronized-output frame right after `terminal.draw`, preserving each cell's
+/// colour and underline so terminals supporting OSC 8 enable native hover/open/copy while other
+/// terminals ignore the escape safely.
+pub fn write_hyperlinks(out: &mut impl std::io::Write, buf: &ratatui::buffer::Buffer, links: &[crate::mouse::Hyperlink]) {
+    use ratatui::style::{Color, Modifier};
+    use unicode_width::UnicodeWidthStr;
+    if links.is_empty() {
+        return;
+    }
+    let area = buf.area;
+    for link in links {
+        if link.y >= area.height
+            || link.width == 0
+            || !(link.url.starts_with("https://") || link.url.starts_with("http://"))
+            || link.url.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let end_x = link.x.saturating_add(link.width).min(area.width);
+        if link.x >= end_x {
+            continue;
+        }
+        let Some(first) = buf.cell((link.x, link.y)) else { continue };
+        let mut text = String::new();
+        let mut x = link.x;
+        while x < end_x {
+            let sym = buf.cell((x, link.y)).map_or(" ", ratatui::buffer::Cell::symbol);
+            let w = u16::try_from(sym.width().max(1)).unwrap_or(1);
+            text.push_str(sym);
+            x = x.saturating_add(w);
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        let mut sgr = String::from("\x1b[0");
+        if first.modifier.contains(Modifier::BOLD) {
+            sgr.push_str(";1");
+        }
+        if first.modifier.contains(Modifier::ITALIC) {
+            sgr.push_str(";3");
+        }
+        if first.modifier.contains(Modifier::UNDERLINED) {
+            sgr.push_str(";4");
+        }
+        if first.modifier.contains(Modifier::REVERSED) {
+            sgr.push_str(";7");
+        }
+        match first.fg {
+            Color::Reset => {}
+            Color::Rgb(r, g, b) => {
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";38;2;{r};{g};{b}");
+            }
+            Color::Indexed(i) => {
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";38;5;{i}");
+            }
+            c => {
+                let code = match c {
+                    Color::Black => 30,
+                    Color::Red => 31,
+                    Color::Green => 32,
+                    Color::Yellow => 33,
+                    Color::Blue => 34,
+                    Color::Magenta => 35,
+                    Color::Cyan => 36,
+                    Color::Gray => 37,
+                    Color::DarkGray => 90,
+                    Color::LightRed => 91,
+                    Color::LightGreen => 92,
+                    Color::LightYellow => 93,
+                    Color::LightBlue => 94,
+                    Color::LightMagenta => 95,
+                    Color::LightCyan => 96,
+                    Color::White => 97,
+                    _ => 39,
+                };
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";{code}");
+            }
+        }
+        match first.bg {
+            Color::Reset => {}
+            Color::Rgb(r, g, b) => {
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";48;2;{r};{g};{b}");
+            }
+            Color::Indexed(i) => {
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";48;5;{i}");
+            }
+            c => {
+                let code = match c {
+                    Color::Black => 40,
+                    Color::Red => 41,
+                    Color::Green => 42,
+                    Color::Yellow => 43,
+                    Color::Blue => 44,
+                    Color::Magenta => 45,
+                    Color::Cyan => 46,
+                    Color::Gray => 47,
+                    Color::DarkGray => 100,
+                    Color::LightRed => 101,
+                    Color::LightGreen => 102,
+                    Color::LightYellow => 103,
+                    Color::LightBlue => 104,
+                    Color::LightMagenta => 105,
+                    Color::LightCyan => 106,
+                    Color::White => 107,
+                    _ => 49,
+                };
+                use std::fmt::Write as _;
+                let _ = write!(sgr, ";{code}");
+            }
+        }
+        sgr.push('m');
+        let _ = write!(out, "\x1b[{};{}H{sgr}\x1b]8;;{}\x1b\\{text}\x1b]8;;\x1b\\\x1b[0m", link.y + 1, link.x + 1, link.url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,5 +672,29 @@ mod tests {
         assert_eq!(ImageMode::detect(env(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])), ImageMode::Blocks);
         assert_eq!(ImageMode::detect(env(&[("TERM", "xterm-kitty"), ("TMUX", "/tmp/x"), ("COLORTERM", "truecolor")])), ImageMode::Blocks);
         assert_eq!(ImageMode::detect(env(&[("TERM", "vt100")])), ImageMode::Text);
+    }
+
+    #[test]
+    fn osc8_hyperlinks_wrap_visible_cells_and_skip_control_urls() {
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 20, 2));
+        buf.set_string(
+            2,
+            1,
+            "handbook",
+            ratatui::style::Style::new().fg(ratatui::style::Color::Cyan).add_modifier(ratatui::style::Modifier::UNDERLINED),
+        );
+        let mut out = Vec::new();
+        super::write_hyperlinks(
+            &mut out,
+            &buf,
+            &[
+                crate::mouse::Hyperlink { x: 2, y: 1, width: 8, url: "https://example.com/handbook".into() },
+                crate::mouse::Hyperlink { x: 2, y: 1, width: 8, url: "https://example.com/\x1b]0;evil".into() },
+            ],
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("\x1b[2;3H"), "cursor positioned at 1-based row 2 col 3: {text:?}");
+        assert!(text.contains("\x1b]8;;https://example.com/handbook\x1b\\handbook\x1b]8;;\x1b\\"), "OSC 8 wraps link label: {text:?}");
+        assert!(!text.contains("evil"), "control chars in URL are rejected");
     }
 }

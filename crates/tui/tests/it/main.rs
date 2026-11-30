@@ -614,3 +614,59 @@ fn tui_status_modal_renders_presets_and_updates_top_bar() {
     let after = render_text(&host.session.view(), 120, 32);
     assert!(after.contains("Deep focus"), "top bar shows active status:\n{after}");
 }
+
+#[test]
+fn tui_hover_actions_jump_to_and_osc8_hyperlinks() {
+    use hallway_tui::{ImageMode, Pictures, Tokens, draw_with};
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut host = Host::fixture("new-user").unwrap();
+    host.execute("chat.send", &json!({"text": "See <https://example.com/guide|the guide>"})).unwrap();
+    let mut scroll = hallway_tui::mouse::Scroll::default();
+    let render = |host: &Host, scroll: &hallway_tui::mouse::Scroll| {
+        let view = host.session.view();
+        let get = |_: &str| None;
+        let pics = Pictures {
+            mode: ImageMode::Text,
+            get: &get,
+            cell: (8, 16),
+            placements: std::cell::RefCell::new(Vec::new()),
+            mouse: hallway_tui::mouse::Hits::new(scroll.clone()),
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        terminal.draw(|f| draw_with(f, &view, &Tokens::default(), &pics)).unwrap();
+        let text: String = (0..32)
+            .map(|y| (0..120).filter_map(|x| terminal.backend().buffer().cell((x, y)).map(|c| c.symbol())).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, pics.mouse)
+    };
+
+    let (before, hits) = render(&host, &scroll);
+    assert!(before.contains("Jump to…"), "sidebar has Jump to button:\n{before}");
+    assert!(
+        hits.hyperlinks.borrow().iter().any(|h| h.url == "https://example.com/guide"),
+        "records OSC 8 hyperlink for inline message link: {:?}",
+        hits.hyperlinks.borrow()
+    );
+
+    // Hovering an unselected message reveals its action buttons without selecting it.
+    let (msg_rect, _) = hits.message_rows.borrow().last().cloned().expect("visible message row");
+    assert!(scroll.set_hover(&hits, Some((msg_rect.x + 2, msg_rect.y))), "hover updates state");
+    let (hovered_screen, hovered_hits) = render(&host, &scroll);
+    assert!(hovered_screen.contains("Add reaction"), "hover shows message actions:\n{hovered_screen}");
+    assert!(
+        hovered_hits.hits.borrow().iter().any(|h| matches!(&h.target, hallway_tui::mouse::Target::Run { command, .. } if command == "react.pick")),
+        "hovered action button is clickable"
+    );
+
+    // Clicking "Jump to…" opens the quick switcher.
+    let jump_hit = hovered_hits
+        .hits
+        .borrow()
+        .iter()
+        .find(|h| matches!(&h.target, hallway_tui::mouse::Target::Run { command, .. } if command == "nav.quickSwitch"))
+        .expect("Jump to hit")
+        .area;
+    hallway_tui::mouse::mouse(&mut host, &hovered_hits, &mut scroll, hallway_tui::mouse::Gesture::Click, jump_hit.x, jump_hit.y).unwrap();
+    assert!(host.session.view().quick_switcher.is_some(), "clicking Jump to opens quick switcher");
+}

@@ -44,6 +44,15 @@ pub struct Hit {
     pub target: Target,
 }
 
+/// A visible hyperlink span drawn in the terminal, emitted via OSC 8 after each frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hyperlink {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub url: String,
+}
+
 /// How far each pane is scrolled. The sidebar counts lines from its top; the timeline and thread
 /// count lines up from their newest. The wheel sets them; when the selection moves (keyboard,
 /// agents) a pane brings it into view again, as the desktop does.
@@ -63,6 +72,10 @@ pub struct Scroll {
     /// Last frame's open conversation's newest message id and total rendered line count, so
     /// incoming messages keep the viewport anchored when scrolled up.
     last_timeline: Option<(String, String, usize)>,
+    /// Pointer cell position (`(x, y)`) when the mouse moved over the terminal.
+    pub hover: Option<(u16, u16)>,
+    /// Message currently under the pointer (for showing hover action buttons without selecting).
+    pub hovered_message: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +156,18 @@ impl Scroll {
         }
         self.follow = Follow { sidebar: last[0] != now[0], timeline: last[1..3] != now[1..3], thread: last[3..5] != now[3..5] };
     }
+
+    /// Update the hovered pointer cell and hovered message from the last drawn frame.
+    /// Returns `true` when the hover state visibly changed and a redraw is warranted.
+    pub fn set_hover(&mut self, drawn: &Hits, pos: Option<(u16, u16)>) -> bool {
+        let prev_region = self.hover.and_then(|(x, y)| drawn.hover_region(x, y));
+        let next_region = pos.and_then(|(x, y)| drawn.hover_region(x, y));
+        let next_msg = pos.and_then(|(x, y)| drawn.message_at(x, y));
+        let changed = prev_region != next_region || self.hovered_message != next_msg;
+        self.hover = pos;
+        self.hovered_message = next_msg;
+        changed
+    }
 }
 
 /// How far each pane can scroll, as last drawn: (where it is, the most it can go), in lines.
@@ -160,6 +185,10 @@ pub struct Hits {
     pub scroll: Scroll,
     pub hits: RefCell<Vec<Hit>>,
     pub room: RefCell<Room>,
+    /// Visible hyperlink cells recorded during drawing, for OSC 8 output.
+    pub hyperlinks: RefCell<Vec<Hyperlink>>,
+    /// Visible message bounding boxes `(rect, message_id)` for pointer hover actions.
+    pub message_rows: RefCell<Vec<(Rect, String)>>,
 }
 
 impl Hits {
@@ -169,6 +198,14 @@ impl Hits {
 
     pub(crate) fn run(&self, area: Rect, command: &str, params: Value) {
         if area.width > 0 && area.height > 0 {
+            if command == "link.open"
+                && area.height == 1
+                && let Some(url) = params.get("url").and_then(Value::as_str)
+                && (url.starts_with("https://") || url.starts_with("http://"))
+                && !url.chars().any(char::is_control)
+            {
+                self.hyperlinks.borrow_mut().push(Hyperlink { x: area.x, y: area.y, width: area.width, url: url.to_string() });
+            }
             self.hits.borrow_mut().push(Hit { area, target: Target::Run { command: command.into(), params } });
         }
     }
@@ -180,9 +217,24 @@ impl Hits {
         }
     }
 
+    /// Record a message's rendered screen rows for hover action buttons.
+    pub(crate) fn message_row(&self, area: Rect, id: String) {
+        if area.width > 0 && area.height > 0 {
+            self.message_rows.borrow_mut().push((area, id));
+        }
+    }
+
     /// What is under `area` (drawn over it) takes no clicks.
     pub(crate) fn cover(&self, area: Rect) {
         self.hits.borrow_mut().push(Hit { area, target: Target::Nothing });
+        let overlaps = |r: &Rect| {
+            r.x < area.x.saturating_add(area.width)
+                && area.x < r.x.saturating_add(r.width)
+                && r.y < area.y.saturating_add(area.height)
+                && area.y < r.y.saturating_add(r.height)
+        };
+        self.hyperlinks.borrow_mut().retain(|h| !overlaps(&Rect { x: h.x, y: h.y, width: h.width, height: 1 }));
+        self.message_rows.borrow_mut().retain(|(r, _)| !overlaps(r));
     }
 
     pub(crate) fn scrolls(&self, area: Rect, pane: Pane) {
@@ -193,6 +245,25 @@ impl Hits {
         if area.width > 0 && area.height > 0 {
             self.hits.borrow_mut().push(Hit { area, target: Target::JumpBottom });
         }
+    }
+
+    fn hover_region(&self, x: u16, y: u16) -> Option<Rect> {
+        let inside = |r: &Rect| x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height);
+        self.hits
+            .borrow()
+            .iter()
+            .rev()
+            .filter(|h| inside(&h.area))
+            .find(|h| matches!(h.target, Target::Run { .. } | Target::JumpBottom | Target::Nothing))
+            .and_then(|h| (!matches!(h.target, Target::Nothing)).then_some(h.area))
+    }
+
+    fn message_at(&self, x: u16, y: u16) -> Option<String> {
+        let inside = |r: &Rect| x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height);
+        if matches!(self.at(x, y, Gesture::Click), Some(Target::Nothing)) {
+            return None;
+        }
+        self.message_rows.borrow().iter().rev().find(|(r, _)| inside(r)).map(|(_, id)| id.clone())
     }
 
     /// What `gesture` meets at a cell: the last thing drawn there that takes it (what is drawn

@@ -393,24 +393,34 @@ fn event_loop(
                         return Ok(());
                     }
                 }
-                Event::Mouse(m) => {
-                    let gesture = match m.kind {
-                        MouseEventKind::Down(MouseButton::Left) => Some(Gesture::Click),
-                        MouseEventKind::Down(MouseButton::Right) => Some(Gesture::RightClick),
-                        MouseEventKind::ScrollUp => Some(Gesture::WheelUp),
-                        MouseEventKind::ScrollDown => Some(Gesture::WheelDown),
-                        _ => None,
-                    };
-                    if let Some(g) = gesture {
-                        if let Err(e) = mouse(host, &overlay.hits, &mut overlay.scroll, g, m.column, m.row) {
-                            let _ = host.execute("notice.show", &serde_json::json!({"text": e}));
+                Event::Mouse(m) => match m.kind {
+                    MouseEventKind::Moved => {
+                        if overlay.scroll.set_hover(&overlay.hits, Some((m.column, m.row))) {
+                            drawn = None;
                         }
-                        // Scrolling changes nothing in the session: draw it here.
-                        drawn = None;
                     }
-                }
+                    _ => {
+                        let gesture = match m.kind {
+                            MouseEventKind::Down(MouseButton::Left) => Some(Gesture::Click),
+                            MouseEventKind::Down(MouseButton::Right) => Some(Gesture::RightClick),
+                            MouseEventKind::ScrollUp => Some(Gesture::WheelUp),
+                            MouseEventKind::ScrollDown => Some(Gesture::WheelDown),
+                            _ => None,
+                        };
+                        if let Some(g) = gesture {
+                            if let Err(e) = mouse(host, &overlay.hits, &mut overlay.scroll, g, m.column, m.row) {
+                                let _ = host.execute("notice.show", &serde_json::json!({"text": e}));
+                            }
+                            // Scrolling changes nothing in the session: draw it here.
+                            drawn = None;
+                        }
+                    }
+                },
                 // The person switched to another window, or back.
                 e @ (Event::FocusGained | Event::FocusLost) => {
+                    if matches!(e, Event::FocusLost) && overlay.scroll.set_hover(&overlay.hits, None) {
+                        drawn = None;
+                    }
                     let _ = host.execute("app.window", &serde_json::json!({"focused": matches!(e, Event::FocusGained)}));
                 }
                 // Drawn again below with the new size.
@@ -518,8 +528,10 @@ fn draw_once(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, host: &
             let _ = stdout().lock().write_all(SYNC_BEGIN.as_bytes());
         }
         let drawn = terminal.draw(|f| draw_with(f, &view, tokens, &pics)).map_err(|e| e.to_string());
-        if drawn.is_ok() {
+        if let Ok(completed) = &drawn {
             overlay.show(&pics.placements.into_inner(), cell, session.revision(), &get);
+            let mut so = stdout().lock();
+            hallway_tui::write_hyperlinks(&mut so, completed.buffer, &pics.mouse.hyperlinks.borrow());
         }
         {
             use std::io::Write;
@@ -527,7 +539,7 @@ fn draw_once(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, host: &
             let _ = so.write_all(SYNC_END.as_bytes());
             let _ = so.flush();
         }
-        drawn?;
+        drawn.map(|_| ())?;
         overlay.scroll.drawn(&view, &pics.mouse.room.borrow());
         overlay.hits = pics.mouse;
     }

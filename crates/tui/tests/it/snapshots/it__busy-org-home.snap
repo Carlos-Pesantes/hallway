@@ -3,34 +3,34 @@ source: crates/tui/tests/it/main.rs
 expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
-  Unreads  10                │ #announcements
-  Threads                    │ Platform › announcements · 13 members
+  Jump to…  Ctrl+K           │ #announcements
+  Unreads  10                │ Platform › announcements · 13 members
+  Threads                    │
+                             │ ────────────────────────────────────── Yesterday ──────────────────────────────────────
+▾ Channels                   │
+  + Browse channels          │    TF  Tove Fairholm  23:05
+› # announcements            │        Thanks everyone for the API migration
+  # design                   │ ──────────────────────────────────────── Today ────────────────────────────────────────
+  # help                     │
+  # incidents                │    SO  Sami Oakhurst  03:12
+  # mobile                   │        Can someone take a look at the budget review
+  # planning                 │        ↳ 7 replies · last 03:37 · Pavel, Rosa, Tove
+  # platform                 │
+  # random                   │    TF  Tove Fairholm  04:22
+  # design:releases          │        Can someone take a look at the quarterly plan
+  # platform:releases        │        ↳ 6 replies · last 04:43 · Quinn, Pavel, Kaia
+  # reviews                  │
+  # social                   │ ▎  PJ  Pavel Juniper  07:27
+  # standup                  │ ▎      @Sam Rivera Blocked on customer escalations
                              │
-▾ Channels                   │ ────────────────────────────────────── Yesterday ──────────────────────────────────────
-  + Browse channels          │
-› # announcements            │    TF  Tove Fairholm  23:05
-  # design                   │        Thanks everyone for the API migration
-  # help                     │ ──────────────────────────────────────── Today ────────────────────────────────────────
-  # incidents                │
-  # mobile                   │    SO  Sami Oakhurst  03:12
-  # planning                 │        Can someone take a look at the budget review
-  # platform                 │        ↳ 7 replies · last 03:37 · Pavel, Rosa, Tove
-  # random                   │
-  # design:releases          │    TF  Tove Fairholm  04:22
-  # platform:releases        │        Can someone take a look at the quarterly plan
-  # reviews                  │        ↳ 6 replies · last 04:43 · Quinn, Pavel, Kaia
-  # social                   │
-  # standup                  │ ▎  PJ  Pavel Juniper  07:27
-                             │ ▎      @Sam Rivera Blocked on customer escalations
-▾ Direct messages            │
-  + All direct messages      │    RH  Rosa Hollowell  12:20
-  + Platform crew  3 people  │        Blocked on the quarterly plan
-  + Cleo, Dario, Elin       •│        [Image: Chart of build times this week]
-  A● Ada Ashgrove            │        ┃ Build 482 passed
-  D○ Dario Fairholm          │        ┃ Branch: main
-  + Elin, Femi, Greta +1    •│        ┃ Duration: 6 min
-  G◐ Greta Kestrel           │        ┃ ↗ Open build
-  J⊘ Jonah Pebblestone       │ ╭ Write ───────────────────────────────────────────────────────────────────────────────╮
-  M⊘ Mira Elderfield         │ │▏Message #announcements                                                               │
-  + Data crew  6 people     •│ ╰──────────────────────────────────────────────────────────────────────────────────────╯
+▾ Direct messages            │    RH  Rosa Hollowell  12:20
+  + All direct messages      │        Blocked on the quarterly plan
+  + Platform crew  3 people  │        [Image: Chart of build times this week]
+  + Cleo, Dario, Elin       •│        ┃ Build 482 passed
+  A● Ada Ashgrove            │        ┃ Branch: main
+  D○ Dario Fairholm          │        ┃ Duration: 6 min
+  + Elin, Femi, Greta +1    •│        ┃ ↗ Open build
+  G◐ Greta Kestrel           │ ╭ Write ───────────────────────────────────────────────────────────────────────────────╮
+  J⊘ Jonah Pebblestone       │ │▏Message #announcements                                                               │
+  M⊘ Mira Elderfield         │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
  Enter send   Alt+Enter new line   Esc mark read   Ctrl+K jump   Alt+Shift+↓ next unread   ↑ edit last

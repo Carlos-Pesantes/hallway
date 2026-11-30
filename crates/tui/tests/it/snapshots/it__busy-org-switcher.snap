@@ -1,37 +1,36 @@
 ---
 source: crates/tui/tests/it/main.rs
-assertion_line: 32
 expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
-  Unreads  10                │ #announcements
-  Threads                   ╭ Jump to… ────────────────────────────────────────────────────╮
-                            │> des▏                                                        │
-▾ Channels                  │Channels 10 · Meetings 1  Tab jumps                           │──────────────────────────
-  + Browse channels         │Channels                                                      │
-› # announcements           │ # design  Design › general                                   │
-  # design                  │ # releases  Design                                           │
-  # help                    │ # help  Design                                               │──────────────────────────
-  # incidents               │ # social  Design                                             │
-  # mobile                  │ # random  Design                                             │
-  # planning                │ # planning  Design                                           │
-  # platform                │ # incidents  Design                                          │
-  # random                  │ # standup  Design                                            │
-  # design:releases         │ # announcements  Design                                      │
-  # platform:releases       │ # reviews  Design                                            │
-  # reviews                 │Meetings                                                      │
-  # social                  │ + Design review  7 people                                    │
+  Jump to…  Ctrl+K           │ #announcements
+  Unreads  10               ╭ Jump to… ────────────────────────────────────────────────────╮
+  Threads                   │> des▏                                                        │
+                            │Channels 10 · Meetings 1  Tab jumps                           │──────────────────────────
+▾ Channels                  │Channels                                                      │
+  + Browse channels         │ # design  Design › general                                   │
+› # announcements           │ # releases  Design                                           │
+  # design                  │ # help  Design                                               │──────────────────────────
+  # help                    │ # social  Design                                             │
+  # incidents               │ # random  Design                                             │
+  # mobile                  │ # planning  Design                                           │
+  # planning                │ # incidents  Design                                          │
+  # platform                │ # standup  Design                                            │
+  # random                  │ # announcements  Design                                      │
+  # design:releases         │ # reviews  Design                                            │
+  # platform:releases       │Meetings                                                      │
+  # reviews                 │ + Design review  7 people                                    │
+  # social                  │                                                              │
   # standup                 │                                                              │
                             │                                                              │
-▾ Direct messages           │                                                              │
-  + All direct messages     ╰──────────────────────────────────────────────────────────────╯
-  + Platform crew  3 people  │        Blocked on the quarterly plan
-  + Cleo, Dario, Elin       •│        [Image: Chart of build times this week]
-  A● Ada Ashgrove            │        ┃ Build 482 passed
-  D○ Dario Fairholm          │        ┃ Branch: main
-  + Elin, Femi, Greta +1    •│        ┃ Duration: 6 min
-  G◐ Greta Kestrel           │        ┃ ↗ Open build
-  J⊘ Jonah Pebblestone       │ ╭──────────────────────────────────────────────────────────────────────────────────────╮
-  M⊘ Mira Elderfield         │ │Message #announcements                                                                │
-  + Data crew  6 people     •│ ╰──────────────────────────────────────────────────────────────────────────────────────╯
+▾ Direct messages           ╰──────────────────────────────────────────────────────────────╯
+  + All direct messages      │        Blocked on the quarterly plan
+  + Platform crew  3 people  │        [Image: Chart of build times this week]
+  + Cleo, Dario, Elin       •│        ┃ Build 482 passed
+  A● Ada Ashgrove            │        ┃ Branch: main
+  D○ Dario Fairholm          │        ┃ Duration: 6 min
+  + Elin, Femi, Greta +1    •│        ┃ ↗ Open build
+  G◐ Greta Kestrel           │ ╭──────────────────────────────────────────────────────────────────────────────────────╮
+  J⊘ Jonah Pebblestone       │ │Message #announcements                                                                │
+  M⊘ Mira Elderfield         │ ╰──────────────────────────────────────────────────────────────────────────────────────╯
  type filter   ↑↓ choose   Enter open   Esc close

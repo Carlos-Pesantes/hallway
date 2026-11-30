@@ -12,13 +12,14 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
 - ~~**A new direct message from search.**~~ Done: typing a name in the quick switcher or the
   chat history also searches the directory; someone without a chat shows under People as
   "Start a chat", which opens it (`chat.start`).
-- **A new group chat** from a few names. `chat.start` takes several people already; what's
-  missing is picking more than one in the search box. Small.
+- ~~**A new group chat**~~ Done: pick multiple people in the quick switcher (`Ctrl+Enter` or `+`,
+  `quickSwitch.pick`/`unpick`/`startChat`, or Backspace to remove a chip) and press Enter to start
+  a group chat.
 
 ## 2. Acting on a message
 
-- **Message buttons on hover in the terminal**: the terminal shows them on the selected
-  message (a click selects one); following the mouse there needs motion events. Small.
+- ~~**Message buttons on hover in the terminal**~~ Done: moving the pointer over an unselected
+  message reveals its action buttons (without selecting it) via mouse motion events.
 - ~~**Copy a link to a message.**~~ Done: `chat.copyLink` (`L` or the message's "Copy link"
   button) copies Graph's `webUrl` or a Teams channel message deep link to the clipboard
   (egui clipboard on desktop, OSC 52 in the terminal).
@@ -44,18 +45,20 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
   that jumps straight to any pinned message.
 - ~~**Full date on hover**~~ Done: hovering a message timestamp on the desktop shows the full
   date and time in the person's zone and locale (`MessageRow.full_time`).
-- **Links in the terminal through its own hyperlinks** (OSC 8), so a terminal's own link
-  handling (hover, copy address) works too; today a click on a link or `o` opens it. Small.
-- **Links read out as links** by screen readers on the desktop (today the message's text is
-  read, the link's words with it). Small.
+- ~~**Links in the terminal through its own hyperlinks**~~ Done: visible links emit OSC 8
+  hyperlinks inside synchronized frames so terminals supporting native hover/open/copy handle them
+  directly alongside click and `o`.
+- ~~**Links read out as links**~~ Done: inline links inside desktop message bodies register
+  interactive `Role::Link` controls whose accessible names match their visible labels.
 ## 5. Conversations
 
 - ~~**Hide a chat from the list**~~ Done: `chat.hide` calls Graph `POST /chats/{id}/hideForUser`
   and takes the chat out of the sidebar.
 - ~~**Mute a conversation**~~ Done: `sidebar.mute` mutes or unmutes any conversation (roamed
   with the account: no notifications, dimmed in the sidebar, excluded from unread counts).
-- **Channel details**: members, description, files. Graph: channel members, `filesFolder`.
-  Medium.
+- ~~**Channel details**~~ Done: `channel.details` (header "Details" button, right-click menu, or
+  `/details`) shows channel description, membership type, members (with graceful fallback to recent
+  participants when `ChannelMember.Read.All` isn't granted), and files from `filesFolder`.
 - **Meetings from the calendar.** The meetings history lists meeting chats, going back as far
   as the chats are listed; a meeting whose chat hasn't been listed yet (or never had a message)
   isn't there. The calendar (`/me/calendarView`, with each event's online meeting and so its
@@ -106,8 +109,10 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
 
 ## 6. The terminal and the desktop alike
 
-- **Hover highlight** on rows in the terminal (the desktop has it). Small.
-- **A "Jump to…" button** above the terminal's sidebar, as on the desktop. Small.
+- ~~**Hover highlight**~~ Done: pointer motion highlights clickable rows in the terminal sidebar
+  and messages in the timeline.
+- ~~**A "Jump to…" button**~~ Done: shown at the top of the terminal sidebar, opening the quick
+  switcher on click just like on the desktop.
 - **The desktop picture viewer and grouped search** were built alongside the terminal's and are
   checked by tests, but not yet looked at on screen. Review.
 
@@ -123,8 +128,6 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
 - **Instant updates**: the apps check on a timer until the relay (ROADMAP phase 4) exists.
 - **Unread counts for channels**: Graph keeps no read state for channels; a channel's count is
   known once opened, and its marker stays on this computer.
-- **Link previews**: fetching arbitrary pages would leave Microsoft's hosts, which the core
-  doesn't do.
 - **Old group chats by name**: chats are listed back a month (from the saved copy on, after the
   first start); an older group chat found by its name needs "look further back" in the chat
   history. People are found at once (their chat comes with `startChat`), and message search

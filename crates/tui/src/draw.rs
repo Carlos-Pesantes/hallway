@@ -768,6 +768,8 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
     // What a click on a line runs.
     let mut clicks: Vec<(usize, String, serde_json::Value)> = Vec::new();
     let has_selected = sb.sections.iter().flat_map(|s| &s.rows).any(|r| r.selected);
+    clicks.push((lines.len(), "nav.quickSwitch".into(), serde_json::json!({})));
+    lines.push(Line::styled(truncate("  Jump to…  Ctrl+K", w), t.dim()));
     for s in &sb.shortcuts {
         let mark = if s.selected { "› " } else { "  " };
         let text = if s.new > 0 { format!("{mark}{}  {}", s.label, s.new) } else { format!("{mark}{}", s.label) };
@@ -867,11 +869,27 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
     };
     pics.mouse.room.borrow_mut().sidebar = (start, most);
     pics.mouse.scrolls(inner, Pane::Sidebar);
+    let hovered_line = pics.mouse.scroll.hover.and_then(|(hx, hy)| {
+        (hx >= inner.x && hx < inner.x + inner.width && hy >= inner.y && hy < inner.y + inner.height).then(|| start + usize::from(hy - inner.y))
+    });
+    let clickable_lines: std::collections::HashSet<usize> = clicks.iter().map(|(l, _, _)| *l).collect();
     for (line, command, params) in clicks.into_iter().filter(|(line, _, _)| (start..start + h).contains(line)) {
         let y = inner.y + u16::try_from(line - start).unwrap_or(0);
         pics.mouse.run(Rect { y, height: 1, ..inner }, &command, params);
     }
-    let visible: Vec<Line> = lines.into_iter().skip(start).take(h).collect();
+    let visible: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(h)
+        .map(|(idx, line)| {
+            if hovered_line == Some(idx) && clickable_lines.contains(&idx) && !(has_selected && idx == selected_line) {
+                line.patch_style(t.hover)
+            } else {
+                line
+            }
+        })
+        .collect();
     f.render_widget(Paragraph::new(visible), inner);
     let placements = photos.into_iter().filter(|(line, _, _)| (start..start + h).contains(line)).map(|(line, id, badge)| Placement {
         id,
@@ -970,8 +988,8 @@ fn run_style(run: &hallway_engine::markup::Run, style: Style, t: &Tokens) -> Sty
 
 /// The selected message's buttons (add a reaction, reply, edit, mark unread, delete), as on the
 /// desktop: at the right of its author line where they fit, else on a line of their own.
-fn push_actions(m: &MessageRow, w: usize, t: &Tokens, out: &mut Vec<Vec<Span<'static>>>, taps: &mut Taps) {
-    if !m.selected || m.actions.is_empty() {
+fn push_actions(m: &MessageRow, hovered: bool, w: usize, t: &Tokens, out: &mut Vec<Vec<Span<'static>>>, taps: &mut Taps) {
+    if (!m.selected && !hovered) || m.actions.is_empty() {
         return;
     }
     let mut strip: Vec<Span<'static>> = Vec::new();
@@ -1321,7 +1339,8 @@ fn message_lines(m: &MessageRow, width: usize, t: &Tokens, pics: &Pictures, mark
         taps.push((out.len(), whole("thread.open", json!({"message": m.id}))));
         out.push(vec![Span::styled(truncate(&text, w), Style::new().fg(t.accent))]);
     }
-    push_actions(m, w, t, &mut out, taps);
+    let hovered = !m.selected && pics.mouse.scroll.hovered_message.as_deref() == Some(m.id.as_str());
+    push_actions(m, hovered, w, t, &mut out, taps);
     let gutter = if m.selected {
         Span::styled("▌ ", Style::new().fg(t.accent))
     } else if m.mentions_me {
@@ -1343,7 +1362,13 @@ fn message_lines(m: &MessageRow, width: usize, t: &Tokens, pics: &Pictures, mark
             };
             spans.splice(0..0, [gutter.clone(), side, Span::raw(" ")]);
             let line = Line::from(spans);
-            if m.selected { line.patch_style(t.selection) } else { line }
+            if m.selected {
+                line.patch_style(t.selection)
+            } else if hovered {
+                line.patch_style(t.hover)
+            } else {
+                line
+            }
         })
         .collect()
 }
@@ -1367,6 +1392,7 @@ struct Drawn {
     lines: Vec<Line<'static>>,
     placements: Vec<Placement>,
     taps: Vec<(u16, Tap)>,
+    messages: Vec<(u16, u16, String)>,
     room: (usize, usize),
     total: usize,
 }
@@ -1379,6 +1405,7 @@ fn rows_lines(rows: &[TimelineRow], width: usize, height: usize, t: &Tokens, pic
     let mut lines: Vec<Line> = Vec::new();
     let mut marks: Vec<Mark> = Vec::new();
     let mut taps: Vec<(usize, Vec<Tap>)> = Vec::new();
+    let mut msg_spans: Vec<(usize, usize, String)> = Vec::new();
     let mut selected: Option<(usize, usize)> = None;
     for r in rows {
         match r {
@@ -1398,6 +1425,7 @@ fn rows_lines(rows: &[TimelineRow], width: usize, height: usize, t: &Tokens, pic
                     taps.push((start + i, line_taps.unwrap_or_else(|| whole("timeline.select", json!({"message": m.id})))));
                 }
                 lines.extend(message);
+                msg_spans.push((start, lines.len(), m.id.to_string()));
                 marks.extend(own.into_iter().map(|(l, id, c, r, x)| (start + l, id, c, r, x)));
                 if m.selected {
                     selected = Some((start, lines.len()));
@@ -1439,9 +1467,17 @@ fn rows_lines(rows: &[TimelineRow], width: usize, height: usize, t: &Tokens, pic
             line_taps.into_iter().map(move |tap| (y, tap))
         })
         .collect();
+    let messages = msg_spans
+        .into_iter()
+        .filter_map(|(s, e, id)| {
+            let first = s.max(start);
+            let last = e.min(end);
+            (first < last).then(|| (u16::try_from(first - start).unwrap_or(0), u16::try_from(last - first).unwrap_or(0), id))
+        })
+        .collect();
     let total = lines.len();
     let up = total - end;
-    Drawn { lines: lines.into_iter().skip(start).take(end - start).collect(), placements, taps, room: (up, most), total }
+    Drawn { lines: lines.into_iter().skip(start).take(end - start).collect(), placements, taps, messages, room: (up, most), total }
 }
 
 /// Placements relative to `area`, recorded on screen.
@@ -1790,6 +1826,9 @@ fn show_drawn(f: &mut Frame, pics: &Pictures, area: Rect, drawn: Drawn, pane: Pa
     f.render_widget(Paragraph::new(drawn.lines), area);
     place(pics, area, drawn.placements);
     pics.mouse.scrolls(area, pane);
+    for (y, h, id) in drawn.messages {
+        pics.mouse.message_row(Rect { x: area.x, y: area.y + y, width: area.width, height: h }, id);
+    }
     for (y, (from, to, command, params, right)) in drawn.taps {
         let x = area.x.saturating_add(from).min(area.x + area.width);
         let width = to.min(area.width).saturating_sub(from.min(area.width));

@@ -13,7 +13,7 @@ mod theme;
 mod wrap;
 
 pub use draw::{draw, draw_with};
-pub use graphics::{ImageMode, Pictures, Placement};
+pub use graphics::{ImageMode, Pictures, Placement, write_hyperlinks};
 pub use hallway_automation::keys::{Input, input, parse_key, press};
 pub use host::answer;
 pub use keys::key_of;
