@@ -112,6 +112,8 @@ enum Job {
     Me,
     Org,
     Teams,
+    /// Teams the person is associated with via shared channels (best-effort alongside `Teams`).
+    AssociatedTeams,
     /// Profile photos, together in one `$batch` call.
     Photos {
         ids: Vec<ImageId>,
@@ -128,10 +130,12 @@ enum Job {
         list: ChatList,
     },
     /// Listing (`listConversations`): a team's channels, the chat lists' later pages. `round`
-    /// tells answers to an older listing apart.
+    /// tells answers to an older listing apart. `all` asks `/allChannels` (standard, private and
+    /// incoming shared channels) and falls back to `/channels` if refused.
     Channels {
         team: TeamId,
         round: u64,
+        all: bool,
     },
     MoreChats {
         list: ChatList,
@@ -281,7 +285,7 @@ impl Job {
     }
 
     fn snapshot_part(&self) -> bool {
-        matches!(self, Job::Me | Job::Org | Job::Teams | Job::Chats { .. })
+        matches!(self, Job::Me | Job::Org | Job::Teams | Job::AssociatedTeams | Job::Chats { .. })
     }
 }
 
@@ -611,6 +615,16 @@ impl GraphProvider {
                     self.fail(call, error);
                 }
             },
+            // Graph wouldn't give allChannels (standard, private and incoming shared channels):
+            // fall back to /channels for this team.
+            400 | 404 | 501 if matches!(call.job, Job::Channels { all: true, .. }) => {
+                if let Job::Channels { team, round, .. } = call.job
+                    && round == self.listing.round
+                {
+                    let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
+                    self.start(Job::Channels { team, round, all: false }, Request::get(url));
+                }
+            }
             // No settings kept yet: start from this device's.
             404 if matches!(call.job, Job::LoadSettings) => self.out.push(ProviderEvent::Settings { settings: None }),
             s if (200..300).contains(&s) => self.complete(call.job, &response),
@@ -677,6 +691,11 @@ impl GraphProvider {
                     self.pump_listing();
                 }
             }
+            // Associated teams (via shared channels) are best-effort: never fail the snapshot if
+            // a tenant restricts or lacks the endpoint.
+            Job::AssociatedTeams => {
+                self.part_done();
+            }
             _ if part => {
                 self.with_build(|b| {
                     b.failed.get_or_insert(error);
@@ -740,12 +759,14 @@ impl GraphProvider {
             _ => None,
         };
         let reread = matches!(job, Job::Reread { .. });
+        let associated_teams = matches!(job, Job::AssociatedTeams);
         let result = match job {
             Job::Refresh => Ok(()),
             Job::Me => parse::<wire::User>(text).map(|u| self.with_build(|b| b.me = Some(u))),
             Job::Org => parse::<wire::Page<wire::Organization>>(text).map(|p| self.tenant = p.value.into_iter().next().map(|o| o.id)),
             Job::Teams => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_teams(p)),
-            Job::Channels { team, round } => parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, p)),
+            Job::AssociatedTeams => parse::<wire::Page<wire::Team>>(text).map(|p| self.on_associated_teams(p)),
+            Job::Channels { team, round, all } => parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, all, p)),
             Job::Chats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, None)),
             Job::MoreChats { list, round } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, Some(round))),
             Job::OlderChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_older_chats(p, list)),
@@ -870,7 +891,9 @@ impl GraphProvider {
         };
         if let Err(e) = result {
             let error = format!("unexpected answer from Microsoft Graph: {e}");
-            if part {
+            if associated_teams {
+                // Best-effort snapshot enrichment.
+            } else if part {
                 self.with_build(|b| {
                     b.failed.get_or_insert(error);
                 });
@@ -907,7 +930,15 @@ impl GraphProvider {
                 if let Some(thread) = t.internal_id {
                     b.primary.insert(t.id.clone(), thread);
                 }
-                b.teams.push(Team { id: TeamId::new(t.id), name: t.display_name.unwrap_or_else(|| "Team".into()) });
+                let id = TeamId::new(t.id);
+                let name = t.display_name.unwrap_or_else(|| "Team".into());
+                if let Some(existing) = b.teams.iter_mut().find(|e| e.id == id) {
+                    if existing.name == "Team" && name != "Team" {
+                        existing.name = name;
+                    }
+                } else {
+                    b.teams.push(Team { id, name });
+                }
             }
         });
         if let Some(next) = page.next_link {
@@ -915,7 +946,21 @@ impl GraphProvider {
         }
     }
 
-    fn on_channels(&mut self, team: &TeamId, round: u64, page: wire::Page<wire::Channel>) {
+    fn on_associated_teams(&mut self, page: wire::Page<wire::Team>) {
+        self.with_build(|b| {
+            for t in page.value {
+                let id = TeamId::new(t.id);
+                if !b.teams.iter().any(|e| e.id == id) {
+                    b.teams.push(Team { id, name: t.display_name.unwrap_or_else(|| "Team".into()) });
+                }
+            }
+        });
+        if let Some(next) = page.next_link {
+            self.more_parts(vec![(Job::AssociatedTeams, Request::get(next))]);
+        }
+    }
+
+    fn on_channels(&mut self, team: &TeamId, round: u64, all: bool, page: wire::Page<wire::Channel>) {
         if round != self.listing.round {
             return;
         }
@@ -929,7 +974,10 @@ impl GraphProvider {
                 None => c.display_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("general")),
             };
             let id = channel_id(team.as_str(), &c.id);
-            self.targets.insert(id.clone(), Target::Channel { team: team.to_string(), channel: c.id });
+            // Incoming shared channels returned by `/allChannels` live on a host team named in
+            // `webUrl`'s `groupId`; route Graph message calls there so reading and posting work.
+            let target_team = host_team_from_web_url(c.web_url.as_deref()).unwrap_or_else(|| team.to_string());
+            self.targets.insert(id.clone(), Target::Channel { team: target_team, channel: c.id });
             self.channel_meta.insert(id.clone(), ChannelMeta { display_name: c.display_name.clone(), web_url: c.web_url });
             conversations.push(Conversation {
                 id,
@@ -950,7 +998,7 @@ impl GraphProvider {
             self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
         }
         match page.next_link {
-            Some(next) => self.start(Job::Channels { team: team.clone(), round }, Request::get(next)),
+            Some(next) => self.start(Job::Channels { team: team.clone(), round, all }, Request::get(next)),
             None => {
                 self.listing.channel_calls = self.listing.channel_calls.saturating_sub(1);
                 self.pump_listing();
@@ -1269,9 +1317,9 @@ impl GraphProvider {
             && let Some(team) = self.listing.teams.pop_front()
         {
             self.listing.channel_calls += 1;
-            let url = self.url(&format!("/teams/{}/channels?$select=id,displayName,webUrl", seg(team.as_str())));
+            let url = self.url(&format!("/teams/{}/allChannels?$select=id,displayName,webUrl", seg(team.as_str())));
             let round = self.listing.round;
-            self.start(Job::Channels { team, round }, Request::get(url));
+            self.start(Job::Channels { team, round, all: true }, Request::get(url));
         }
         if self.listing.channel_calls == 0 && self.listing.chat_calls == 0 && self.listing.teams.is_empty() {
             self.listing.running = false;
@@ -1866,7 +1914,7 @@ impl Provider for GraphProvider {
             ProviderRequest::Snapshot => {
                 if self.build.is_none() {
                     let lists: &[ChatList] = if self.two_lists { &[ChatList::Members, ChatList::Previews] } else { &[ChatList::Both] };
-                    self.build = Some(Build { parts: 3 + lists.len(), ..Build::default() });
+                    self.build = Some(Build { parts: 4 + lists.len(), ..Build::default() });
                     self.chats.clear();
                     self.previews.clear();
                     // A listing under way belongs to the last snapshot: drop it.
@@ -1875,6 +1923,7 @@ impl Provider for GraphProvider {
                         (Job::Me, "/me?$select=id,displayName"),
                         (Job::Org, "/organization?$select=id"),
                         (Job::Teams, "/me/joinedTeams?$select=id,displayName,internalId"),
+                        (Job::AssociatedTeams, "/me/teamwork/associatedTeams?$select=id,displayName"),
                     ];
                     for (job, path) in parts {
                         let url = self.url(path);
@@ -2091,6 +2140,22 @@ fn last_message(p: &wire::Preview) -> Option<hallway_model::LastMessage> {
     }
     let author = p.from.as_ref().and_then(|f| f.user.as_ref()).and_then(|u| u.id.clone()).map(PersonId::new);
     Some(hallway_model::LastMessage { author, text })
+}
+
+/// Extract `groupId` from a Teams channel `webUrl` so incoming shared channels route message
+/// calls to their host team.
+fn host_team_from_web_url(web_url: Option<&str>) -> Option<String> {
+    let query = web_url?.split_once('?')?.1;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("groupId")
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
 }
 
 /// Graph's own words for a failure, with what to do for the common ones.

@@ -1493,3 +1493,45 @@ fn open_channel_watches_presence_for_its_message_authors() {
     let latest = r.requests_to("getPresencesByUserId").last().unwrap().body_text();
     assert!(!latest.contains("u-chan-only"), "closed channel author is no longer watched: {latest}");
 }
+
+#[test]
+fn associated_teams_and_incoming_shared_channels_are_listed_and_load_from_host_team() {
+    let assoc = json!({"value": [
+        {"id": "t-1", "displayName": "Pottery Collective"},
+        {"id": "t-support", "displayName": "Application Support"}
+    ]});
+    let shared_channels = json!({"value": [
+        {
+            "id": "ch-crit",
+            "displayName": "Critical Incidents",
+            "webUrl": "https://teams.microsoft.com/l/channel/ch-crit/Critical%20Incidents?groupId=t-host&tenantId=tenant-1"
+        }
+    ]});
+    let shared_msgs = json!({"value": [{
+        "id": "sc-1",
+        "createdDateTime": "2026-11-24T15:15:00Z",
+        "messageType": "message",
+        "from": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}},
+        "body": {"contentType": "html", "content": "<p>Bridge is open.</p>"},
+        "replies": []
+    }]});
+    let transport = tenant()
+        .on(Method::Get, "/me/teamwork/associatedTeams", 200, &assoc.to_string())
+        .on(Method::Get, "/teams/t-support/allChannels?", 200, &shared_channels.to_string())
+        .on(Method::Get, "/teams/t-host/channels/ch-crit/messages?$top", 200, &shared_msgs.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+
+    // Multi-word team+channel search finds the shared channel from the associated team.
+    r.run("nav.quickSwitch", json!({"query": "Application Support - Critical Incidents"}));
+    let sw = r.view().quick_switcher.expect("switcher open");
+    assert!(sw.results.iter().any(|row| row.conversation.as_str() == "t-support/ch-crit"), "shared channel appears in switcher: {:?}", sw.results);
+    r.run("quickSwitch.accept", json!({}));
+
+    // Opening the incoming shared channel fetches messages from its host team (`groupId`).
+    assert_eq!(r.requests_to("/teams/t-host/channels/ch-crit/messages").len(), 1);
+    let tl = r.view().timeline.expect("shared channel timeline");
+    assert!(
+        tl.rows.iter().any(|row| matches!(row, hallway_engine::TimelineRow::Message(m) if m.body.contains("Bridge is open."))),
+        "shared channel message loaded"
+    );
+}
