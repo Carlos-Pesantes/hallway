@@ -595,3 +595,18 @@ fn status_modal_and_emoji_picker_render_cleanly_without_expanding_sidebar() {
     let after = jump_width(&h);
     assert!((after - before).abs() < 1.0, "setting a status must not expand the sidebar: before={before}, after={after}");
 }
+
+#[test]
+fn channel_details_modal_opens_from_header_and_lists_description_members_and_files() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+    h.run_steps(3);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Channel details")).click();
+    h.run_steps(4);
+    assert!(h.state().host.session.view().channel_details.is_some(), "channel details modal opened");
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Description")).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with("Members ("))).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().is_some_and(|l| l.starts_with("Files ("))).is_some());
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().channel_details.is_none(), "channel details modal closed");
+}

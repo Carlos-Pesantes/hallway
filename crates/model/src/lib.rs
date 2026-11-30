@@ -385,6 +385,56 @@ impl Conversation {
     }
 }
 
+/// A file or folder inside a channel's SharePoint files folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelFile {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub folder: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_by: Option<String>,
+}
+
+/// Channel metadata, members (when permitted), and files fetched on demand.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelDetails {
+    pub conversation: ConversationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Person>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<ChannelFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_note: Option<String>,
+}
+
+impl ChannelDetails {
+    pub fn empty(conversation: ConversationId) -> Self {
+        Self {
+            conversation,
+            description: None,
+            membership_type: None,
+            web_url: None,
+            members: Vec::new(),
+            members_note: None,
+            files: Vec::new(),
+            files_note: None,
+        }
+    }
+}
+
 /// Where "now" comes from. Injected, so behaviour tests and fixtures run on a fixed clock and the
 /// web build never reads a system clock it does not have.
 pub trait Clock {

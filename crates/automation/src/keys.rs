@@ -98,10 +98,11 @@ pub fn panel(focus: Focus) -> &'static str {
         Focus::Pinned => "Pinned",
         Focus::Status => "Status",
         Focus::ChannelRename => "ChannelRename",
+        Focus::ChannelDetails => "ChannelDetails",
     }
 }
 
-const PANELS: [Focus; 14] = [
+const PANELS: [Focus; 15] = [
     Focus::Sidebar,
     Focus::Timeline,
     Focus::Composer,
@@ -116,6 +117,7 @@ const PANELS: [Focus; 14] = [
     Focus::Pinned,
     Focus::Status,
     Focus::ChannelRename,
+    Focus::ChannelDetails,
 ];
 
 /// Rows PageUp and PageDown move in a long list.
@@ -286,6 +288,7 @@ pub fn input(host: &Host, key: KeyEvent) -> Input {
         Focus::Pinned => pinned_keys(key),
         Focus::Status => status_keys(&view, key),
         Focus::ChannelRename => channel_rename_keys(&view, key),
+        Focus::ChannelDetails => channel_details_keys(key),
         Focus::Composer | Focus::Thread => composer_keys(&view, key),
         Focus::Timeline | Focus::Sidebar | Focus::Reader => Input::Nothing,
     }
@@ -306,6 +309,7 @@ fn shortcut(keymap: &Keymap, view: &View, key: KeyEvent) -> Option<CommandRef> {
             | Focus::Pinned
             | Focus::Status
             | Focus::ChannelRename
+            | Focus::ChannelDetails
     );
     if overlay && !chord.has_command() {
         return None;
@@ -368,6 +372,13 @@ fn viewer_keys(view: &View, key: KeyEvent) -> Input {
 fn profile_keys(key: KeyEvent) -> Input {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q' | 'Q') => one("profile.close", json!({})),
+        _ => Input::Nothing,
+    }
+}
+
+fn channel_details_keys(key: KeyEvent) -> Input {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'Q') => one("channel.detailsClose", json!({})),
         _ => Input::Nothing,
     }
 }

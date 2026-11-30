@@ -94,6 +94,9 @@ pub struct View {
     /// The local channel rename modal (`channel.renameOpen`; Esc closes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel_rename: Option<ChannelRenameView>,
+    /// Channel description, members and files (`channel.details`; Esc closes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_details: Option<ChannelDetailsView>,
     /// One line for the person: what just happened or went wrong.
     pub notice: Option<String>,
     /// Features no provider offers, shown disabled with this reason.
@@ -443,6 +446,39 @@ pub struct ProfileView {
     pub loading: bool,
     pub is_me: bool,
     pub can_message: bool,
+}
+
+/// One member shown inside [`ChannelDetailsView`].
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMemberRow {
+    pub id: PersonId,
+    pub name: String,
+    pub presence: Presence,
+    pub presence_dot: String,
+}
+
+/// Channel description, members and files (`channel.details`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelDetailsView {
+    pub conversation: ConversationId,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub membership: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    pub loading: bool,
+    pub members: Vec<ChannelMemberRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub members_note: Option<String>,
+    pub files: Vec<hallway_model::ChannelFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_note: Option<String>,
 }
 
 /// A chat's pinned messages (`pinned.open`).
@@ -2720,6 +2756,7 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         pinned: pinned_view(&ctx),
         status_editor: status_editor_view(&ctx),
         channel_rename: channel_rename_view(state),
+        channel_details: channel_details_view(state),
         reader: state.ui.reader.as_ref().map(|r| reader(&ctx, r)),
         notice: state.ui.notice.clone(),
         unavailable: unavailable(data),
@@ -2846,6 +2883,57 @@ fn status_editor_view(ctx: &Ctx<'_>) -> Option<StatusEditorView> {
         presets,
         has_active_status,
         can_save_preset: formatted.is_some(),
+    })
+}
+
+fn channel_details_view(state: &State) -> Option<ChannelDetailsView> {
+    let (conv_id, _) = state.ui.channel_details.as_ref()?;
+    let data = &state.data;
+    let conv = data.conversation(conv_id)?;
+    let (prefix, label, _) = conversation_label_for(state, conv);
+    let title = format!("{prefix}{label}");
+    let team = conv.team().and_then(|t| data.teams.get(t)).map(|t| t.name.clone());
+    let loading = data.loading_channel_details.contains(conv_id);
+    let details = data.channel_details.get(conv_id);
+    let membership = details.and_then(|d| d.membership_type.as_deref()).map(|m| match m {
+        "standard" => "Standard channel".to_string(),
+        "private" => "Private channel".to_string(),
+        "shared" => "Shared channel".to_string(),
+        other => other.to_string(),
+    });
+    let description = details.and_then(|d| d.description.clone());
+    let web_url = details.and_then(|d| d.web_url.clone());
+    let mut member_ids: Vec<PersonId> = details.map(|d| d.members.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+    if member_ids.is_empty() {
+        for m in data.messages(conv_id).iter().filter(|m| !m.deleted) {
+            if !member_ids.contains(&m.author) {
+                member_ids.push(m.author.clone());
+            }
+        }
+        member_ids.sort_by_key(|a| data.person_name(a).to_lowercase());
+    }
+    let members: Vec<ChannelMemberRow> = member_ids
+        .into_iter()
+        .map(|id| {
+            let presence = data.people.get(&id).map_or(Presence::Unknown, |p| p.presence);
+            ChannelMemberRow { name: data.person_name(&id), presence, presence_dot: presence_dot(presence).into(), id }
+        })
+        .collect();
+    let members_note = details.and_then(|d| d.members_note.clone());
+    let files = details.map(|d| d.files.clone()).unwrap_or_default();
+    let files_note = details.and_then(|d| d.files_note.clone());
+    Some(ChannelDetailsView {
+        conversation: conv_id.clone(),
+        title,
+        team,
+        membership,
+        description,
+        web_url,
+        loading,
+        members,
+        members_note,
+        files,
+        files_note,
     })
 }
 

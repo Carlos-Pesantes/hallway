@@ -537,6 +537,9 @@ pub(crate) struct Data {
     /// Pinned messages per chat, fetched on demand.
     pub(crate) pinned: HashMap<ConversationId, Vec<Message>>,
     pub(crate) pinned_asked: HashSet<ConversationId>,
+    /// Channel metadata, members and files fetched on demand.
+    pub(crate) channel_details: HashMap<ConversationId, hallway_model::ChannelDetails>,
+    pub(crate) loading_channel_details: HashSet<ConversationId>,
     pub(crate) teams: BTreeMap<TeamId, Team>,
     pub(crate) conversations: Vec<Conversation>,
     /// Where each conversation is in `conversations` (a large organisation has thousands).
@@ -989,6 +992,14 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         ProviderEvent::Pinned { conversation, messages } => {
             state.data.pinned_asked.insert(conversation.clone());
             state.data.pinned.insert(conversation, messages);
+        }
+        ProviderEvent::ChannelDetails { details } => {
+            state.data.loading_channel_details.remove(&details.conversation);
+            for p in &details.members {
+                let p = keep_presence(state.data.people.get(&p.id), p.clone());
+                state.data.people.insert(p.id.clone(), p);
+            }
+            state.data.channel_details.insert(details.conversation.clone(), details);
         }
         ProviderEvent::Messages { conversation, messages, complete } => messages_loaded(state, conversation, messages, complete),
         ProviderEvent::MessagePosted { message, client_ref } => message_posted(state, message, client_ref.as_deref()),

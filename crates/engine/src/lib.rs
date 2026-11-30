@@ -43,11 +43,11 @@ pub use notify::{Notification, NotifyPrefs};
 pub use status::{StatusExpiry, StatusPreset};
 pub use ui::{BrowseKind, Focus, ReaderKind};
 pub use view::{
-    Avatar, BrowserRow, BrowserView, ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView, EmojiSuggestion, ImageState, ImageView,
-    LinkPreviewView, MentionSuggestion, MessageAction, MessageRow, PickedPerson, PickerItem, PickerView, PinnedView, ProfileView, QuickSwitcherView,
-    ReactionView, ReaderBlock, ReaderView, ResultGroup, SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut,
-    SidebarView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow,
-    TimelineView, Unavailable, View,
+    Avatar, BrowserRow, BrowserView, ChannelDetailsView, ChannelMemberRow, ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView,
+    EmojiSuggestion, ImageState, ImageView, LinkPreviewView, MentionSuggestion, MessageAction, MessageRow, PickedPerson, PickerItem, PickerView,
+    PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup, SearchResult, SearchView, SectionAction,
+    SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow,
+    SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
 };
 
 use data::Data;

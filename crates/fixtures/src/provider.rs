@@ -354,6 +354,41 @@ impl Provider for FixtureProvider {
             ProviderRequest::LoadPinned { conversation } => {
                 vec![ProviderEvent::Pinned { conversation: conversation.clone(), messages: Vec::new() }]
             }
+            ProviderRequest::LoadChannelDetails { conversation } => {
+                let conv = self.scenario.conversations.iter().find(|c| &c.id == conversation);
+                let name = conv.and_then(|c| c.name.as_deref()).unwrap_or("Channel");
+                let members: Vec<hallway_model::Person> = conv
+                    .map(|c| c.members.iter().filter_map(|id| self.scenario.people.iter().find(|p| &p.id == id).cloned()).collect())
+                    .unwrap_or_default();
+                let mut files: Vec<hallway_model::ChannelFile> = Vec::new();
+                for m in self.scenario.messages.iter().filter(|m| &m.conversation == conversation && !m.deleted) {
+                    let by = self.scenario.people.iter().find(|p| p.id == m.author).map(|p| p.display_name.clone());
+                    for a in &m.attachments {
+                        if let hallway_model::Attachment::File { name, url, size } = a
+                            && !files.iter().any(|f| &f.url == url)
+                        {
+                            files.push(hallway_model::ChannelFile {
+                                name: name.clone(),
+                                url: url.clone(),
+                                size: *size,
+                                folder: false,
+                                modified_by: by.clone(),
+                            });
+                        }
+                    }
+                }
+                let details = hallway_model::ChannelDetails {
+                    conversation: conversation.clone(),
+                    description: Some(format!("Discussion and files for {name}.")),
+                    membership_type: Some("standard".into()),
+                    web_url: None,
+                    members,
+                    members_note: None,
+                    files,
+                    files_note: None,
+                };
+                vec![ProviderEvent::ChannelDetails { details }]
+            }
             ProviderRequest::LoadSettings => vec![ProviderEvent::Settings { settings: self.settings.clone() }],
             ProviderRequest::SaveSettings { settings } => {
                 self.settings = Some(settings.clone());

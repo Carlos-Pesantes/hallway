@@ -15,8 +15,8 @@
 use std::collections::BTreeSet;
 
 use hallway_model::{
-    Conversation, ConversationId, ImageId, LinkPreview, Message, MessageId, OutgoingChannelMention, OutgoingMention, Person, PersonId, PersonProfile,
-    Team,
+    ChannelDetails, Conversation, ConversationId, ImageId, LinkPreview, Message, MessageId, OutgoingChannelMention, OutgoingMention, Person,
+    PersonId, PersonProfile, Team,
 };
 use serde::{Deserialize, Serialize};
 
@@ -277,6 +277,8 @@ pub enum ProviderRequest {
     LoadProfile { person: PersonId },
     /// Pinned messages in a chat (`pinnedMessages`). Answered by `pinned`.
     LoadPinned { conversation: ConversationId },
+    /// Description, members (when permitted), and files for a channel. Answered by `channelDetails`.
+    LoadChannelDetails { conversation: ConversationId },
 }
 
 /// How present the person is, for how often a provider without live updates checks.
@@ -302,7 +304,9 @@ impl ProviderRequest {
             | ProviderRequest::MoreChats
             | ProviderRequest::HideChat { .. }
             | ProviderRequest::LoadProfile { .. } => Capability::Conversations,
-            ProviderRequest::LoadMessages { .. } | ProviderRequest::LoadPinned { .. } => Capability::Messages,
+            ProviderRequest::LoadMessages { .. } | ProviderRequest::LoadPinned { .. } | ProviderRequest::LoadChannelDetails { .. } => {
+                Capability::Messages
+            }
             ProviderRequest::Send { .. } => Capability::Send,
             ProviderRequest::React { .. } => Capability::React,
             ProviderRequest::MarkRead { .. } | ProviderRequest::MarkUnread { .. } => Capability::MarkRead,
@@ -351,6 +355,7 @@ impl ProviderRequest {
             ProviderRequest::HideChat { .. } => "hideChat",
             ProviderRequest::LoadProfile { .. } => "loadProfile",
             ProviderRequest::LoadPinned { .. } => "loadPinned",
+            ProviderRequest::LoadChannelDetails { .. } => "loadChannelDetails",
         }
     }
 }
@@ -412,6 +417,8 @@ pub enum ProviderEvent {
     Profile { profile: PersonProfile },
     /// Pinned messages of a chat (`loadPinned`).
     Pinned { conversation: ConversationId, messages: Vec<Message> },
+    /// Description, members and files of a channel (`loadChannelDetails`).
+    ChannelDetails { details: ChannelDetails },
     /// No provider offers what this request needs.
     Unsupported { request: String, capability: Capability },
 }

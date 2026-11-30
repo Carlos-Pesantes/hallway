@@ -100,6 +100,10 @@ pub struct Channel {
     #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub membership_type: Option<String>,
+    #[serde(default)]
     pub web_url: Option<String>,
 }
 

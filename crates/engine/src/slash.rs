@@ -106,6 +106,7 @@ pub(crate) fn run(s: &mut Session, text: &str) -> Result<Outcome, CommandError> 
                 exec(s, "channel.rename", json!({"name": args}))
             }
         }
+        "details" => exec(s, "channel.details", json!({})),
         "remind" => {
             let now = s.clock.now();
             let (what, at) = reminder(args, now, crate::view::local(&s.state().ui).zone)?;

@@ -216,7 +216,7 @@ pub(crate) fn open_in(state: &mut crate::State, conv: ConversationId) {
 
 impl crate::State {
     fn focus_is_overlay(&self) -> bool {
-        matches!(self.ui.focus, Focus::QuickSwitcher | Focus::Browser | Focus::Picker | Focus::Profile | Focus::Pinned)
+        matches!(self.ui.focus, Focus::QuickSwitcher | Focus::Browser | Focus::Picker | Focus::Profile | Focus::Pinned | Focus::ChannelDetails)
     }
 }
 
@@ -1574,6 +1574,39 @@ fn run_pinned_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let ui = &mut s.state_mut().ui;
     if let Some((_, _, back)) = ui.pinned.take()
         && ui.focus == Focus::Pinned
+    {
+        ui.focus = back;
+    }
+    Ok(Value::Null)
+}
+
+fn channel_details_open(s: &Session) -> Result<(), String> {
+    if s.state().ui.channel_details.is_some() { Ok(()) } else { Err("channel details are not open".into()) }
+}
+
+fn run_channel_details_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let conv = conversation_arg(s, p)?;
+    if !s.state().data.conversation(&conv).is_some_and(hallway_model::Conversation::is_channel) {
+        return Err(CommandError("only channels have channel details".into()));
+    }
+    let state = s.state_mut();
+    let back =
+        if state.ui.focus == Focus::ChannelDetails { state.ui.channel_details.as_ref().map_or(Focus::Timeline, |(_, b)| *b) } else { state.ui.focus };
+    state.ui.channel_details = Some((conv.clone(), back));
+    state.ui.focus = Focus::ChannelDetails;
+    if state.data.has(Capability::Messages)
+        && !state.data.channel_details.contains_key(&conv)
+        && state.data.loading_channel_details.insert(conv.clone())
+    {
+        state.queue.push_back(ProviderRequest::LoadChannelDetails { conversation: conv.clone() });
+    }
+    Ok(json!({"conversation": conv}))
+}
+
+fn run_channel_details_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    if let Some((_, back)) = ui.channel_details.take()
+        && ui.focus == Focus::ChannelDetails
     {
         ui.focus = back;
     }
@@ -3973,6 +4006,28 @@ pub static COMMANDS: &[CommandSpec] = &[
         text_param,
         run_notice,
         always
+    ),
+    cmd!(
+        "channel.details",
+        "Channel details",
+        "Show a channel's description, members and files.",
+        Edits,
+        None,
+        true,
+        optional_conversation,
+        run_channel_details_open,
+        has_conversation
+    ),
+    cmd!(
+        "channel.detailsClose",
+        "Close channel details",
+        "Close the channel details modal.",
+        Edits,
+        None,
+        true,
+        none,
+        run_channel_details_close,
+        channel_details_open
     ),
     cmd!(
         "call.start",

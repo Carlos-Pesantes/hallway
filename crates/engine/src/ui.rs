@@ -31,6 +31,8 @@ pub enum Focus {
     Status,
     /// Setting a local display name for a channel (`channel.renameOpen`).
     ChannelRename,
+    /// Viewing a channel's description, members and files (`channel.details`).
+    ChannelDetails,
 }
 
 impl Focus {
@@ -52,6 +54,7 @@ impl Focus {
             Focus::Pinned => "pinned",
             Focus::Status => "status",
             Focus::ChannelRename => "channelRename",
+            Focus::ChannelDetails => "channelDetails",
         }
     }
 
@@ -70,6 +73,7 @@ impl Focus {
             Focus::Pinned,
             Focus::Status,
             Focus::ChannelRename,
+            Focus::ChannelDetails,
         ]
         .into_iter()
         .find(|f| f.id() == s)
@@ -175,6 +179,8 @@ pub(crate) struct Ui {
     pub(crate) status_editor: Option<crate::status::StatusEditor>,
     /// Renaming a channel locally (`channel.renameOpen`).
     pub(crate) channel_rename: Option<ChannelRename>,
+    /// Channel details modal (`channel.details`): conversation and return focus.
+    pub(crate) channel_details: Option<(ConversationId, Focus)>,
     /// Local display name overrides for channels (kept with the account, never changes Teams).
     pub(crate) channel_names: BTreeMap<ConversationId, String>,
     /// User-saved custom status presets (roamed with the account).

@@ -232,6 +232,18 @@ enum Job {
     Pinned {
         conversation: ConversationId,
     },
+    ChannelInfo {
+        conversation: ConversationId,
+    },
+    ChannelMembers {
+        conversation: ConversationId,
+    },
+    ChannelFilesFolder {
+        conversation: ConversationId,
+    },
+    ChannelFiles {
+        conversation: ConversationId,
+    },
     /// Reading a message back after Graph took a change to it (`request`: which change).
     Reread {
         conversation: ConversationId,
@@ -392,6 +404,13 @@ pub struct GraphProvider {
     reads: Reads,
     /// Profile photos asked for and not sent yet: they go together, up to [`PHOTO_BATCH`] a call.
     photos: Vec<ImageId>,
+    /// In-flight channel details fetches (`loadChannelDetails`), waiting on info, members and files.
+    channel_details: HashMap<ConversationId, ChannelDetailsFetch>,
+}
+
+struct ChannelDetailsFetch {
+    details: hallway_model::ChannelDetails,
+    pending: usize,
 }
 
 /// Most people a directory search answers with.
@@ -460,6 +479,7 @@ impl GraphProvider {
             live: Live::default(),
             reads: Reads::default(),
             photos: Vec::new(),
+            channel_details: HashMap::new(),
         }
     }
 
@@ -721,6 +741,20 @@ impl GraphProvider {
             Job::Pinned { conversation } => {
                 self.out.push(ProviderEvent::Pinned { conversation, messages: Vec::new() });
             }
+            Job::ChannelInfo { conversation } => {
+                self.finish_channel_detail(&conversation, |_| {});
+            }
+            Job::ChannelMembers { conversation } => {
+                self.finish_channel_detail(&conversation, |d| {
+                    d.members_note =
+                        Some("Full member list isn't permitted for this sign-in (needs ChannelMember.Read.All); showing recent participants.".into());
+                });
+            }
+            Job::ChannelFilesFolder { conversation } | Job::ChannelFiles { conversation } => {
+                self.finish_channel_detail(&conversation, |d| {
+                    d.files_note = Some(format!("Couldn't list channel files ({error})."));
+                });
+            }
             Job::Photos { ids } => {
                 for id in ids {
                     self.out.push(ProviderEvent::ImageFailed { id, error: error.clone() });
@@ -801,6 +835,10 @@ impl GraphProvider {
             }
             Job::Profile { person } => parse::<wire::UserProfile>(text).map(|u| self.on_profile(person, u)),
             Job::Pinned { conversation } => parse::<wire::Page<wire::PinnedChatMessage>>(text).map(|p| self.on_pinned(&conversation, p)),
+            Job::ChannelInfo { conversation } => parse::<wire::Channel>(text).map(|ch| self.on_channel_info(&conversation, ch)),
+            Job::ChannelMembers { conversation } => parse::<wire::Page<wire::Member>>(text).map(|p| self.on_channel_members(&conversation, p)),
+            Job::ChannelFilesFolder { conversation } => parse::<wire::DriveItem>(text).map(|f| self.on_channel_files_folder(&conversation, f)),
+            Job::ChannelFiles { conversation } => parse::<wire::Page<wire::DriveItem>>(text).map(|p| self.on_channel_files(&conversation, p)),
             Job::Reread { conversation, root, .. } => parse::<wire::ChatMessage>(text).map(|m| self.on_reread(&conversation, root.as_ref(), &m)),
             Job::Photos { ids } => parse::<wire::BatchAnswer>(text).map(|a| self.on_photos(&ids, a)),
             Job::FindPeople => parse::<wire::Page<wire::User>>(text).map(|p| self.on_found(p)),
@@ -1811,6 +1849,115 @@ impl GraphProvider {
         self.out.push(ProviderEvent::Pinned { conversation: conversation.clone(), messages });
     }
 
+    fn load_channel_details(&mut self, conversation: &ConversationId) {
+        let Some(Target::Channel { team, channel }) = self.target(conversation, "loadChannelDetails", None) else {
+            self.out.push(ProviderEvent::ChannelDetails { details: hallway_model::ChannelDetails::empty(conversation.clone()) });
+            return;
+        };
+        let mut details = hallway_model::ChannelDetails::empty(conversation.clone());
+        if let Some(meta) = self.channel_meta.get(conversation) {
+            details.web_url.clone_from(&meta.web_url);
+        }
+        self.channel_details.insert(conversation.clone(), ChannelDetailsFetch { details, pending: 3 });
+        let info_url =
+            self.url(&format!("/teams/{}/channels/{}?$select=id,displayName,description,membershipType,webUrl", seg(&team), seg(&channel)));
+        let members_url = self.url(&format!("/teams/{}/channels/{}/members?$top=50", seg(&team), seg(&channel)));
+        let files_url = self.url(&format!("/teams/{}/channels/{}/filesFolder", seg(&team), seg(&channel)));
+        self.start(Job::ChannelInfo { conversation: conversation.clone() }, Request::get(info_url));
+        self.start(Job::ChannelMembers { conversation: conversation.clone() }, Request::get(members_url));
+        self.start(Job::ChannelFilesFolder { conversation: conversation.clone() }, Request::get(files_url));
+    }
+
+    fn on_channel_info(&mut self, conversation: &ConversationId, ch: wire::Channel) {
+        self.finish_channel_detail(conversation, |d| {
+            d.description = ch.description.and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            });
+            d.membership_type = ch.membership_type.filter(|s| !s.trim().is_empty());
+            if let Some(u) = ch.web_url.filter(|u| u.starts_with("https://")) {
+                d.web_url = Some(u);
+            }
+        });
+    }
+
+    fn on_channel_members(&mut self, conversation: &ConversationId, page: wire::Page<wire::Member>) {
+        let mut people = Vec::new();
+        for m in page.value {
+            let Some(id) = m.user_id.filter(|s| !s.is_empty()) else { continue };
+            let name = m.display_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
+            let pid = PersonId::new(id.clone());
+            let prev = self.people.get(&pid);
+            people.push(Person {
+                id: pid,
+                display_name: name,
+                presence: prev.map_or(Presence::Unknown, |p| p.presence),
+                activity: prev.and_then(|p| p.activity.clone()),
+                status_text: prev.and_then(|p| p.status_text.clone()),
+                status_expires_at: prev.and_then(|p| p.status_expires_at),
+                photo: body::profile_photo(&id),
+            });
+        }
+        people.sort_by_key(|a| a.display_name.to_lowercase());
+        self.learn(people.clone());
+        self.finish_channel_detail(conversation, |d| {
+            d.members = people;
+        });
+    }
+
+    fn on_channel_files_folder(&mut self, conversation: &ConversationId, folder: wire::DriveItem) {
+        let drive = folder.parent_reference.and_then(|p| p.drive_id).unwrap_or_default();
+        if !drive.is_empty() && !folder.id.is_empty() {
+            if let Some(fetch) = self.channel_details.get_mut(conversation) {
+                fetch.pending += 1;
+            }
+            let url = self.url(&format!(
+                "/drives/{}/items/{}/children?$select=id,name,webUrl,size,folder,lastModifiedBy&$top=50",
+                seg(&drive),
+                seg(&folder.id)
+            ));
+            self.start(Job::ChannelFiles { conversation: conversation.clone() }, Request::get(url));
+        }
+        self.finish_channel_detail(conversation, |_| {});
+    }
+
+    fn on_channel_files(&mut self, conversation: &ConversationId, page: wire::Page<wire::DriveItem>) {
+        let mut files: Vec<hallway_model::ChannelFile> = page
+            .value
+            .into_iter()
+            .filter_map(|item| {
+                let name = item.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+                let url = item.web_url.and_then(|u| crate::cards::https(&u))?;
+                let modified_by =
+                    item.last_modified_by.and_then(|m| m.user).and_then(|u| u.display_name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                Some(hallway_model::ChannelFile {
+                    name,
+                    url,
+                    size: item.size.filter(|&s| s > 0 && item.folder.is_none()),
+                    folder: item.folder.is_some(),
+                    modified_by,
+                })
+            })
+            .collect();
+        files.sort_by(|a, b| b.folder.cmp(&a.folder).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        self.finish_channel_detail(conversation, |d| {
+            d.files = files;
+        });
+    }
+
+    fn finish_channel_detail(&mut self, conversation: &ConversationId, update: impl FnOnce(&mut hallway_model::ChannelDetails)) {
+        let done = if let Some(fetch) = self.channel_details.get_mut(conversation) {
+            update(&mut fetch.details);
+            fetch.pending = fetch.pending.saturating_sub(1);
+            fetch.pending == 0
+        } else {
+            false
+        };
+        if done && let Some(fetch) = self.channel_details.remove(conversation) {
+            self.out.push(ProviderEvent::ChannelDetails { details: fetch.details });
+        }
+    }
+
     /// Make the chat with `people` (Graph answers with the one-to-one chat if there is one).
     fn start_chat(&mut self, people: &[PersonId], client_ref: &str) {
         let Some(me) = self.me.clone() else {
@@ -2003,6 +2150,7 @@ impl Provider for GraphProvider {
             ProviderRequest::HideChat { conversation } => self.hide_chat(conversation),
             ProviderRequest::LoadProfile { person } => self.load_profile(person),
             ProviderRequest::LoadPinned { conversation } => self.load_pinned(conversation),
+            ProviderRequest::LoadChannelDetails { conversation } => self.load_channel_details(conversation),
             ProviderRequest::LoadSettings => {
                 let request = Request::get(self.url(SETTINGS_PATH));
                 self.start(Job::LoadSettings, request);
@@ -2091,6 +2239,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::HideChat => "hideChat",
         Job::Profile { .. } => "loadProfile",
         Job::Pinned { .. } => "loadPinned",
+        Job::ChannelInfo { .. } | Job::ChannelMembers { .. } | Job::ChannelFilesFolder { .. } | Job::ChannelFiles { .. } => "loadChannelDetails",
         Job::Reread { request, .. } => request,
         _ => "snapshot",
     }

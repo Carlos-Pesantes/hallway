@@ -98,6 +98,9 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     if let Some(r) = &view.channel_rename {
         dialogs.push(channel_rename_overlay(f, area, r, t, pics));
     }
+    if let Some(d) = &view.channel_details {
+        dialogs.push(channel_details_overlay(f, area, d, t, pics));
+    }
     if let Some(p) = &view.picker {
         dialogs.push(emoji_picker(f, area, p, view.status_editor.is_some(), t, pics));
     }
@@ -433,6 +436,68 @@ fn pinned_overlay(f: &mut Frame, area: Rect, p: &hallway_engine::PinnedView, t: 
     rect
 }
 
+fn channel_details_overlay(f: &mut Frame, area: Rect, d: &hallway_engine::ChannelDetailsView, t: &Tokens, pics: &Pictures) -> Rect {
+    let w = area.width.saturating_sub(4).min(72);
+    let h = area.height.saturating_sub(4).min(22);
+    let rect = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    pics.mouse.cover(rect);
+    let block = frame_block(&d.title, true, t);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let iw = usize::from(inner.width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let meta: Vec<&str> = [d.team.as_deref(), d.membership.as_deref()].into_iter().flatten().collect();
+    if !meta.is_empty() {
+        lines.push(Line::styled(truncate(&meta.join(" · "), iw), t.dim()));
+    }
+    if d.loading {
+        lines.push(Line::styled("Loading channel details…", t.dim()));
+    }
+    lines.push(Line::styled("Description", t.bold()));
+    let desc = d.description.as_deref().unwrap_or("No description.");
+    lines.push(Line::styled(truncate(desc, iw), if d.description.is_some() { Style::new() } else { t.dim() }));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("Members ({})", d.members.len()), t.bold()));
+    if let Some(note) = &d.members_note {
+        lines.push(Line::styled(truncate(note, iw), t.dim()));
+    }
+    if d.members.is_empty() {
+        lines.push(Line::styled("No members listed yet.", t.dim()));
+    } else {
+        for m in d.members.iter().take(6) {
+            lines.push(Line::raw(truncate(&format!("{} {}", m.presence_dot, m.name), iw)));
+        }
+        if d.members.len() > 6 {
+            lines.push(Line::styled(format!("… and {} more", d.members.len() - 6), t.dim()));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("Files ({})", d.files.len()), t.bold()));
+    if let Some(note) = &d.files_note {
+        lines.push(Line::styled(truncate(note, iw), t.dim()));
+    }
+    if d.files.is_empty() && d.files_note.is_none() {
+        lines.push(Line::styled("No files in this channel.", t.dim()));
+    } else {
+        for file in &d.files {
+            let y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+            if y >= inner.y + inner.height {
+                break;
+            }
+            let prefix = if file.folder { "[dir] " } else { "" };
+            let label = match file.size {
+                Some(sz) => format!("{prefix}{} ({})", file.name, hallway_model::format_bytes(sz)),
+                None => format!("{prefix}{}", file.name),
+            };
+            pics.mouse.run(Rect { x: inner.x, y, width: inner.width, height: 1 }, "link.open", serde_json::json!({"url": file.url}));
+            lines.push(Line::styled(truncate(&label, iw), Style::new().fg(t.accent).add_modifier(Modifier::UNDERLINED)));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    rect
+}
+
 /// Whether any of the cells `p` shows its picture in are inside `rect`.
 fn covered(p: &Placement, rect: Rect) -> bool {
     let (x, y) = (p.x, p.y);
@@ -557,6 +622,7 @@ fn hint_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens) {
             ("Esc", "close"),
         ],
         Focus::ChannelRename => &[("type", "local name"), ("Ctrl+U", "clear"), ("Enter", "save"), ("Esc", "cancel")],
+        Focus::ChannelDetails => &[("Esc", "close")],
         Focus::Profile => &[("Esc", "close")],
         Focus::Pinned => &[("↑↓", "choose"), ("Enter", "jump to message"), ("Esc", "close")],
         Focus::Reader => &[("↑↓", "move"), ("R", "mark read"), ("Enter", "open"), ("Esc", "close"), ("Shift+Esc", "mark all read"), ("F6", "pane")],
@@ -1569,6 +1635,8 @@ fn conversation(f: &mut Frame, area: Rect, tl: &TimelineView, c: &ComposerView, 
         pics.mouse.run(Rect { y: head.y + 1, height: 1, ..head }, "meeting.join", serde_json::json!({"conversation": tl.conversation}));
     } else if tl.pinned_count > 0 {
         pics.mouse.run(Rect { y: head.y + 1, height: 1, ..head }, "pinned.open", serde_json::json!({"conversation": tl.conversation}));
+    } else if !tl.is_chat {
+        pics.mouse.run(Rect { y: head.y, height: 2, ..head }, "channel.details", serde_json::json!({"conversation": tl.conversation}));
     }
     if tl.loading {
         f.render_widget(Paragraph::new(Line::styled("Loading…", t.dim())).alignment(Alignment::Center), msgs);

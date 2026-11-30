@@ -271,8 +271,8 @@ impl ChatApp {
                 self.host.execute("browse.setQuery", &json!({"query": query + text}))
             }
             Focus::Composer | Focus::Thread => self.host.execute("composer.insert", &json!({"text": text})),
-            // Nothing to paste into over a picture, profile card, or pinned list.
-            Focus::Viewer | Focus::Profile | Focus::Pinned => Ok(Value::Null),
+            // Nothing to paste into over a picture, profile card, pinned list, or channel details.
+            Focus::Viewer | Focus::Profile | Focus::Pinned | Focus::ChannelDetails => Ok(Value::Null),
             Focus::Picker => {
                 let query = self.host.session.view().picker.map(|p| p.query).unwrap_or_default();
                 self.host.execute("picker.setQuery", &json!({"query": query + text}))

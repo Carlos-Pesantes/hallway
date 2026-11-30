@@ -406,6 +406,9 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     if let Some(r) = &view.channel_rename {
         channel_rename_modal(ui, r, theme, actions);
     }
+    if let Some(d) = &view.channel_details {
+        channel_details_modal(ui, d, theme, actions);
+    }
     if let Some(p) = &view.picker {
         emoji_picker(ui, p, view.status_editor.is_some(), theme, actions);
     }
@@ -791,6 +794,111 @@ fn pinned_modal(ui: &mut Ui, p: &hallway_engine::PinnedView, theme: &Theme, acti
     });
     if modal.should_close() {
         act(actions, "pinned.close", json!({}));
+    }
+}
+
+fn channel_details_modal(ui: &mut Ui, d: &hallway_engine::ChannelDetailsView, theme: &Theme, actions: &mut Actions) {
+    let ctx = ui.ctx().clone();
+    let modal = egui::Modal::new(egui::Id::unique("channel-details")).show(&ctx, |ui| {
+        ui.set_width(500.0);
+        ui.horizontal(|ui| {
+            let heading = ui.label(strong(ui, RichText::new(&d.title).size(16.0)).color(theme.text));
+            heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &d.title));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close = ui.button("Close");
+                close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+                if close.clicked() {
+                    act(actions, "channel.detailsClose", json!({}));
+                }
+                if let Some(url) = &d.web_url {
+                    let open_btn = ui.add(egui::Button::new(RichText::new("Open in Teams").size(SMALL).color(theme.accent)).frame(false));
+                    open_btn.widget_info(|| WidgetInfo::labeled(Role::Link, true, "Open in Teams"));
+                    if open_btn.on_hover_text(url).clicked() {
+                        act(actions, "link.open", json!({"url": url}));
+                    }
+                }
+            });
+        });
+        let meta: Vec<&str> = [d.team.as_deref(), d.membership.as_deref()].into_iter().flatten().collect();
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta.join(" · ")).size(SMALL).color(theme.muted));
+        }
+        ui.add_space(6.0);
+        if d.loading {
+            ui.label(RichText::new("Loading channel details…").size(SMALL).color(theme.muted));
+            ui.add_space(4.0);
+        }
+        ScrollArea::vertical().id_salt("channel-details-scroll").max_height(420.0).show(ui, |ui| {
+            let desc_h = ui.label(strong(ui, RichText::new("Description").size(SMALL)).color(theme.muted));
+            desc_h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Description"));
+            match &d.description {
+                Some(text) => {
+                    ui.add(egui::Label::new(RichText::new(text).size(BODY).color(theme.text)).wrap());
+                }
+                None => {
+                    ui.label(RichText::new("No description.").size(SMALL).color(theme.muted));
+                }
+            }
+            ui.add_space(10.0);
+
+            let members_title = format!("Members ({})", d.members.len());
+            let mem_h = ui.label(strong(ui, RichText::new(&members_title).size(SMALL)).color(theme.muted));
+            mem_h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &members_title));
+            if let Some(note) = &d.members_note {
+                ui.add(egui::Label::new(RichText::new(note).size(SMALL).color(theme.muted)).wrap());
+            }
+            if d.members.is_empty() {
+                ui.label(RichText::new("No members listed yet.").size(SMALL).color(theme.muted));
+            } else {
+                for m in &d.members {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                        mark(ui.painter(), dot_rect.center(), &m.presence_dot, theme);
+                        let btn = ui.add(egui::Button::new(RichText::new(&m.name).size(BODY).color(theme.text)).frame(false));
+                        btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &m.name));
+                        if btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            act(actions, "channel.detailsClose", json!({}));
+                            act(actions, "profile.open", json!({"person": m.id}));
+                        }
+                    });
+                }
+            }
+            ui.add_space(10.0);
+
+            let files_title = format!("Files ({})", d.files.len());
+            let files_h = ui.label(strong(ui, RichText::new(&files_title).size(SMALL)).color(theme.muted));
+            files_h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &files_title));
+            if let Some(note) = &d.files_note {
+                ui.add(egui::Label::new(RichText::new(note).size(SMALL).color(theme.muted)).wrap());
+            }
+            if d.files.is_empty() && d.files_note.is_none() {
+                ui.label(RichText::new("No files in this channel.").size(SMALL).color(theme.muted));
+            } else {
+                for f in &d.files {
+                    let prefix = if f.folder { "Folder: " } else { "" };
+                    let mut meta_parts = Vec::new();
+                    if let Some(size) = f.size {
+                        meta_parts.push(hallway_model::format_bytes(size));
+                    }
+                    if let Some(by) = &f.modified_by {
+                        meta_parts.push(format!("Updated by {by}"));
+                    }
+                    let label = if meta_parts.is_empty() {
+                        format!("{prefix}{}", f.name)
+                    } else {
+                        format!("{prefix}{} · {}", f.name, meta_parts.join(" · "))
+                    };
+                    let btn = ui.add(egui::Button::new(RichText::new(&label).size(SMALL).color(theme.accent)).frame(false));
+                    btn.widget_info(|| WidgetInfo::labeled(Role::Link, true, &label));
+                    if btn.on_hover_text(&f.url).clicked() {
+                        act(actions, "link.open", json!({"url": f.url}));
+                    }
+                }
+            }
+        });
+    });
+    if modal.should_close() {
+        act(actions, "channel.detailsClose", json!({}));
     }
 }
 
@@ -1182,6 +1290,10 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         }
         r.context_menu(|ui| {
             if row.prefix == "#" {
+                if ui.button("Channel details…").clicked() {
+                    act(actions, "channel.details", json!({"conversation": row.conversation}));
+                    ui.close();
+                }
                 if ui.button("Rename channel…").clicked() {
                     act(actions, "channel.renameOpen", json!({"conversation": row.conversation}));
                     ui.close();
@@ -1494,6 +1606,13 @@ fn timeline(ui: &mut Ui, t: &TimelineView, composer_view: Option<&ComposerView>,
                 let b = egui::Button::new(RichText::new("Hide").size(SMALL).color(theme.muted)).frame(false);
                 if ui.add(b).on_hover_text("Hide chat in Teams").clicked() {
                     act(actions, "chat.hide", json!({"conversation": t.conversation}));
+                }
+            } else {
+                let b = egui::Button::new(RichText::new("Details").size(SMALL).color(theme.muted)).frame(false);
+                let r = ui.add(b).on_hover_text("Channel description, members and files");
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Channel details"));
+                if r.clicked() {
+                    act(actions, "channel.details", json!({"conversation": t.conversation}));
                 }
             }
             let mute_label = if t.muted { "Unmute" } else { "Mute" };

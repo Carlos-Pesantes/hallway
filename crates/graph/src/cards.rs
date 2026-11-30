@@ -190,7 +190,7 @@ fn text_of(v: &Value, key: &str) -> Option<String> {
 /// (e.g. `Shared Documents` or macOS screenshot narrow no-break spaces `U+202F`). Percent-encode
 /// any whitespace in the path/query/fragment so downstream `/shares/u!...` encoding and link
 /// opening work without double-encoding already-escaped sequences.
-fn https(url: &str) -> Option<String> {
+pub(crate) fn https(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     if url.chars().any(char::is_control) {
         return None;

@@ -1535,3 +1535,61 @@ fn associated_teams_and_incoming_shared_channels_are_listed_and_load_from_host_t
         "shared channel message loaded"
     );
 }
+
+#[test]
+fn channel_details_load_description_files_and_graceful_member_fallback() {
+    let info = json!({
+        "id": "ch-gen",
+        "displayName": "General",
+        "description": "Studio announcements and firing schedules.",
+        "membershipType": "standard",
+        "webUrl": "https://teams.microsoft.com/l/channel/ch-gen/General?groupId=t-1"
+    });
+    let folder = json!({
+        "id": "folder-1",
+        "parentReference": {"driveId": "drive-1"}
+    });
+    let files = json!({"value": [
+        {
+            "id": "f-dir",
+            "name": "Kiln logs",
+            "webUrl": "https://contoso.sharepoint.com/sites/studio/Shared Documents/General/Kiln logs",
+            "folder": {"childCount": 3}
+        },
+        {
+            "id": "f-1",
+            "name": "Firing Schedule.pdf",
+            "webUrl": "https://contoso.sharepoint.com/sites/studio/Shared Documents/General/Firing Schedule.pdf",
+            "size": 204800,
+            "lastModifiedBy": {"user": {"displayName": "Rosa Diaz"}}
+        }
+    ]});
+    let transport = tenant()
+        .on(Method::Get, "/teams/t-1/channels/ch-gen?$select=", 200, &info.to_string())
+        .on(
+            Method::Get,
+            "/teams/t-1/channels/ch-gen/members?$top=50",
+            403,
+            &json!({"error": {"code": "Forbidden", "message": "Missing ChannelMember.Read.All"}}).to_string(),
+        )
+        .on(Method::Get, "/teams/t-1/channels/ch-gen/filesFolder", 200, &folder.to_string())
+        .on(Method::Get, "/drives/drive-1/items/folder-1/children?$select=", 200, &files.to_string());
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "t-1/ch-gen"}));
+    r.run("channel.details", json!({}));
+
+    let v = r.view();
+    assert_eq!(v.focus, hallway_engine::Focus::ChannelDetails);
+    let d = v.channel_details.expect("channel details view");
+    assert_eq!(d.description.as_deref(), Some("Studio announcements and firing schedules."));
+    assert_eq!(d.membership.as_deref(), Some("Standard channel"));
+    assert!(d.members_note.is_some(), "reports missing ChannelMember.Read.All clearly");
+    assert!(!d.members.is_empty(), "falls back to recent channel participants");
+    assert_eq!(d.files.len(), 2);
+    assert!(d.files[0].folder && d.files[0].name == "Kiln logs", "folders sort first");
+    assert_eq!(d.files[1].name, "Firing Schedule.pdf");
+    assert!(d.files[1].url.contains("Shared%20Documents"), "spaces in SharePoint URLs are percent-encoded");
+
+    r.run("channel.detailsClose", json!({}));
+    assert!(r.view().channel_details.is_none());
+}
