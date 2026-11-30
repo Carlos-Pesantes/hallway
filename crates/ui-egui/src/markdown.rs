@@ -85,10 +85,13 @@ fn render_code_block(ui: &mut Ui, language: Option<&str>, code: &str, compact: b
     } else {
         code.to_string()
     };
+    let max_w = ui.available_width().min(ui.clip_rect().width()).max(80.0);
     Frame::new().fill(theme.sidebar).stroke(Stroke::new(1.0, theme.control_border)).corner_radius(4).inner_margin(Margin::symmetric(8, 6)).show(
         ui,
         |ui| {
-            ui.set_width(ui.available_width());
+            let inner = (max_w - 16.0).max(60.0);
+            ui.set_width(inner);
+            ui.set_max_width(inner);
             if let Some(lang) = language {
                 ui.label(egui::RichText::new(lang).size(11.0).color(theme.muted));
                 ui.add_space(2.0);
@@ -177,7 +180,7 @@ fn render_table(ui: &mut Ui, headers: &[Vec<Span>], rows: &[Vec<Vec<Span>>], com
     let pad_y = if compact { 4.0 } else { 6.0 };
     let row_limit = if compact { 2 } else { rows.len() };
     let visible_rows = &rows[..rows.len().min(row_limit)];
-    let avail_w = (ui.available_width() - 2.0).max(200.0);
+    let avail_w = (ui.available_width().min(ui.clip_rect().width()) - 2.0).max(120.0);
 
     // Measure each column's natural single-line width across headers and visible rows.
     let mut nat = vec![64.0f32; cols];
@@ -193,8 +196,10 @@ fn render_table(ui: &mut Ui, headers: &[Vec<Span>], rows: &[Vec<Vec<Span>>], com
         *w = w.clamp(64.0, 440.0);
     }
 
-    // Allocate the full available width proportionally so columns never squish into tiny slivers.
-    let min_col = if compact { 76.0 } else { 100.0 };
+    // Allocate the full available width proportionally so columns wrap inside the readable area
+    // instead of overflowing off-screen; only very wide multi-column tables scroll horizontally.
+    let floor = if compact { 72.0 } else { 88.0 };
+    let min_col = (avail_w / (cols as f32)).min(floor).max(52.0);
     let sum_nat: f32 = nat.iter().sum();
     let col_w: Vec<f32> = if sum_nat <= avail_w {
         let scale = avail_w / sum_nat.max(1.0);
@@ -218,7 +223,7 @@ fn render_table(ui: &mut Ui, headers: &[Vec<Span>], rows: &[Vec<Vec<Span>>], com
     };
 
     if table_w > avail_w + 1.0 && !compact {
-        egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).show(ui, |ui| {
+        egui::ScrollArea::horizontal().id_salt(ui.next_auto_id()).max_width(avail_w).show(ui, |ui| {
             draw_inner(ui, actions);
         });
     } else {
@@ -371,7 +376,7 @@ fn render_spans_response(
 ) -> egui::Response {
     let base_color = if muted { theme.muted } else { theme.text };
     let (mut job, links) = build_spans_job(ui, spans, size, force_bold, muted, theme);
-    let width = ui.available_width().max(40.0);
+    let width = ui.available_width().min(ui.clip_rect().width()).max(40.0);
     job.wrap.max_width = width;
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());

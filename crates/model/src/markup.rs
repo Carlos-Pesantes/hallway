@@ -63,7 +63,11 @@ pub fn plain(body: &str) -> String {
     lines(body)
         .into_iter()
         .filter(|(k, _)| *k != LineKind::Fence)
-        .map(|(k, line)| if k == LineKind::Code { line.to_string() } else { inline(line, &[]).iter().map(Run::shown).collect() })
+        .map(|(k, line)| match k {
+            LineKind::Code => line.to_string(),
+            LineKind::Rule => "---".to_string(),
+            _ => inline(line, &[]).iter().map(Run::shown).collect(),
+        })
         .collect::<Vec<String>>()
         .join("\n")
 }
@@ -72,7 +76,7 @@ pub fn plain(body: &str) -> String {
 pub fn links(body: &str) -> Vec<String> {
     lines(body)
         .into_iter()
-        .filter(|(k, _)| matches!(k, LineKind::Plain | LineKind::Quote))
+        .filter(|(k, _)| matches!(k, LineKind::Plain | LineKind::Quote | LineKind::Heading(_)))
         .flat_map(|(_, line)| inline(line, &[]))
         .filter_map(|r| r.link)
         .collect()
@@ -84,10 +88,78 @@ pub enum LineKind {
     Plain,
     /// After `> `; the marker is gone from the text.
     Quote,
+    /// Markdown ATX heading (`# Title` .. `###### Title`); the `# ` prefix is gone.
+    Heading(u8),
+    /// Horizontal rule (`---`, `***`, `___`).
+    Rule,
     /// Inside a fenced code block; drawn as it is, no inline markup.
     Code,
     /// The fence itself (`\`\`\``), drawn as nothing or a rule.
     Fence,
+}
+
+/// Parse a Markdown ATX heading (`# `..`###### ` followed by non-empty text).
+/// Never matches `#channel` mentions because a space is required right after the `#`s.
+pub fn parse_heading(line: &str) -> Option<(u8, &str)> {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = trimmed[hashes..].strip_prefix(' ')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    u8::try_from(hashes).ok().map(|lvl| (lvl, rest))
+}
+
+/// Whether `line` is a Markdown horizontal rule (`---`, `***`, `___`, 3+ repeated markers).
+pub fn is_rule(line: &str) -> bool {
+    let t = line.trim();
+    if t.len() < 3 || t.contains('|') {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for c in t.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        if !matches!(c, '-' | '*' | '_') {
+            return false;
+        }
+        if let Some(m) = marker
+            && m != c
+        {
+            return false;
+        }
+        marker = Some(c);
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Split a Markdown pipe-table row (`| a | b |` or `a | b`) into trimmed cell slices.
+pub fn split_table_row(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let has_outer = trimmed.starts_with('|') || trimmed.ends_with('|');
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cells: Vec<&str> = inner.split('|').map(str::trim).collect();
+    if cells.len() >= 2 || (has_outer && !cells.is_empty() && !cells[0].is_empty()) { Some(cells) } else { None }
+}
+
+/// Whether `line` is a Markdown table header separator (`| --- | :---: | ---: |`).
+pub fn is_table_separator(line: &str) -> bool {
+    let Some(cells) = split_table_row(line) else { return false };
+    !cells.is_empty()
+        && cells.iter().all(|c| {
+            let t = c.trim();
+            t.contains('-') && t.bytes().all(|b| matches!(b, b'-' | b':'))
+        })
 }
 
 /// The lines of `body`, each with its kind and its text without the line's own marker.
@@ -102,6 +174,10 @@ pub fn lines(body: &str) -> Vec<(LineKind, &str)> {
             out.push((LineKind::Code, line));
         } else if let Some(rest) = line.strip_prefix("> ").or_else(|| (line == ">").then_some("")) {
             out.push((LineKind::Quote, rest));
+        } else if let Some((lvl, rest)) = parse_heading(line) {
+            out.push((LineKind::Heading(lvl), rest));
+        } else if is_rule(line) {
+            out.push((LineKind::Rule, ""));
         } else {
             out.push((LineKind::Plain, line));
         }
@@ -128,22 +204,36 @@ struct StyleFlags {
     strike: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Delim {
+    Bold,
+    Italic,
+    BoldItalic,
+    Strike,
+    Code,
+}
+
 impl StyleFlags {
-    fn has(self, marker: char) -> bool {
-        match marker {
-            '*' => self.bold,
-            '_' => self.italic,
-            '~' => self.strike,
-            _ => false,
+    fn has_delim(self, d: Delim) -> bool {
+        match d {
+            Delim::Bold => self.bold,
+            Delim::Italic => self.italic,
+            Delim::BoldItalic => self.bold && self.italic,
+            Delim::Strike => self.strike,
+            Delim::Code => false,
         }
     }
 
-    fn with(mut self, marker: char) -> Self {
-        match marker {
-            '*' => self.bold = true,
-            '_' => self.italic = true,
-            '~' => self.strike = true,
-            _ => {}
+    fn with_delim(mut self, d: Delim) -> Self {
+        match d {
+            Delim::Bold => self.bold = true,
+            Delim::Italic => self.italic = true,
+            Delim::BoldItalic => {
+                self.bold = true;
+                self.italic = true;
+            }
+            Delim::Strike => self.strike = true,
+            Delim::Code => {}
         }
         self
     }
@@ -213,19 +303,97 @@ fn match_angle(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize) -
     Some((close + 1, url, label, inner_range))
 }
 
-fn match_delimited(chars: &[(usize, char)], i: usize, boundary: bool, flags: StyleFlags) -> Option<(char, usize)> {
+fn match_md_link(text: &str, chars: &[(usize, char)], i: usize, end_byte: usize) -> Option<(usize, String, String, std::ops::Range<usize>)> {
+    if chars[i].1 != '[' {
+        return None;
+    }
+    let close_b = chars[i + 1..].iter().position(|&(_, x)| x == ']' || x == '[').map(|p| p + i + 1)?;
+    if chars[close_b].1 != ']' || close_b == i + 1 {
+        return None;
+    }
+    if chars.get(close_b + 1).map(|&(_, c)| c) != Some('(') {
+        return None;
+    }
+    let url_start_i = close_b + 2;
+    if !starts_address_indexed(&chars[url_start_i..]) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = url_start_i;
+    while j < chars.len() {
+        match chars[j].1 {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            c if c.is_whitespace() || c.is_control() => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    if depth != 0 || j <= url_start_i {
+        return None;
+    }
+    let url_start_b = chars[url_start_i].0;
+    let url_end_b = byte_at(chars, j, end_byte);
+    let url = &text[url_start_b..url_end_b];
+    if url.len() <= 8 || url.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>')) {
+        return None;
+    }
+    let label_start_b = chars[i + 1].0;
+    let label_end_b = chars[close_b].0;
+    let label = text[label_start_b..label_end_b].to_string();
+    if label.trim().is_empty() {
+        return None;
+    }
+    Some((j + 1, url.to_string(), label, label_start_b..label_end_b))
+}
+
+fn find_closing_run(chars: &[(usize, char)], start: usize, marker: char, len: usize) -> Option<usize> {
+    if start + len > chars.len() {
+        return None;
+    }
+    for pos in start..=(chars.len() - len) {
+        if (0..len).all(|k| chars[pos + k].1 == marker) {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn match_delimited(chars: &[(usize, char)], i: usize, boundary: bool, flags: StyleFlags) -> Option<(Delim, usize, usize)> {
     let c = chars[i].1;
-    if !matches!(c, '*' | '_' | '~' | '`') || !boundary || flags.has(c) {
+    if !matches!(c, '*' | '_' | '~' | '`') || !boundary {
         return None;
     }
-    let end = chars[i + 1..].iter().position(|&(_, x)| x == c).map(|p| p + i + 1)?;
-    if end <= i + 1 || chars[i + 1].1.is_whitespace() {
-        return None;
+    // Check multi-character Markdown delimiters (`***`, `**`, `__`, `~~`) before single ones.
+    let candidates: &[(usize, Delim)] = match c {
+        '*' => &[(3, Delim::BoldItalic), (2, Delim::Bold), (1, Delim::Bold)],
+        '_' => &[(2, Delim::Bold), (1, Delim::Italic)],
+        '~' => &[(2, Delim::Strike), (1, Delim::Strike)],
+        '`' => &[(1, Delim::Code)],
+        _ => &[],
+    };
+    for &(len, delim) in candidates {
+        if flags.has_delim(delim) || i + len >= chars.len() {
+            continue;
+        }
+        if !(0..len).all(|k| chars[i + k].1 == c) {
+            continue;
+        }
+        if chars[i + len].1.is_whitespace() || (len == 1 && chars[i + 1].1 == c) {
+            continue;
+        }
+        let Some(end) = find_closing_run(chars, i + len + 1, c, len) else { continue };
+        if chars.get(end + len).is_some_and(|&(_, n)| n.is_alphanumeric()) {
+            continue;
+        }
+        return Some((delim, len, end));
     }
-    if chars.get(end + 1).is_some_and(|&(_, n)| n.is_alphanumeric()) {
-        return None;
-    }
-    Some((c, end))
+    None
 }
 
 fn match_at_mention(chars: &[(usize, char)], i: usize, boundary: bool, names: &[String]) -> Option<usize> {
@@ -282,7 +450,7 @@ fn parse_spans(
     while i < chars.len() {
         let (byte_i, c) = chars[i];
         let boundary = i == 0 || !chars[i - 1].1.is_alphanumeric();
-        if let Some((next_i, url, label, inner_range)) = match_angle(text, chars, i, end_byte) {
+        if let Some((next_i, url, label, inner_range)) = match_angle(text, chars, i, end_byte).or_else(|| match_md_link(text, chars, i, end_byte)) {
             flush(out, &mut plain_start, byte_i);
             let raw_end = byte_at(chars, next_i, end_byte);
             let channel_link = label.starts_with('#')
@@ -308,20 +476,20 @@ fn parse_spans(
                 continue;
             }
         }
-        if let Some((marker, end)) = match_delimited(chars, i, boundary, flags) {
+        if let Some((delim, len, end)) = match_delimited(chars, i, boundary, flags) {
             flush(out, &mut plain_start, byte_i);
-            let raw_end = byte_at(chars, end + 1, end_byte);
-            let inner_start = chars[i + 1].0;
+            let raw_end = byte_at(chars, end + len, end_byte);
+            let inner_start = chars[i + len].0;
             let inner_end = chars[end].0;
             let group = outer_group.clone().unwrap_or(byte_i..raw_end);
-            if marker == '`' {
+            if matches!(delim, Delim::Code) {
                 let mut run = Run { text: text[inner_start..inner_end].to_string(), code: true, ..Run::default() };
                 flags.apply(&mut run);
                 out.push(Span { group, inner: inner_start..inner_end, run });
             } else {
-                parse_spans(text, &chars[i + 1..end], names, flags.with(marker), Some(group), out);
+                parse_spans(text, &chars[i + len..end], names, flags.with_delim(delim), Some(group), out);
             }
-            i = end + 1;
+            i = end + len;
             continue;
         }
         if let Some(end) = match_at_mention(chars, i, boundary, names) {
@@ -423,5 +591,22 @@ mod tests {
         let link = spans.iter().find(|s| s.run.link.is_some()).expect("link span");
         assert_eq!(&line[link.group.clone()], "<https://example.com|plan>");
         assert_eq!(&line[link.inner.clone()], "plan");
+    }
+
+    #[test]
+    fn pasted_markdown_syntax_parses_double_markers_links_headings_rules_and_tables() {
+        let doc = "## Release\n**bold** ~~old~~ ***both*** [docs](https://example.com/d)\n---\n| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let ls = lines(doc);
+        assert_eq!(ls[0], (LineKind::Heading(2), "Release"));
+        assert_eq!(ls[2], (LineKind::Rule, ""));
+        assert!(super::is_table_separator(ls[4].1));
+        assert_eq!(super::split_table_row(ls[3].1), Some(vec!["A", "B"]));
+
+        let runs = inline(ls[1].1, &[]);
+        assert!(runs.iter().any(|r| r.bold && r.text == "bold"));
+        assert!(runs.iter().any(|r| r.strike && r.text == "old"));
+        assert!(runs.iter().any(|r| r.bold && r.italic && r.text == "both"));
+        assert!(runs.iter().any(|r| r.text == "docs" && r.link.as_deref() == Some("https://example.com/d")));
+        assert_eq!(super::links(doc), vec!["https://example.com/d"]);
     }
 }

@@ -1044,14 +1044,24 @@ fn body_lines(body: &str, w: usize, base: Style, names: &[String], t: &Tokens) -
     for (kind, text) in lines(body) {
         match kind {
             LineKind::Fence => {}
+            LineKind::Rule => {
+                out.push((vec![Span::styled("────────", t.dim())], Vec::new()));
+            }
             LineKind::Code => {
                 for l in wrap(text, w.saturating_sub(2)) {
                     out.push((vec![Span::styled("│ ", t.dim()), Span::styled(l, base.fg(t.accent))], Vec::new()));
                 }
             }
-            LineKind::Quote | LineKind::Plain => {
+            LineKind::Heading(_) | LineKind::Quote | LineKind::Plain => {
                 let quote = kind == LineKind::Quote;
-                let (indent, style) = if quote { (2, base.patch(t.dim()).add_modifier(Modifier::ITALIC)) } else { (0, base) };
+                let heading = matches!(kind, LineKind::Heading(_));
+                let (indent, style) = if quote {
+                    (2, base.patch(t.dim()).add_modifier(Modifier::ITALIC))
+                } else if heading {
+                    (0, base.add_modifier(Modifier::BOLD))
+                } else {
+                    (0, base)
+                };
                 for row in wrap_runs(&inline(text, names), w.saturating_sub(indent)) {
                     let mut spans = if quote { vec![Span::styled("│ ", t.dim())] } else { Vec::new() };
                     let mut links = Vec::new();

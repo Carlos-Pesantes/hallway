@@ -847,3 +847,57 @@ fn composer_toolbar_expands_on_focus_formats_live_and_stages_pasted_images() {
         .any(|r| matches!(r, hallway_engine::TimelineRow::Message(m) if m.body == "*ship it*" && m.images.len() == 1));
     assert!(sent_with_img, "formatted text and pasted inline image arrived together");
 }
+
+#[test]
+fn pasted_markdown_document_renders_formatted_in_composer_and_timeline() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(2);
+
+    let wide = "word ".repeat(50);
+    let unbroken = "x".repeat(220);
+    let md = format!(
+        "## Deploy Plan\n\nCheck **API** in [the runbook](https://example.com/rb).\n\n{wide}\n\n`{unbroken}`\n\n| Service | Region | Owner | Tier | SLA | Notes | State |\n| --- | --- | --- | --- | --- | --- | --- |\n| API Gateway | us-east-1 | Platform Core Team | Tier-1 | 99.99% | Handles all external ingress traffic | Ready |"
+    );
+    h.event(egui::Event::Paste(md.clone()));
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.view().composer.unwrap().draft, md);
+
+    let send_rect = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Send message")).rect();
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Send message")).click();
+    h.run_steps(4);
+    let view = h.state().host.session.view();
+    assert!(
+        view.composer.as_ref().unwrap().draft.is_empty(),
+        "Send message button should send the pasted draft; send_rect={send_rect:?}, notice={:?}, focus={:?}",
+        view.notice,
+        view.focus
+    );
+
+    // Add a reaction to the sent message and verify neither the row nor reactions overflow the viewport.
+    let sent_id = h
+        .state()
+        .host
+        .session
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .rev()
+        .find_map(|r| match r {
+            hallway_engine::TimelineRow::Message(m) if m.body.contains("Deploy Plan") => Some(m.id),
+            _ => None,
+        })
+        .expect("sent markdown message");
+    h.state_mut().host.execute("chat.react", &serde_json::json!({"message": sent_id, "emoji": "👍"})).unwrap();
+    h.run_steps(4);
+
+    let link = h.query_by(|n| n.role() == Role::Link && n.label().as_deref() == Some("the runbook"));
+    assert!(link.is_some(), "pasted Markdown link renders as a clickable Role::Link in the timeline");
+    let link_rect = link.unwrap().rect();
+    assert!(link_rect.right() <= 1280.0, "formatted link must stay within readable width: {link_rect:?}");
+
+    let reaction = h.get_by(|n| n.role() == Role::Button && n.label().as_deref().is_some_and(|l| l.contains("reaction"))).rect();
+    assert!(reaction.right() <= 1280.0, "reactions must stay inside the readable area, got {reaction:?}");
+}

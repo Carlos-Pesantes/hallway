@@ -2165,7 +2165,8 @@ fn rule(ui: &mut Ui, label: &str, color: Color32, theme: &Theme) {
 fn linked_text(ui: &mut Ui, text: &str, size: f32, mentions: &[String], theme: &Theme, actions: &mut Actions) {
     let bold = crate::fonts::has_bold(ui.ctx()).then(|| crate::fonts::bold_family(ui.ctx()));
     let (mut job, links) = crate::markup::layout_links(text, theme, size, mentions, bold.as_ref());
-    job.wrap.max_width = ui.available_width();
+    let max_w = ui.available_width().min(ui.clip_rect().width()).max(40.0);
+    job.wrap.max_width = max_w;
     let galley = ui.painter().layout_job(job);
     let r = ui.add(egui::Label::new(galley.clone()));
     if links.is_empty() {
@@ -2199,20 +2200,79 @@ fn linked_text(ui: &mut Ui, text: &str, size: f32, mentions: &[String], theme: &
     }
 }
 
-/// A message's text.
+/// A message's text. Pipe tables embedded in Markdown messages render as full-width formatted
+/// tables alongside normal prose/mentions/links.
 fn body(ui: &mut Ui, m: &MessageRow, theme: &Theme, actions: &mut Actions) {
-    linked_text(ui, &m.body, BODY, &m.mentions, theme, actions);
+    let segments = split_body_tables(&m.body);
+    if segments.len() == 1 && !segments[0].0 {
+        linked_text(ui, &m.body, BODY, &m.mentions, theme, actions);
+        return;
+    }
+    for (is_table, chunk) in segments {
+        if is_table {
+            ui.add_space(4.0);
+            crate::markdown::render(ui, &chunk, false, theme, actions);
+            ui.add_space(4.0);
+        } else if !chunk.trim().is_empty() {
+            linked_text(ui, &chunk, BODY, &m.mentions, theme, actions);
+        }
+    }
+}
+
+/// Split a message body into alternating `(is_table, text)` segments while ignoring fenced code.
+fn split_body_tables(text: &str) -> Vec<(bool, String)> {
+    use hallway_engine::markup::{is_table_separator, split_table_row};
+    let raw: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let line = raw[i];
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            prose.push(line);
+            i += 1;
+            continue;
+        }
+        if !in_fence && split_table_row(line).is_some() && raw.get(i + 1).is_some_and(|next| is_table_separator(next)) {
+            if !prose.is_empty() {
+                out.push((false, prose.join("\n")));
+                prose.clear();
+            }
+            let start = i;
+            i += 2;
+            while i < raw.len() && split_table_row(raw[i]).is_some() {
+                i += 1;
+            }
+            out.push((true, raw[start..i].join("\n")));
+            continue;
+        }
+        prose.push(line);
+        i += 1;
+    }
+    if !prose.is_empty() || out.is_empty() {
+        out.push((false, prose.join("\n")));
+    }
+    out
 }
 
 fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &mut Actions) {
     let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
     let top = if m.continuation { 1 } else { 6 };
+    // Never let wide message content inflate the row past the visible timeline width, so text,
+    // tables, reactions and hover actions always stay inside the readable area.
+    let row_w = ui.available_width().min(ui.clip_rect().width()).max(120.0);
     // The row's click area is registered before its contents, so a reaction chip or the replies
     // link under the pointer takes the click, not the row.
     let r = ui
         .scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+            ui.set_max_width(row_w);
             Frame::new().fill(fill).corner_radius(4).inner_margin(Margin { left: 8, right: 8, top, bottom: 2 }).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+                let inner_w = (row_w - 16.0).max(100.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+                let body_w = (inner_w - AVATAR - 6.0 - ui.spacing().item_spacing.x * 2.0).max(80.0);
                 // The avatar in a column of its own beside the name and first lines; a message
                 // under another by the same person lines up with its text.
                 ui.horizontal_top(|ui| {
@@ -2224,6 +2284,8 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
                     }
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
+                        ui.set_width(body_w);
+                        ui.set_max_width(body_w);
                         if !m.continuation {
                             ui.horizontal(|ui| {
                                 let author_btn = egui::Button::new(RichText::new(&m.author).strong().size(BODY).color(theme.text)).frame(false);
@@ -2357,7 +2419,8 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
     }
     // Its buttons, at its top right, while the pointer is over it or it is selected.
     // The bar is a layer of its own over the row, so the pointer on it counts as on the row.
-    let corner = r.rect.right_top() + egui::vec2(-8.0, 2.0);
+    let visible_right = r.rect.right().min(ui.clip_rect().right());
+    let corner = egui::pos2(visible_right - 8.0, r.rect.top() + 2.0);
     let bar = ui.scope_id().with(("message-actions", m.id.as_str()));
     let on_bar = ui.ctx().pointer_hover_pos().is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.id == bar));
     if !m.actions.is_empty() && (m.selected || on_bar || ui.rect_contains_pointer(r.rect)) && ui.clip_rect().contains(corner) {

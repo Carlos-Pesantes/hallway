@@ -92,12 +92,28 @@ fn compact_body(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme:
 /// Expanded composer (default once focused): scrollable multi-line live-preview surface above a
 /// dedicated formatting & action toolbar.
 fn expanded_body(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Theme, actions: &mut Actions) {
+    let wrap_w = (ui.available_width().min(ui.clip_rect().width()) - 24.0).max(60.0);
+    let bold = crate::fonts::has_bold(ui.ctx()).then(|| crate::fonts::bold_family(ui.ctx()));
+    let pre = if c.draft.is_empty() {
+        None
+    } else {
+        let doc = build_live_doc(c, theme, bold.as_ref(), wrap_w);
+        let galley = ui.fonts_mut(|f| f.layout_job(doc.job.clone()));
+        Some((doc, galley))
+    };
+    let scroll_h = pre.as_ref().map_or(22.0, |(_, g)| (g.size().y + 2.0).clamp(22.0, MAX_COMPOSER_HEIGHT));
+
     Frame::new().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ScrollArea::vertical().id_salt(("composer-scroll", pane)).max_height(MAX_COMPOSER_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            text_area(ui, c, pane, focused, theme, actions);
-        });
+        ui.set_width(wrap_w);
+        ui.set_max_width(wrap_w);
+        ScrollArea::vertical().id_salt(("composer-scroll", pane)).min_scrolled_height(scroll_h).max_height(scroll_h).auto_shrink([false, true]).show(
+            ui,
+            |ui| {
+                ui.set_width(wrap_w);
+                ui.set_max_width(wrap_w);
+                text_area_with(ui, c, TextCtx { pane, focused, wrap_w }, theme, pre, actions);
+            },
+        );
     });
     // Subtle divider between text surface and bottom formatting bar.
     let rule_rect = ui.available_rect_before_wrap();
@@ -415,8 +431,26 @@ struct LiveDoc {
     quote_lines: Vec<QuoteLineSpan>,
 }
 
+struct TextCtx<'a> {
+    pane: &'a str,
+    focused: bool,
+    wrap_w: f32,
+}
+
 fn text_area(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Theme, actions: &mut Actions) {
-    let wrap_w = ui.available_width().max(60.0);
+    let wrap_w = ui.available_width().min(ui.clip_rect().width()).max(60.0);
+    text_area_with(ui, c, TextCtx { pane, focused, wrap_w }, theme, None, actions);
+}
+
+fn text_area_with(
+    ui: &mut Ui,
+    c: &ComposerView,
+    ctx: TextCtx<'_>,
+    theme: &Theme,
+    pre: Option<(LiveDoc, std::sync::Arc<egui::Galley>)>,
+    actions: &mut Actions,
+) {
+    let TextCtx { pane, focused, wrap_w } = ctx;
     let bold = crate::fonts::has_bold(ui.ctx()).then(|| crate::fonts::bold_family(ui.ctx()));
 
     if c.draft.is_empty() {
@@ -441,8 +475,11 @@ fn text_area(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &T
         return;
     }
 
-    let doc = build_live_doc(c, theme, bold.as_ref(), wrap_w);
-    let galley = ui.fonts_mut(|f| f.layout_job(doc.job));
+    let (doc, galley) = pre.unwrap_or_else(|| {
+        let doc = build_live_doc(c, theme, bold.as_ref(), wrap_w);
+        let galley = ui.fonts_mut(|f| f.layout_job(doc.job.clone()));
+        (doc, galley)
+    });
     let min_h = 22.0f32.max(galley.size().y + 2.0);
     let (rect, r) = ui.allocate_exact_size(Vec2::new(wrap_w, min_h), Sense::click_and_drag());
     let origin = Pos2::new(rect.left(), rect.top() + 1.0);
@@ -640,9 +677,15 @@ impl<'a> LiveBuilder<'a> {
         }
     }
 
-    fn run_fmt(&self, run: &markup::Run, quote: bool) -> TextFormat {
+    fn run_fmt(&self, run: &markup::Run, quote: bool, size: f32, force_bold: bool) -> TextFormat {
         let base = if quote { self.theme.muted } else { self.theme.text };
-        let mut f = self.base_fmt(if run.bold { self.theme.text } else { base }, quote || run.italic, run.code);
+        let is_bold = force_bold || run.bold;
+        let mut f = TextFormat {
+            font_id: FontId::new(if run.code { size - 1.0 } else { size }, if run.code { FontFamily::Monospace } else { FontFamily::Proportional }),
+            color: if is_bold { self.theme.text } else { base },
+            italics: quote || run.italic,
+            ..Default::default()
+        };
         if run.code {
             f.background = self.theme.chip;
             f.color = self.theme.accent;
@@ -650,7 +693,7 @@ impl<'a> LiveBuilder<'a> {
         if run.strike {
             f.strikethrough = Stroke::new(1.0, base);
         }
-        if run.bold {
+        if is_bold {
             match self.bold {
                 Some(fam) if !run.code => f.font_id.family = fam.clone(),
                 _ => f.underline = Stroke::new(0.5, self.theme.text),
@@ -674,7 +717,7 @@ impl<'a> LiveBuilder<'a> {
         f
     }
 
-    fn emit_inline_line(&mut self, content: &str, base_byte: usize, quote: bool) {
+    fn emit_inline_line(&mut self, content: &str, base_byte: usize, quote: bool, size: f32, force_bold: bool) {
         let spans = markup::inline_spans(content, self.mentions);
         let mut idx = 0;
         while idx < spans.len() {
@@ -695,7 +738,7 @@ impl<'a> LiveBuilder<'a> {
                         self.push_mapped(&content[pos..sp.inner.start], base_byte + pos, self.base_fmt(self.theme.muted, false, false));
                     }
                     let start_c = self.char_to_byte.len();
-                    self.push_mapped(&content[sp.inner.clone()], base_byte + sp.inner.start, self.run_fmt(&sp.run, quote));
+                    self.push_mapped(&content[sp.inner.clone()], base_byte + sp.inner.start, self.run_fmt(&sp.run, quote, size, force_bold));
                     if sp.run.code {
                         self.inline_codes.push(InlineCodeSpan { chars: start_c..self.char_to_byte.len() });
                     }
@@ -708,7 +751,7 @@ impl<'a> LiveBuilder<'a> {
                 // Cursor is outside this span: hide markers cleanly (Live Preview).
                 for sp in group_spans {
                     let start_c = self.char_to_byte.len();
-                    self.push_mapped(&content[sp.inner.clone()], base_byte + sp.inner.start, self.run_fmt(&sp.run, quote));
+                    self.push_mapped(&content[sp.inner.clone()], base_byte + sp.inner.start, self.run_fmt(&sp.run, quote, size, force_bold));
                     if sp.run.code {
                         self.inline_codes.push(InlineCodeSpan { chars: start_c..self.char_to_byte.len() });
                     }
@@ -770,17 +813,32 @@ fn build_live_doc(c: &ComposerView, theme: &Theme, bold: Option<&FontFamily>, wr
             } else {
                 b.push_virtual("   ", line_start + prefix_len, b.base_fmt(theme.muted, false, false));
             }
-            b.emit_inline_line(rest, line_start + prefix_len, true);
-        } else if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("• ")) {
+            b.emit_inline_line(rest, line_start + prefix_len, true, BODY, false);
+        } else if let Some((lvl, rest)) = markup::parse_heading(line) {
+            let prefix_len = line.len() - rest.len();
+            let h_size = match lvl {
+                1 => BODY + 3.0,
+                2 => BODY + 2.0,
+                _ => BODY + 1.0,
+            };
+            if b.intersects(line_start..(line_start + prefix_len)) {
+                b.push_mapped(&line[..prefix_len], line_start, b.base_fmt(theme.muted, false, false));
+            }
+            b.emit_inline_line(rest, line_start + prefix_len, false, h_size, true);
+        } else if markup::is_rule(line) {
+            b.push_mapped(line, line_start, b.base_fmt(theme.muted, false, false));
+        } else if let Some(rest) =
+            line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* ")).or_else(|| line.trim_start().strip_prefix("• "))
+        {
             let prefix_len = line.len() - rest.len();
             if b.intersects(line_start..(line_start + prefix_len)) {
                 b.push_mapped(&line[..prefix_len], line_start, b.base_fmt(theme.muted, false, false));
             } else {
                 b.push_virtual("  • ", line_start + prefix_len, b.base_fmt(theme.muted, false, false));
             }
-            b.emit_inline_line(rest, line_start + prefix_len, false);
+            b.emit_inline_line(rest, line_start + prefix_len, false, BODY, false);
         } else {
-            b.emit_inline_line(line, line_start, false);
+            b.emit_inline_line(line, line_start, false, BODY, false);
         }
         if li + 1 < lines.len() {
             b.note_byte(line_end);

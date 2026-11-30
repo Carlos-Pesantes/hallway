@@ -38,9 +38,28 @@ pub fn layout_links(body: &str, theme: &Theme, size: f32, names: &[String], bold
             LineKind::Quote => {
                 // Indented and in the muted colour; no bar glyph, which not every font has.
                 laid.job.append("    ", 0.0, fmt(theme.muted, size, false, false));
-                inline(&mut laid, text, theme, size, true, names, bold);
+                inline(&mut laid, text, theme, LineFmt { size, quote: true, force_bold: false }, names, bold);
             }
-            _ => inline(&mut laid, text, theme, size, false, names, bold),
+            LineKind::Heading(lvl) => {
+                let h_size = match lvl {
+                    1 => size + 3.0,
+                    2 => size + 2.0,
+                    _ => size + 1.0,
+                };
+                inline(&mut laid, text, theme, LineFmt { size: h_size, quote: false, force_bold: true }, names, bold);
+            }
+            LineKind::Rule => {
+                laid.job.append("---", 0.0, fmt(theme.muted, size, false, false));
+            }
+            _ => {
+                let trimmed = text.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+                    laid.job.append("  • ", 0.0, fmt(theme.muted, size, false, false));
+                    inline(&mut laid, rest, theme, LineFmt { size, quote: false, force_bold: false }, names, bold);
+                } else {
+                    inline(&mut laid, text, theme, LineFmt { size, quote: false, force_bold: false }, names, bold);
+                }
+            }
         }
         if i + 1 < lines.len() {
             laid.job.append("\n", 0.0, fmt(theme.text, size, false, false));
@@ -64,17 +83,24 @@ struct Laid {
     links: Vec<LinkAt>,
 }
 
-fn inline(out: &mut Laid, text: &str, theme: &Theme, size: f32, quote: bool, names: &[String], bold: Option<&FontFamily>) {
-    let base = if quote { theme.muted } else { theme.text };
+struct LineFmt {
+    size: f32,
+    quote: bool,
+    force_bold: bool,
+}
+
+fn inline(out: &mut Laid, text: &str, theme: &Theme, style: LineFmt, names: &[String], bold: Option<&FontFamily>) {
+    let base = if style.quote { theme.muted } else { theme.text };
     for run in markup::inline(text, names) {
-        let mut f = fmt(if run.bold { theme.text } else { base }, size, quote || run.italic, run.code);
+        let is_bold = style.force_bold || run.bold;
+        let mut f = fmt(if is_bold { theme.text } else { base }, style.size, style.quote || run.italic, run.code);
         if run.code {
             f.background = theme.chip;
         }
         if run.strike {
             f.strikethrough = egui::Stroke::new(1.0, base);
         }
-        if run.bold {
+        if is_bold {
             match bold {
                 Some(family) if !run.code => f.font_id.family = family.clone(),
                 // No face draws it bold: a hairline under the text stands in, so bold isn't

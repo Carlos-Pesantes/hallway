@@ -157,7 +157,44 @@ pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (St
                     };
                     w.raw(&marker);
                 }
-                "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "table" => w.block(),
+                "p" | "div" => w.block(),
+                "h1" => {
+                    w.block();
+                    w.raw("# ");
+                }
+                "h2" => {
+                    w.block();
+                    w.raw("## ");
+                }
+                "h3" | "h4" | "h5" | "h6" => {
+                    w.block();
+                    w.raw("### ");
+                }
+                "hr" => {
+                    w.block();
+                    w.raw("---");
+                    w.block();
+                }
+                "table" => {
+                    w.block();
+                    w.table_rows = 0;
+                    w.table_cols = 0;
+                    w.in_table = true;
+                }
+                "tr" => {
+                    w.block();
+                    w.table_row_cols = 0;
+                }
+                "th" | "td" => {
+                    if w.in_table {
+                        if w.table_row_cols == 0 {
+                            w.raw("| ");
+                        } else {
+                            w.raw(" | ");
+                        }
+                        w.table_row_cols += 1;
+                    }
+                }
                 "blockquote" => {
                     w.block();
                     w.quote += 1;
@@ -197,7 +234,30 @@ pub fn read_with_mentions(content: &str, html: bool, channel_ids: &[u32]) -> (St
                     w.lists.pop();
                     w.block();
                 }
-                "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr" | "table" => w.block(),
+                "p" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => w.block(),
+                "tr" => {
+                    if w.in_table && w.table_row_cols > 0 {
+                        w.raw(" |");
+                        w.table_cols = w.table_cols.max(w.table_row_cols);
+                        w.block();
+                        if w.table_rows == 0 {
+                            let sep = vec!["---"; w.table_cols].join(" | ");
+                            w.raw(&format!("| {sep} |"));
+                            w.block();
+                        }
+                        w.table_rows += 1;
+                        w.table_row_cols = 0;
+                    } else {
+                        w.block();
+                    }
+                }
+                "table" => {
+                    w.in_table = false;
+                    w.table_rows = 0;
+                    w.table_cols = 0;
+                    w.table_row_cols = 0;
+                    w.block();
+                }
                 "blockquote" => {
                     w.quote = w.quote.saturating_sub(1);
                     w.block();
@@ -231,6 +291,11 @@ struct Writer {
     link: Option<(String, usize)>,
     /// Whitespace seen and not yet written.
     space: bool,
+    /// Table tracking so HTML `<table>` reads back as a Markdown pipe table.
+    in_table: bool,
+    table_rows: usize,
+    table_cols: usize,
+    table_row_cols: usize,
 }
 
 impl Writer {
@@ -401,7 +466,7 @@ pub fn to_html_with_mentions(
     channels: &[HtmlChannel],
     people: &[(String, String)],
 ) -> (String, Vec<Mention>) {
-    use hallway_model::markup::{LineKind, lines};
+    use hallway_model::markup::{LineKind, is_table_separator, lines, split_table_row};
     let mut names: Vec<String> = explicit.iter().map(|(_, shown, _)| shown.clone()).collect();
     names.extend(channels.iter().map(|c| format!("#{}", c.draft_text())));
     names.extend(people.iter().map(|(_, n)| n.clone()));
@@ -421,18 +486,81 @@ pub fn to_html_with_mentions(
             _ => items.join("<br>"),
         });
     };
-    for (kind, line) in lines(text) {
+    let parsed = lines(text);
+    let mut i = 0;
+    while i < parsed.len() {
+        let (kind, line) = parsed[i];
+        if kind == LineKind::Plain
+            && let Some(header) = split_table_row(line)
+            && parsed.get(i + 1).is_some_and(|&(nk, nl)| nk == LineKind::Plain && is_table_separator(nl))
+        {
+            flush(&mut pending, &mut blocks);
+            let mut body_rows = Vec::new();
+            let mut j = i + 2;
+            while let Some(&(rk, rl)) = parsed.get(j) {
+                if rk != LineKind::Plain {
+                    break;
+                }
+                let Some(cells) = split_table_row(rl) else { break };
+                body_rows.push(cells);
+                j += 1;
+            }
+            let mut tbl = String::from("<table><thead><tr>");
+            for cell in &header {
+                let h = inline_html(cell, &names, explicit, &mut unused_explicit, channels, people, &mut mentions);
+                tbl.push_str(&format!("<th>{h}</th>"));
+            }
+            tbl.push_str("</tr></thead>");
+            if !body_rows.is_empty() {
+                tbl.push_str("<tbody>");
+                for row in &body_rows {
+                    tbl.push_str("<tr>");
+                    for col in 0..header.len() {
+                        let cell = row.get(col).copied().unwrap_or("");
+                        let h = inline_html(cell, &names, explicit, &mut unused_explicit, channels, people, &mut mentions);
+                        tbl.push_str(&format!("<td>{h}</td>"));
+                    }
+                    tbl.push_str("</tr>");
+                }
+                tbl.push_str("</tbody>");
+            }
+            tbl.push_str("</table>");
+            blocks.push(tbl);
+            i = j;
+            continue;
+        }
         let (k, content) = match kind {
             LineKind::Fence => {
                 // A fence starts or ends a block either way.
                 flush(&mut pending, &mut blocks);
+                i += 1;
+                continue;
+            }
+            LineKind::Heading(lvl) => {
+                flush(&mut pending, &mut blocks);
+                let tag = lvl.clamp(1, 3);
+                let h = inline_html(line, &names, explicit, &mut unused_explicit, channels, people, &mut mentions);
+                blocks.push(format!("<h{tag}>{h}</h{tag}>"));
+                i += 1;
+                continue;
+            }
+            LineKind::Rule => {
+                flush(&mut pending, &mut blocks);
+                blocks.push("<hr>".to_string());
+                i += 1;
                 continue;
             }
             LineKind::Code => ("code", escape(line)),
             LineKind::Quote => ("quote", inline_html(line, &names, explicit, &mut unused_explicit, channels, people, &mut mentions)),
             LineKind::Plain => match list_item(line) {
-                Some((ordered, rest)) => {
-                    (if ordered { "ol" } else { "ul" }, inline_html(rest, &names, explicit, &mut unused_explicit, channels, people, &mut mentions))
+                Some((ordered, task, rest)) => {
+                    let h = inline_html(rest, &names, explicit, &mut unused_explicit, channels, people, &mut mentions);
+                    let item = match task {
+                        Some(true) => format!("☑ {h}"),
+                        Some(false) => format!("☐ {h}"),
+                        None => h,
+                    };
+                    (if ordered { "ol" } else { "ul" }, item)
                 }
                 None => ("plain", inline_html(line, &names, explicit, &mut unused_explicit, channels, people, &mut mentions)),
             },
@@ -441,12 +569,23 @@ pub fn to_html_with_mentions(
             flush(&mut pending, &mut blocks);
         }
         pending.push((k, content));
+        i += 1;
     }
     flush(&mut pending, &mut blocks);
     // Blocks of their own need no <br> between them; plain runs do.
     let mut out = String::new();
     for (i, b) in blocks.iter().enumerate() {
-        let block = |s: &str| s.starts_with("<blockquote>") || s.starts_with("<ul>") || s.starts_with("<ol>") || s.starts_with("<pre>");
+        let block = |s: &str| {
+            s.starts_with("<blockquote>")
+                || s.starts_with("<ul>")
+                || s.starts_with("<ol>")
+                || s.starts_with("<pre>")
+                || s.starts_with("<h1")
+                || s.starts_with("<h2")
+                || s.starts_with("<h3")
+                || s.starts_with("<hr")
+                || s.starts_with("<table")
+        };
         if i > 0 && !block(b) && !block(&blocks[i - 1]) {
             out.push_str("<br>");
         }
@@ -455,17 +594,25 @@ pub fn to_html_with_mentions(
     (out, mentions)
 }
 
-/// `- x`, `* x`, `• x` (bullets) or `1. x` / `1) x` (numbers): whether numbered, and the text.
-fn list_item(line: &str) -> Option<(bool, &str)> {
-    if let Some(rest) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("• ")) {
-        return Some((false, rest));
+/// `- x`, `* x`, `• x` (bullets, optionally indented or with `[ ]`/`[x]` task box) or
+/// `1. x` / `1) x` (numbers): `(ordered, task_done, text)`.
+fn list_item(line: &str) -> Option<(bool, Option<bool>, &str)> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")).or_else(|| trimmed.strip_prefix("• ")) {
+        if let Some(r) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+            return Some((false, Some(true), r));
+        }
+        if let Some(r) = rest.strip_prefix("[ ] ") {
+            return Some((false, Some(false), r));
+        }
+        return Some((false, None, rest));
     }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 || digits > 3 {
         return None;
     }
-    let rest = &line[digits..];
-    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).map(|r| (true, r))
+    let rest = &trimmed[digits..];
+    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")).map(|r| (true, None, r))
 }
 
 fn inline_html(
@@ -760,5 +907,26 @@ mod tests {
         let html = to_html("check *_bold italic_* now");
         assert!(html.contains("<b><i>bold italic</i></b>"), "{html}");
         assert_eq!(to_markup(&html, true), "check *_bold italic_* now");
+    }
+
+    #[test]
+    fn pasted_markdown_document_converts_to_teams_html_and_round_trips() {
+        let md = "## Release Notes\n\nShip **v2** (~~v1~~) — see [runbook](https://example.com/rb).\n\n- [x] Build\n- [ ] Deploy\n\n| Service | Status |\n| --- | --- |\n| **API** | `ok` |\n\n---";
+        let html = to_html(md);
+        for tag in [
+            "<h2>Release Notes</h2>",
+            "<b>v2</b>",
+            "<s>v1</s>",
+            "<a href=\"https://example.com/rb\">runbook</a>",
+            "<ul><li>☑ Build</li><li>☐ Deploy</li></ul>",
+            "<table><thead><tr><th>Service</th><th>Status</th></tr></thead><tbody><tr><td><b>API</b></td><td><code>ok</code></td></tr></tbody></table>",
+            "<hr>",
+        ] {
+            assert!(html.contains(tag), "missing {tag} in {html}");
+        }
+        let back = to_markup(&html, true);
+        assert!(back.contains("## Release Notes"), "{back}");
+        assert!(back.contains("| Service | Status |\n| --- | --- |\n| *API* | `ok` |"), "{back}");
+        assert!(back.contains("---"), "{back}");
     }
 }
