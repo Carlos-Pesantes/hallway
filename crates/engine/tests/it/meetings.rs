@@ -34,3 +34,31 @@ fn a_meeting_chat_and_a_meeting_link_both_join() {
     let mut plain = Harness::new("busy-org");
     assert!(plain.try_run("meeting.join", json!({})).is_err(), "nothing to join says so");
 }
+
+#[test]
+fn a_calendar_meeting_without_messages_shows_in_meetings_and_is_not_unread() {
+    let mut s = Scenario::load("new-user").unwrap();
+    let cal_id = ConversationId::new("19:meeting_upcoming@thread.v2");
+    s.conversations.push(hallway_model::Conversation {
+        id: cal_id.clone(),
+        kind: hallway_model::ConversationKind::Group,
+        name: Some("Design critique".into()),
+        members: vec![s.me.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some("https://teams.microsoft.com/l/meetup-join/19%3ameeting_upcoming%40thread.v2/0".into()),
+        meeting_at: Some(s.now + chrono::Duration::days(1)),
+        primary: false,
+        meeting: true,
+        last_message: None,
+    });
+    let mut h = Harness::with(s);
+    h.run("browse.open", json!({"kind": "meetings"}));
+    let b = h.view().browser.expect("meetings browser");
+    assert_eq!(b.rows.len(), 1);
+    assert_eq!(b.rows[0].label, "Design critique");
+    assert_eq!(b.rows[0].when.as_deref(), Some("Tomorrow"));
+    assert!(!b.rows[0].unread, "a scheduled meeting with no messages is not unread");
+}

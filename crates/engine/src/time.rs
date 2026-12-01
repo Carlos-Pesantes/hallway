@@ -177,12 +177,14 @@ impl Local {
         }
     }
 
-    /// When a thread last had a reply: the time today, "Yesterday", or "Nov 3" / "3 Nov".
+    /// When a thread last had a reply or a meeting is scheduled: the time today, "Yesterday",
+    /// "Tomorrow", or "Nov 3" / "3 Nov".
     pub(crate) fn short(&self, t: DateTime<Utc>, now: DateTime<Utc>) -> String {
         let (d, today) = (self.date(t), self.date(now));
         match (today - d).num_days() {
             0 => self.clock(t),
             1 => "Yesterday".into(),
+            -1 => "Tomorrow".into(),
             _ => d.format(if self.dates == Dates::MonthDay { "%b %-d" } else { "%-d %b" }).to_string(),
         }
     }
@@ -215,6 +217,9 @@ mod tests {
         assert!(l.day(back(3), today).starts_with("Saturday"));
         assert!(!l.day(back(40), today).contains("2026"));
         assert!(l.day(back(400), today).contains("2025"));
+        let now = Utc.with_ymd_and_hms(2026, 11, 24, 15, 0, 0).unwrap();
+        assert_eq!(l.short(now + chrono::Duration::days(1), now), "Tomorrow");
+        assert_eq!(l.short(now - chrono::Duration::days(1), now), "Yesterday");
     }
 
     #[test]

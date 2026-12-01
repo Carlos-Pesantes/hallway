@@ -28,6 +28,11 @@ pub fn shots_for(scenario: &Scenario) -> Vec<Shot> {
         Shot { name: "wide", steps: vec![], size: (200, 50) },
         Shot { name: "browse-channels", steps: vec![step("browse.open", json!({})), step("browse.move", json!({"delta": 3}))], size: (120, 32) },
         Shot { name: "chat-history", steps: vec![step("browse.open", json!({"kind": "chats"}))], size: (120, 32) },
+        Shot {
+            name: "chat-history-search",
+            steps: vec![step("browse.open", json!({"kind": "chats"})), step("browse.setQuery", json!({"query": "de"}))],
+            size: (120, 32),
+        },
         Shot { name: "meetings-history", steps: vec![step("browse.open", json!({"kind": "meetings"}))], size: (120, 32) },
         Shot {
             name: "emoji-picker",
@@ -84,6 +89,19 @@ pub fn shots_for(scenario: &Scenario) -> Vec<Shot> {
         shots.push(Shot {
             name: "failed-send",
             steps: vec![step("composer.setText", json!({"text": "Hello?"})), step("composer.send", json!({}))],
+            size: (120, 32),
+        });
+    }
+    if let Some((conv, img)) = scenario
+        .messages
+        .iter()
+        .flat_map(|m| m.images.iter().map(move |i| (&m.conversation, i)))
+        .find(|(_, i)| i.link.is_some())
+        .or_else(|| scenario.messages.iter().find_map(|m| m.images.first().map(|i| (&m.conversation, i))))
+    {
+        shots.push(Shot {
+            name: "picture-viewer",
+            steps: vec![step("nav.select", json!({"conversation": conv})), step("image.open", json!({"image": img.id}))],
             size: (120, 32),
         });
     }

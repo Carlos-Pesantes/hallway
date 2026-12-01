@@ -141,6 +141,11 @@ enum Job {
         list: ChatList,
         round: u64,
     },
+    /// Calendar events from `/me/calendarView` (best-effort during listing) so Teams meetings
+    /// whose chat hasn't been listed or never had a message still appear under Meetings.
+    CalendarView {
+        round: u64,
+    },
     /// A page of older chats (`moreChats`).
     OlderChats {
         list: ChatList,
@@ -344,6 +349,10 @@ struct Listing {
     channel_calls: usize,
     /// Chat list pages being read now.
     chat_calls: usize,
+    /// Calendar view pages being read now (best-effort, never fails listing).
+    calendar_calls: usize,
+    /// Calendar view pages read so far in this listing round.
+    calendar_pages: usize,
     /// What could not be listed and why, if something couldn't.
     missing: Option<(&'static str, String)>,
     /// The chat lists' next pages, from the snapshot.
@@ -390,6 +399,8 @@ pub struct GraphProvider {
     /// Chats as the two chat lists describe them: with members, and with the last message.
     chats: HashMap<String, wire::Chat>,
     previews: HashMap<String, wire::Chat>,
+    /// Teams meetings found on the user's calendar (`/me/calendarView`), keyed by chat id.
+    calendar: HashMap<String, CalendarMeeting>,
     me: Option<PersonId>,
     tenant: Option<String>,
     targets: HashMap<ConversationId, Target>,
@@ -415,6 +426,23 @@ struct ChannelDetailsFetch {
     details: hallway_model::ChannelDetails,
     pending: usize,
 }
+
+/// One Teams meeting discovered from `/me/calendarView`, collapsed across recurring occurrences
+/// to the soonest upcoming (or most recent past) instance.
+#[derive(Clone, Debug)]
+struct CalendarMeeting {
+    subject: Option<String>,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    join_url: String,
+    attendees: Vec<String>,
+}
+
+/// How far back and ahead `/me/calendarView` looks for Teams meetings.
+const CALENDAR_PAST_DAYS: i64 = 30;
+const CALENDAR_AHEAD_DAYS: i64 = 14;
+/// Most `/me/calendarView` pages followed per listing so very busy calendars stay bounded.
+const CALENDAR_MAX_PAGES: usize = 10;
 
 /// Most people a directory search answers with.
 const FIND_PEOPLE: u32 = 10;
@@ -471,6 +499,7 @@ impl GraphProvider {
             teams: Vec::new(),
             chats: HashMap::new(),
             previews: HashMap::new(),
+            calendar: HashMap::new(),
             me: None,
             tenant: None,
             targets: HashMap::new(),
@@ -714,6 +743,11 @@ impl GraphProvider {
                     self.pump_listing();
                 }
             }
+            // Calendar enrichment is best-effort: tenants or existing tokens without
+            // `Calendars.Read` silently keep chat-listed meetings without failing the listing.
+            Job::CalendarView { round } => {
+                self.finish_calendar(round);
+            }
             // Associated teams (via shared channels) are best-effort: never fail the snapshot if
             // a tenant restricts or lacks the endpoint.
             Job::AssociatedTeams => {
@@ -802,6 +836,10 @@ impl GraphProvider {
         };
         let reread = matches!(job, Job::Reread { .. });
         let associated_teams = matches!(job, Job::AssociatedTeams);
+        let calendar_round = match job {
+            Job::CalendarView { round } => Some(round),
+            _ => None,
+        };
         let result = match job {
             Job::Refresh => Ok(()),
             Job::Me => parse::<wire::User>(text).map(|u| self.with_build(|b| b.me = Some(u))),
@@ -811,6 +849,7 @@ impl GraphProvider {
             Job::Channels { team, round, all } => parse::<wire::Page<wire::Channel>>(text).map(|p| self.on_channels(&team, round, all, p)),
             Job::Chats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, None)),
             Job::MoreChats { list, round } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_chats(p, list, Some(round))),
+            Job::CalendarView { round } => parse::<wire::Page<wire::CalendarEvent>>(text).map(|p| self.on_calendar_view(p, round)),
             Job::OlderChats { list } => parse::<wire::Page<wire::Chat>>(text).map(|p| self.on_older_chats(p, list)),
             Job::Presence => parse::<wire::Page<wire::Presence>>(text).map(|p| self.on_presence(p)),
             Job::Messages { conversation, before } => {
@@ -963,7 +1002,9 @@ impl GraphProvider {
         };
         if let Err(e) = result {
             let error = format!("unexpected answer from Microsoft Graph: {e}");
-            if associated_teams {
+            if let Some(round) = calendar_round {
+                self.finish_calendar(round);
+            } else if associated_teams {
                 // Best-effort snapshot enrichment.
             } else if part {
                 self.with_build(|b| {
@@ -1061,6 +1102,7 @@ impl GraphProvider {
                 last_activity: None,
                 last_read_at: None,
                 meeting_url: None,
+                meeting_at: None,
                 primary,
                 meeting: false,
                 last_message: None,
@@ -1211,17 +1253,24 @@ impl GraphProvider {
             Some("oneOnOne") => ConversationKind::Direct,
             _ => ConversationKind::Group,
         };
-        let meeting = chat.chat_type.as_deref() == Some("meeting");
+        let cal = self.calendar.get(id);
+        let meeting = chat.chat_type.as_deref() == Some("meeting") || cal.is_some();
         let conversation = Conversation {
             id: ConversationId::new(chat.id.clone()),
             kind,
-            name: chat.topic.clone().filter(|t| !t.trim().is_empty()),
+            name: chat.topic.clone().filter(|t| !t.trim().is_empty()).or_else(|| cal.and_then(|m| m.subject.clone())),
             members,
             last_read: None,
             muted: false,
             last_activity: preview.and_then(|p| p.last_message_preview.as_ref()).and_then(|p| activity_of(p, meeting)),
             last_read_at: viewpoint.and_then(|v| v.last_message_read_date_time),
-            meeting_url: chat.online_meeting_info.clone().and_then(|m| m.join_web_url).filter(|u| u.starts_with("https://")),
+            meeting_url: chat
+                .online_meeting_info
+                .clone()
+                .and_then(|m| m.join_web_url)
+                .filter(|u| u.starts_with("https://"))
+                .or_else(|| cal.map(|m| m.join_url.clone())),
+            meeting_at: cal.map(|m| m.start),
             primary: false,
             meeting,
             last_message: preview.and_then(|p| p.last_message_preview.as_ref()).filter(|p| is_message(p)).and_then(last_message),
@@ -1377,7 +1426,143 @@ impl GraphProvider {
         for (list, url) in next {
             self.start(Job::MoreChats { list, round }, Request::get(url));
         }
+        self.start_calendar(round);
         self.pump_listing();
+    }
+
+    /// Ask `/me/calendarView` for Teams meetings from the past month through the next two weeks,
+    /// best-effort alongside channel and chat listing.
+    fn start_calendar(&mut self, round: u64) {
+        self.calendar.clear();
+        self.listing.calendar_pages = 0;
+        self.listing.calendar_calls = 1;
+        let now = self.clock.now();
+        let start = (now - Duration::days(CALENDAR_PAST_DAYS)).min(self.listing.since.unwrap_or(now));
+        let end = now + Duration::days(CALENDAR_AHEAD_DAYS);
+        let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let path = format!(
+            "/me/calendarView?startDateTime={}&endDateTime={}&$select=id,subject,start,end,isOnlineMeeting,isCancelled,onlineMeetingProvider,onlineMeeting,organizer,attendees&$top=50",
+            fmt(start),
+            fmt(end)
+        );
+        let req = Request::get(self.url(&path)).header("Prefer", "outlook.timezone=\"UTC\"");
+        self.start(Job::CalendarView { round }, req);
+    }
+
+    fn on_calendar_view(&mut self, page: wire::Page<wire::CalendarEvent>, round: u64) {
+        if round != self.listing.round {
+            return;
+        }
+        let now = self.clock.now();
+        self.listing.calendar_pages += 1;
+        for ev in page.value {
+            if ev.is_cancelled || !ev.is_online_meeting {
+                continue;
+            }
+            let Some(join_url) = ev.online_meeting.and_then(|m| m.join_url).filter(|u| u.starts_with("https://")) else {
+                continue;
+            };
+            let Some(chat_id) = self.chat_id_for_join_url(&join_url).or_else(|| crate::previews::meeting_chat_id(&join_url)) else {
+                continue;
+            };
+            let Some(start) = ev.start.as_ref().and_then(map::parse_utc_date_time) else {
+                continue;
+            };
+            let end = ev.end.as_ref().and_then(map::parse_utc_date_time).unwrap_or(start);
+            let subject = ev.subject.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let mut attendees = Vec::new();
+            if let Some(name) =
+                ev.organizer.and_then(|r| r.email_address).and_then(|e| e.name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+            {
+                attendees.push(name);
+            }
+            for a in ev.attendees {
+                if let Some(name) = a.email_address.and_then(|e| e.name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                    && !attendees.iter().any(|n| n.eq_ignore_ascii_case(&name))
+                {
+                    attendees.push(name);
+                }
+            }
+            let candidate = CalendarMeeting { subject, start, end, join_url, attendees };
+            match self.calendar.get(&chat_id) {
+                Some(existing) if !prefer_occurrence(&candidate, existing, now) => {}
+                _ => {
+                    self.calendar.insert(chat_id, candidate);
+                }
+            }
+        }
+        match page.next_link {
+            Some(next) if self.listing.calendar_pages < CALENDAR_MAX_PAGES => {
+                let req = Request::get(next).header("Prefer", "outlook.timezone=\"UTC\"");
+                self.start(Job::CalendarView { round }, req);
+            }
+            _ => self.finish_calendar(round),
+        }
+    }
+
+    fn finish_calendar(&mut self, round: u64) {
+        if round != self.listing.round {
+            return;
+        }
+        let mut ids: Vec<String> = self.calendar.keys().cloned().collect();
+        ids.sort();
+        let mut conversations = Vec::new();
+        let mut people = Vec::new();
+        for chat_id in ids {
+            if self.chats.contains_key(&chat_id) {
+                if let Some((c, who)) = self.chat_conversation(&chat_id) {
+                    conversations.push(c);
+                    people.extend(who);
+                }
+            } else if let Some(m) = self.calendar.get(&chat_id).cloned() {
+                conversations.push(self.calendar_conversation(&chat_id, &m));
+            }
+        }
+        self.learn(people);
+        if !conversations.is_empty() {
+            self.out.push(ProviderEvent::Conversations { conversations, last: false, missing: false });
+        }
+        self.listing.calendar_calls = self.listing.calendar_calls.saturating_sub(1);
+        self.pump_listing();
+    }
+
+    fn chat_id_for_join_url(&self, join_url: &str) -> Option<String> {
+        let needle = join_url.trim_end_matches('/');
+        self.chats.values().find_map(|c| {
+            let url = c.online_meeting_info.as_ref()?.join_web_url.as_deref()?.trim_end_matches('/');
+            (url == needle).then(|| c.id.clone())
+        })
+    }
+
+    fn calendar_conversation(&mut self, chat_id: &str, m: &CalendarMeeting) -> Conversation {
+        let id = ConversationId::new(chat_id.to_string());
+        self.targets.insert(id.clone(), Target::Chat(chat_id.to_string()));
+        let mut members: Vec<PersonId> = Vec::new();
+        if let Some(me) = &self.me {
+            members.push(me.clone());
+        }
+        for name in &m.attendees {
+            if let Some(p) = self.people.values().find(|p| p.display_name.eq_ignore_ascii_case(name))
+                && !members.contains(&p.id)
+            {
+                members.push(p.id.clone());
+            }
+        }
+        Conversation {
+            id,
+            kind: ConversationKind::Group,
+            name: m.subject.clone(),
+            members,
+            last_read: None,
+            muted: false,
+            last_activity: None,
+            last_read_at: None,
+            meeting_url: Some(m.join_url.clone()),
+            meeting_at: Some(m.start),
+            primary: false,
+            meeting: true,
+            last_message: None,
+        }
     }
 
     /// Keep the listing going a few teams at a time; report the end.
@@ -1393,7 +1578,7 @@ impl GraphProvider {
             let round = self.listing.round;
             self.start(Job::Channels { team, round, all: true }, Request::get(url));
         }
-        if self.listing.channel_calls == 0 && self.listing.chat_calls == 0 && self.listing.teams.is_empty() {
+        if self.listing.channel_calls == 0 && self.listing.chat_calls == 0 && self.listing.calendar_calls == 0 && self.listing.teams.is_empty() {
             self.listing.running = false;
             let missing = self.listing.missing.take();
             if let Some((what, error)) = &missing {
@@ -2028,6 +2213,7 @@ impl GraphProvider {
             last_activity: None,
             last_read_at: None,
             meeting_url: None,
+            meeting_at: None,
             primary: false,
             meeting: false,
             last_message: None,
@@ -2098,6 +2284,7 @@ impl Provider for GraphProvider {
                     self.build = Some(Build { parts: 4 + lists.len(), ..Build::default() });
                     self.chats.clear();
                     self.previews.clear();
+                    self.calendar.clear();
                     // A listing under way belongs to the last snapshot: drop it.
                     self.listing = Listing { round: self.listing.round + 1, ..Listing::default() };
                     let parts = [
@@ -2323,6 +2510,18 @@ fn last_message(p: &wire::Preview) -> Option<hallway_model::LastMessage> {
     }
     let author = p.from.as_ref().and_then(|f| f.user.as_ref()).and_then(|u| u.id.clone()).map(PersonId::new);
     Some(hallway_model::LastMessage { author, text })
+}
+
+/// Whether `candidate` is a better calendar occurrence to represent a recurring meeting chat than
+/// `existing`: prefer the soonest active/upcoming occurrence (`end >= now`), otherwise the most
+/// recent past occurrence.
+fn prefer_occurrence(candidate: &CalendarMeeting, existing: &CalendarMeeting, now: DateTime<Utc>) -> bool {
+    match (candidate.end >= now, existing.end >= now) {
+        (true, true) => candidate.start < existing.start,
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => candidate.start > existing.start,
+    }
 }
 
 /// Extract `groupId` from a Teams channel `webUrl` so incoming shared channels route message

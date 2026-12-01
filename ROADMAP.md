@@ -93,6 +93,12 @@ Driven by daily use on a real account; what is still missing is ranked in docs/d
       remind me about a message (`chat.remind`), roamed conversation mute (`sidebar.mute`),
       hide chat in Teams (`chat.hide` / `hideForUser`), people profile cards (`profile.open`),
       and pinned chat messages (`pinned.open`)
+- [x] Meetings from the calendar (`/me/calendarView`, `Calendars.Read` requested on sign-in and
+      used best-effort during listing) so unlisted or messageless Teams meetings appear under
+      Meetings and "All meetings", recurring occurrences collapse to the soonest upcoming or most
+      recent past one, and existing meeting chats are enriched without false unreads
+- [x] Visual and accessibility review of desktop picture viewer and grouped search (light and dark
+      offscreen PNGs; scrollable quick switcher, pill group tabs, viewer viewport fit & roles)
 
 ## Phase 4: live updates
 - [x] Checking without a relay (`watchConversations`, the `checks` capability): the open

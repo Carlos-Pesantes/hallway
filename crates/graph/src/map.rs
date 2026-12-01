@@ -206,7 +206,7 @@ pub fn status_message(msg: Option<&wire::PresenceStatusMessage>) -> (Option<Stri
     (text, expires)
 }
 
-fn parse_utc_date_time(dt: &wire::DateTimeZone) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_utc_date_time(dt: &wire::DateTimeZone) -> Option<DateTime<Utc>> {
     let raw = dt.date_time.as_deref()?.trim();
     if raw.is_empty() {
         return None;

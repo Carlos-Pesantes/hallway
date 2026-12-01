@@ -156,6 +156,7 @@ impl Builder {
             last_activity: None,
             last_read_at: None,
             meeting_url: None,
+            meeting_at: None,
             primary: false,
             meeting: false,
             last_message: None,

@@ -59,11 +59,13 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
 - ~~**Channel details**~~ Done: `channel.details` (header "Details" button, right-click menu, or
   `/details`) shows channel description, membership type, members (with graceful fallback to recent
   participants when `ChannelMember.Read.All` isn't granted), and files from `filesFolder`.
-- **Meetings from the calendar.** The meetings history lists meeting chats, going back as far
-  as the chats are listed; a meeting whose chat hasn't been listed yet (or never had a message)
-  isn't there. The calendar (`/me/calendarView`, with each event's online meeting and so its
-  chat) would fill it in, but needs `Calendars.Read`, which the app doesn't ask for yet: a new
-  permission means everyone signs in again, and an administrator may have to consent. Medium.
+- ~~**Meetings from the calendar.**~~ Done: `Calendars.Read` is requested on new sign-ins, and
+  background listing queries `/me/calendarView` (30 days back through 14 days ahead, best-effort so
+  existing sign-ins or tenants without `Calendars.Read` keep working quietly). Teams meetings whose
+  chat hasn't been listed or never had a message appear under Meetings and "All meetings" without
+  showing falsely unread; recurring meetings collapse to the soonest active/upcoming occurrence (or
+  most recent past one), and existing meeting chats are enriched with calendar subject, start time,
+  and join link.
 - **External web link previews** (done on desktop and terminal): non-Microsoft `https://` links
   fetch OpenGraph / `<title>` metadata and `og:image` thumbnails through an unauthenticated,
   SSRF-guarded worker pool in `crates/net` (no Microsoft tokens leave Microsoft hosts; enabled by
@@ -113,8 +115,11 @@ Done items move to ROADMAP.md. Graph limits that can't be closed in the core are
   and messages in the timeline.
 - ~~**A "Jump to…" button**~~ Done: shown at the top of the terminal sidebar, opening the quick
   switcher on click just like on the desktop.
-- **The desktop picture viewer and grouped search** were built alongside the terminal's and are
-  checked by tests, but not yet looked at on screen. Review.
+- ~~**The desktop picture viewer and grouped search**~~ Done: added `picture-viewer` and
+  `chat-history-search` review shots, inspected light and dark desktop renders and accessibility
+  trees, wrapped quick switcher results in a viewport-bounded scroll area with backdrop dismissal,
+  styled grouped search tabs distinctly from the `Tab jumps` hint, and added viewport chrome
+  margins, upscale capping, heading/button roles, and shortcut hints to the picture viewer.
 
 ## Can't be closed in the core
 

@@ -46,6 +46,7 @@ pub const SCOPES: &[&str] = &[
     "Files.ReadWrite.All",
     "Tasks.ReadWrite",
     "OnlineMeetings.ReadWrite",
+    "Calendars.Read",
 ];
 
 /// Asked for only with `login --channel-edits`: editing and deleting your own messages in
@@ -77,6 +78,7 @@ pub const SCOPE_DETAILS: &[ScopeInfo] = &[
     ScopeInfo { name: "Files.ReadWrite.All", purpose: "Upload and preview shared files", admin_consent: false, optional: false },
     ScopeInfo { name: "Tasks.ReadWrite", purpose: "Create /remind tasks in To Do", admin_consent: false, optional: false },
     ScopeInfo { name: "OnlineMeetings.ReadWrite", purpose: "Create /meet links", admin_consent: false, optional: false },
+    ScopeInfo { name: "Calendars.Read", purpose: "Include Teams meetings from your calendar", admin_consent: false, optional: false },
     ScopeInfo {
         name: "ChannelMessage.ReadWrite",
         purpose: "Edit and delete your own channel messages (opt-in)",
