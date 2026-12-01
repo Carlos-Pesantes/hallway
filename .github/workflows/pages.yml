@@ -31,7 +31,7 @@ jobs:
     name: Build hallway-web
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,15 +44,16 @@ jobs:
           key: pages-web
 
       - name: Setup GitHub Pages
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
 
       - name: Build web bundle
+        working-directory: apps/hallway-web
         run: |
-          trunk build --release --public-url ./ --dist out/web apps/hallway-web/index.html
-          touch out/web/.nojekyll
+          trunk build --release --public-url ./ --dist ../../out/web index.html
+          touch ../../out/web/.nojekyll
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: out/web
 
@@ -66,4 +67,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

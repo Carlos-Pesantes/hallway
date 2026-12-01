@@ -149,7 +149,8 @@ fn wasm() -> Result<(), String> {
 /// page's loader; serve that folder over HTTPS or from localhost (docs/web.md).
 fn web() -> Result<(), String> {
     let status = Command::new("trunk")
-        .args(["build", "--release", "--dist", "out/web", "apps/hallway-web/index.html"])
+        .current_dir("apps/hallway-web")
+        .args(["build", "--release", "--public-url", "./", "--dist", "../../out/web", "index.html"])
         .status()
         .map_err(|e| format!("trunk: {e} (install it with `cargo install trunk --locked`)"))?;
     if status.success() { Ok(()) } else { Err("trunk build failed".into()) }

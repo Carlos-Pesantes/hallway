@@ -32,7 +32,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       create_release: ${{ steps.meta.outputs.create_release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve version and validate tag
         id: meta
@@ -99,7 +99,7 @@ jobs:
             deb_arch: ""
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
@@ -160,7 +160,7 @@ jobs:
             -OutDir dist
 
       - name: Upload target artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -172,7 +172,7 @@ jobs:
     needs: preflight
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -189,12 +189,12 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           BUNDLE_NAME="hallway-web-${TAG}"
-          mkdir -p dist
-          trunk build --release --public-url ./ --dist "out/${BUNDLE_NAME}" apps/hallway-web/index.html
+          mkdir -p dist out
+          (cd apps/hallway-web && trunk build --release --public-url ./ --dist "../../out/${BUNDLE_NAME}" index.html)
           tar -C out -czf "dist/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
 
       - name: Upload web bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-web
           path: dist/*.tar.gz
@@ -209,7 +209,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
