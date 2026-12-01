@@ -2330,6 +2330,8 @@ fn split_body_tables(text: &str) -> Vec<(bool, String)> {
 
 fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &mut Actions) {
     let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
+    // The hover highlight is painted under the row once its rect is known (below).
+    let hover_bg = ui.painter().add(egui::Shape::Noop);
     let top = if m.continuation { 1 } else { 6 };
     // Never let wide message content inflate the row past the visible timeline width, so text,
     // tables, reactions and hover actions always stay inside the readable area.
@@ -2467,6 +2469,9 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
             });
         })
         .response;
+    if !m.selected && ui.rect_contains_pointer(r.rect) {
+        ui.painter().set(hover_bg, egui::Shape::rect_filled(r.rect, 4, theme.chip));
+    }
     if m.mentions_me {
         // Subtle left gutter matching the terminal app (`▎`) instead of washing the whole row in
         // `mention_bg`, so inline `@Name` pills stay distinct against the normal surface.
@@ -2485,16 +2490,14 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
             r.scroll_to_me(Some(Align::Center));
         }
     }
-    if pointed(ui, &r) {
-        act(actions, "timeline.select", json!({"message": m.id}));
-    }
     // Its buttons, at its top right, while the pointer is over it or it is selected.
     // The bar is a layer of its own over the row, so the pointer on it counts as on the row.
     let visible_right = r.rect.right().min(ui.clip_rect().right());
     let corner = egui::pos2(visible_right - 8.0, r.rect.top() + 2.0);
     let bar = ui.scope_id().with(("message-actions", m.id.as_str()));
     let on_bar = ui.ctx().pointer_hover_pos().is_some_and(|p| ui.ctx().layer_id_at(p).is_some_and(|l| l.id == bar));
-    if !m.actions.is_empty() && (m.selected || on_bar || ui.rect_contains_pointer(r.rect)) && ui.clip_rect().contains(corner) {
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), more_popup_id(bar));
+    if !m.actions.is_empty() && (m.selected || on_bar || menu_open || ui.rect_contains_pointer(r.rect)) && ui.clip_rect().contains(corner) {
         action_bar(ui, m, bar, corner, theme, actions);
     }
 }
@@ -2502,6 +2505,7 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
 /// A message's buttons (add a reaction, reply, edit, mark unread, delete), floating over its top
 /// right corner as on other chat apps; each says its key on hover.
 fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, theme: &Theme, actions: &mut Actions) {
+    let more_id = more_popup_id(id);
     egui::Area::new(id)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(corner)
@@ -2516,19 +2520,61 @@ fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, the
                 .inner_margin(Margin::symmetric(4, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for a in &m.actions {
-                            let b = egui::Button::new(RichText::new(&a.label).size(SMALL).color(theme.text)).frame(false);
+                        // Add reaction and reply are icons, as in Slack; the rest wait under "⋯".
+                        let (quick, more): (Vec<_>, Vec<_>) = m.actions.iter().partition(|a| icon_for(&a.command).is_some());
+                        for a in quick {
+                            let icon = icon_for(&a.command).unwrap_or("•");
+                            let b = egui::Button::new(RichText::new(icon).size(16.0).color(theme.text)).frame(false).min_size(egui::vec2(26.0, 22.0));
                             let mut r = ui.add(b);
-                            if let Some(k) = &a.key {
-                                r = r.on_hover_text(format!("{}  ({k})", a.label));
-                            }
+                            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
+                            r = match &a.key {
+                                Some(k) => r.on_hover_text(format!("{}  ({k})", a.label)),
+                                None => r.on_hover_text(&a.label),
+                            };
                             if r.clicked() {
                                 act(actions, &a.command, a.params.clone());
                             }
                         }
+                        if !more.is_empty() {
+                            // Three painted dots: no font carries a horizontal ellipsis glyph.
+                            let b = egui::Button::new("").frame(false).min_size(egui::vec2(26.0, 22.0));
+                            let r = ui.add(b).on_hover_text("More actions");
+                            let c = r.rect.center();
+                            for dx in [-5.0, 0.0, 5.0] {
+                                ui.painter().circle_filled(c + egui::vec2(dx, 0.0), 1.6, theme.text);
+                            }
+                            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "More actions"));
+                            egui::Popup::menu(&r).id(more_id).show(|ui| {
+                                ui.set_min_width(170.0);
+                                for a in more {
+                                    let label = match &a.key {
+                                        Some(k) => format!("{}    {k}", a.label),
+                                        None => a.label.clone(),
+                                    };
+                                    if ui.button(label).clicked() {
+                                        act(actions, &a.command, a.params.clone());
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
         });
+}
+
+/// The command's icon when it is one of the two always-visible buttons.
+fn icon_for(command: &str) -> Option<&'static str> {
+    match command {
+        "react.pick" => Some("🙂"),
+        "thread.open" => Some("💬"),
+        _ => None,
+    }
+}
+
+/// The popup of a message's "⋯" button.
+fn more_popup_id(bar: egui::Id) -> egui::Id {
+    bar.with("more")
 }
 
 fn composer(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Theme, actions: &mut Actions) {
