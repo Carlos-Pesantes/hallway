@@ -629,6 +629,12 @@ impl Data {
                     if c.is_channel() {
                         c.last_activity = c.last_activity.or(old.last_activity);
                     }
+                    // Calendar metadata (scheduled start, join link, subject) survives chat updates.
+                    c.meeting_at = c.meeting_at.or(old.meeting_at);
+                    c.meeting_url = c.meeting_url.or_else(|| old.meeting_url.clone());
+                    if c.meeting && c.name.is_none() {
+                        c.name.clone_from(&old.name);
+                    }
                 }
                 if let Some(slot) = self.conversations.get_mut(i) {
                     *slot = c;
@@ -715,14 +721,16 @@ impl Data {
     /// Whether [`Data::unread`] can be trusted: the messages are here, or the provider's summary
     /// says when the conversation last moved.
     pub(crate) fn unread_known(&self, conv: &Conversation) -> bool {
-        self.loaded.contains(&conv.id) || conv.last_activity.is_some()
+        self.loaded.contains(&conv.id) || conv.last_activity.is_some() || conv.meeting_at.is_some()
     }
 
-    /// When the conversation last saw a message (for ordering chats).
+    /// When the conversation last saw a message, or when its meeting is scheduled (for ordering chats).
     pub(crate) fn last_activity(&self, id: &ConversationId) -> Option<chrono::DateTime<chrono::Utc>> {
         let loaded = self.messages(id).last().map(|m| m.sent);
-        let summary = self.conversation(id).and_then(|c| c.last_activity);
-        loaded.max(summary)
+        let conv = self.conversation(id);
+        let summary = conv.and_then(|c| c.last_activity);
+        let meeting_at = conv.and_then(|c| c.meeting_at);
+        loaded.max(summary).max(meeting_at)
     }
 
     pub(crate) fn insert(&mut self, message: Message) {
@@ -823,6 +831,7 @@ impl Data {
             members: Vec::new(),
             meeting,
             meeting_url: None,
+            meeting_at: None,
             muted: false,
             last_read: None,
             last_read_at: Some(hint_sent),

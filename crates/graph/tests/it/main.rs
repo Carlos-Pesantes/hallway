@@ -1717,3 +1717,108 @@ fn staged_inline_image_sends_as_graph_hosted_contents_with_caption() {
     assert_eq!(hosted[0]["contentType"], "image/png");
     assert_eq!(hosted[0]["contentBytes"], base64::engine::general_purpose::STANDARD.encode(png_bytes));
 }
+
+#[test]
+fn calendar_meetings_fill_in_unlisted_meetings_collapse_recurrences_and_enrich_chats() {
+    let cal_past_id = "19:meeting_cal_past@thread.v2";
+    let cal_standup_id = "19:meeting_standup@thread.v2";
+    let existing_meet_id = "19:meeting_existing@thread.v2";
+    let existing_join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_existing%40thread.v2/0?context=%7b%7d";
+
+    let both = json!({"value": [
+        {"id": "c-dm", "chatType": "oneOnOne", "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "lastMessagePreview": {"createdDateTime": "2026-11-24T09:00:00Z", "messageType": "message", "body": {"contentType": "text", "content": "hi"}},
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-24T09:05:00Z"}},
+        {"id": existing_meet_id, "chatType": "meeting", "topic": null, "members": [
+            {"userId": ME, "displayName": "Rosa Quill"}, {"userId": "u-bo", "displayName": "Bo Lindqvist"}],
+         "viewpoint": {"isHidden": false, "lastMessageReadDateTime": "2026-11-23T12:00:00Z"}}
+    ]});
+    let cal_events = json!({"value": [
+        // Past Teams meeting whose chat wasn't in /me/chats (never had a message).
+        {"id": "ev-past", "subject": "Kiln safety check",
+         "start": {"dateTime": "2026-11-22T14:00:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-22T15:00:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_cal_past%40thread.v2/0?context=%7b%7d"},
+         "organizer": {"emailAddress": {"name": "Bo Lindqvist", "address": "bo@example.com"}},
+         "attendees": [{"emailAddress": {"name": "Rosa Quill", "address": "rosa@example.com"}}]},
+        // Recurring standup: yesterday, tomorrow, and next week — should collapse to tomorrow.
+        {"id": "ev-rec-1", "subject": "Morning standup",
+         "start": {"dateTime": "2026-11-23T09:30:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-23T09:45:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_standup%40thread.v2/0"}},
+        {"id": "ev-rec-2", "subject": "Morning standup",
+         "start": {"dateTime": "2026-11-25T09:30:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-25T09:45:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_standup%40thread.v2/0"}},
+        {"id": "ev-rec-3", "subject": "Morning standup",
+         "start": {"dateTime": "2026-12-01T09:30:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-12-01T09:45:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_standup%40thread.v2/0"}},
+        // Enriches existing meeting chat that had no topic or meeting_url.
+        {"id": "ev-existing", "subject": "Glaze retro",
+         "start": {"dateTime": "2026-11-24T11:00:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-24T12:00:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false, "onlineMeetingProvider": "teamsForBusiness",
+         "onlineMeeting": {"joinUrl": existing_join}},
+        // Cancelled meeting and channel meeting must be skipped.
+        {"id": "ev-cancel", "subject": "Cancelled sync",
+         "start": {"dateTime": "2026-11-24T16:00:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-24T17:00:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": true,
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_cancelled%40thread.v2/0"}},
+        {"id": "ev-chan", "subject": "Channel standup",
+         "start": {"dateTime": "2026-11-24T16:00:00.0000000", "timeZone": "UTC"},
+         "end": {"dateTime": "2026-11-24T17:00:00.0000000", "timeZone": "UTC"},
+         "isOnlineMeeting": true, "isCancelled": false,
+         "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/19%3ach-gen%40thread.tacv2/0"}}
+    ]});
+
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .once(Method::Get, "/me/chats?$expand=members,lastMessagePreview", Ok(Response::new(200, both.to_string())))
+        .on(Method::Get, "/me/calendarView?", 200, &cal_events.to_string())
+        .on(Method::Get, &format!("/chats/{cal_past_id}/messages"), 200, &json!({"value": []}).to_string())
+        .on(
+            Method::Get,
+            &format!("/chats/{cal_past_id}?$expand=members"),
+            200,
+            &json!({"id": cal_past_id, "chatType": "meeting", "topic": "Kiln safety check", "members": []}).to_string(),
+        );
+
+    let mut r = Run::new(transport, Some(tokens(60)));
+    let cal_req = r.requests_to("/me/calendarView?").into_iter().next().expect("calendarView requested");
+    assert_eq!(cal_req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Prefer")).map(|(_, v)| v.as_str()), Some("outlook.timezone=\"UTC\""));
+
+    // All three valid meetings appear in All meetings, newest first, and none falsely unread.
+    r.run("browse.open", json!({"kind": "meetings"}));
+    let b = r.view().browser.expect("meetings browser");
+    let ids: Vec<&str> = b.rows.iter().map(|row| row.conversation.as_str()).collect();
+    assert_eq!(ids, vec![cal_standup_id, existing_meet_id, cal_past_id], "recurring standup tomorrow, then today's retro, then past meeting");
+    assert_eq!(b.rows[0].when.as_deref(), Some("Tomorrow"), "upcoming recurring occurrence picks tomorrow");
+    assert_eq!(b.rows[1].label, "Glaze retro", "existing meeting chat gets calendar subject");
+    assert!(b.rows.iter().all(|row| !row.unread), "messageless calendar meetings are not marked unread");
+    r.run("browse.close", json!({}));
+
+    // Opening the unlisted calendar meeting loads its chat messages and offers its join link.
+    r.run("nav.select", json!({"conversation": cal_past_id}));
+    let tl = r.view().timeline.expect("calendar meeting opens");
+    assert_eq!(tl.title, "Kiln safety check");
+    assert!(tl.meeting.as_deref().is_some_and(|u| u.contains("meeting_cal_past")));
+    r.run("meeting.join", json!({}));
+    assert!(r.session.take_opened()[0].contains("meeting_cal_past"));
+}
+
+#[test]
+fn calendar_403_does_not_fail_listing() {
+    let denied = json!({"error": {"code": "AccessDenied", "message": "Missing Calendars.Read"}});
+    let transport = tenant().on(Method::Get, "/me/calendarView?", 403, &denied.to_string());
+    let r = Run::new(transport, Some(tokens(60)));
+    let v = r.view();
+    assert!(v.notice.is_none(), "missing Calendars.Read stays quiet: {:?}", v.notice);
+    assert!(row(&v, "c-dm").is_some(), "chats still load");
+}

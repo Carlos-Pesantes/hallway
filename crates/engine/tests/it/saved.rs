@@ -151,6 +151,7 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
         last_activity: None,
         last_read_at: None,
         meeting_url: None,
+        meeting_at: None,
         primary: false,
         meeting: false,
         last_message: None,

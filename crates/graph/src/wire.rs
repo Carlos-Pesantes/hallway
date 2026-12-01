@@ -214,6 +214,63 @@ pub struct OnlineMeeting {
     pub join_web_url: Option<String>,
 }
 
+/// A calendar event from `/me/calendarView`, used to fill in Teams meetings whose chat hasn't
+/// been listed yet or never had a message.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEvent {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub start: Option<DateTimeZone>,
+    #[serde(default)]
+    pub end: Option<DateTimeZone>,
+    #[serde(default)]
+    pub is_online_meeting: bool,
+    #[serde(default)]
+    pub is_cancelled: bool,
+    #[serde(default)]
+    pub online_meeting_provider: Option<String>,
+    #[serde(default)]
+    pub online_meeting: Option<EventOnlineMeeting>,
+    #[serde(default)]
+    pub organizer: Option<EventRecipient>,
+    #[serde(default)]
+    pub attendees: Vec<EventAttendee>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventOnlineMeeting {
+    #[serde(default)]
+    pub join_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventRecipient {
+    #[serde(default)]
+    pub email_address: Option<EventEmailAddress>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventAttendee {
+    #[serde(default)]
+    pub email_address: Option<EventEmailAddress>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventEmailAddress {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+}
+
 /// A To Do task list.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

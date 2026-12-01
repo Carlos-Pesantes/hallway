@@ -129,6 +129,25 @@ pub(crate) fn parse_teams_message_link(url: &str) -> Option<TeamsMessageLink> {
     }
 }
 
+/// Extract the Graph meeting chat id (`19:meeting_…@thread.v2`) from a Teams `meetup-join` URL,
+/// rejecting channel meetings (`@thread.tacv2`) and hostile/traversal paths.
+pub(crate) fn meeting_chat_id(join_url: &str) -> Option<String> {
+    let rest = [
+        "https://teams.microsoft.com/l/meetup-join/",
+        "https://teams.cloud.microsoft/l/meetup-join/",
+        "https://teams.microsoft.us/l/meetup-join/",
+        "https://teams.live.com/l/meetup-join/",
+    ]
+    .into_iter()
+    .find_map(|prefix| join_url.strip_prefix(prefix))?;
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let path = no_frag.split('?').next().unwrap_or(no_frag);
+    let seg = path.split('/').find(|s| !s.is_empty())?;
+    let thread = percent_decode(seg)?;
+    let is_meeting = thread.starts_with("19:meeting_") && (thread.ends_with("@thread.v2") || thread.ends_with("@thread.skype"));
+    (is_meeting && safe_id(&thread)).then_some(thread)
+}
+
 fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 200
@@ -286,7 +305,7 @@ fn fallback_name(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{TeamsMessageLink, from_drive_item, from_message, parse_teams_message_link, share_item_path};
+    use super::{TeamsMessageLink, from_drive_item, from_message, meeting_chat_id, parse_teams_message_link, share_item_path};
     use crate::wire;
 
     #[test]
@@ -321,6 +340,19 @@ mod tests {
             Some(TeamsMessageLink::Chat { chat: "19:user1_user2@unq.gbl.spaces".into(), message: "1700000005".into() })
         );
         assert!(parse_teams_message_link("https://teams.microsoft.com/l/message/..%2Fme/123").is_none());
+    }
+
+    #[test]
+    fn parses_teams_meeting_join_urls_and_rejects_channel_or_hostile_paths() {
+        let join = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_ODc4MTQz%40thread.v2/0?context=%7b%7d";
+        assert_eq!(meeting_chat_id(join).as_deref(), Some("19:meeting_ODc4MTQz@thread.v2"));
+        let cloud = "https://teams.cloud.microsoft/l/meetup-join/19%3Ameeting_abc%40thread.v2/0";
+        assert_eq!(meeting_chat_id(cloud).as_deref(), Some("19:meeting_abc@thread.v2"));
+        // Channel meetings belong to their channel, not a standalone meeting chat.
+        assert!(meeting_chat_id("https://teams.microsoft.com/l/meetup-join/19%3achan%40thread.tacv2/0").is_none());
+        // Hostile traversal or non-Teams host must be rejected.
+        assert!(meeting_chat_id("https://teams.microsoft.com/l/meetup-join/19%3ameeting_..%2F@thread.v2/0").is_none());
+        assert!(meeting_chat_id("https://evil.example/l/meetup-join/19%3ameeting_abc%40thread.v2/0").is_none());
     }
 
     #[test]

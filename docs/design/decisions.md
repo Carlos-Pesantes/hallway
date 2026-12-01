@@ -66,3 +66,20 @@ From the first offscreen PNGs of every persona, light and dark.
     is bold.
 22. **One parser for the markup** (`hallway_model::markup`): the terminal, the desktop and
     the Graph converter agree on what `*x*`, `_x_`, `~x~`, `\`x\``, fences, quotes and lists mean.
+
+## 2026-12-01: desktop picture viewer and grouped search review
+
+From light and dark offscreen PNGs of `picture-viewer`, `quick-switcher`, and `chat-history-search`,
+with accessibility-tree checks.
+
+23. **The quick switcher scrolls inside the viewport.** Queries matching 20+ results across groups
+    pushed the modal edge-to-edge vertically; wrapping results in a bounded `ScrollArea` that
+    follows keyboard selection keeps both light and dark modals comfortably framed, and clicking
+    the backdrop dismisses both the switcher and conversation browser.
+24. **Group tabs read as pills, separated from the keyboard hint.** Bordered pills (`People 2`,
+    `Channels 17`, `Meetings 2`) with an accent border and selection fill on the active group set
+    them clearly apart from the muted `· Tab jumps` hint.
+25. **The picture viewer reserves header/footer chrome and caps upscaling.** Subtracting modal
+    chrome from the image bounds keeps title, picture, and actions inside the viewport, capping
+    upscale at 2.5× keeps small pictures sharp, the title truncates as a `Role::Heading`, and a
+    right-aligned shortcut hint (`O opens · Esc closes` / `Esc closes`) sits beside the buttons.

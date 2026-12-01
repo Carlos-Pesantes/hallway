@@ -1029,3 +1029,67 @@ fn left_account_rail_appears_only_when_multiple_accounts_exist() {
     assert_eq!(sv.tab, hallway_engine::SettingsTab::Account);
     assert!(sv.add_request > 0);
 }
+
+#[test]
+fn desktop_picture_viewer_fits_viewport_and_exposes_accessible_controls() {
+    let mut h = harness("busy-org", (1260.0, 800.0));
+    let (conv, img_id) = {
+        let s = hallway_fixtures::Scenario::load("busy-org").unwrap();
+        s.messages
+            .iter()
+            .flat_map(|m| m.images.iter().map(move |i| (m.conversation.clone(), i.id.clone(), i.link.is_some())))
+            .find(|(_, _, linked)| *linked)
+            .map(|(c, id, _)| (c, id))
+            .expect("busy-org has a linked preview image")
+    };
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": conv})).unwrap();
+    h.run_steps(4);
+    h.state_mut().host.execute("image.open", &serde_json::json!({"image": img_id})).unwrap();
+    h.run_steps(4);
+
+    let screen = h.ctx.content_rect();
+    let heading = h.get_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("release-plan.pdf")).rect();
+    let images: Vec<egui::Rect> = h
+        .query_all_by(|n| n.role() == Role::Image && n.label().as_deref().is_some_and(|l| l.contains("release-plan.pdf")))
+        .map(|n| n.rect())
+        .collect();
+    assert!(images.len() >= 2, "both inline preview and full viewer image exist");
+    let image = images.iter().copied().max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
+    let open_btn = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Open file")).rect();
+    let close_node = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close"));
+    let close_btn = close_node.rect();
+
+    assert!(heading.top() > screen.top() && close_btn.bottom() < screen.bottom(), "viewer fits vertically inside viewport");
+    assert!(image.left() > screen.left() && image.right() < screen.right(), "viewer image fits horizontally inside viewport");
+    assert!(heading.bottom() <= image.top() && image.bottom() <= close_btn.top(), "title sits above image and actions below");
+    assert!(open_btn.right() <= close_btn.left(), "Open file sits beside Close");
+
+    close_node.click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().viewer.is_none(), "Close dismisses the picture viewer");
+}
+
+#[test]
+fn grouped_quick_switcher_scrolls_inside_viewport_and_exposes_group_tabs() {
+    let mut h = harness("busy-org", (1260.0, 800.0));
+    h.state_mut().host.execute("nav.quickSwitch", &serde_json::json!({"query": "de"})).unwrap();
+    h.run_steps(4);
+
+    let screen = h.ctx.content_rect();
+    let input_node = h.get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("de"));
+    assert!(input_node.is_focused(), "quick switcher input holds keyboard focus");
+    let input = input_node.rect();
+    let people_tab = h.get_by(|n| n.role() == Role::Tab && n.label().as_deref().is_some_and(|l| l.starts_with("People "))).rect();
+    let channels_node = h.get_by(|n| n.role() == Role::Tab && n.label().as_deref().is_some_and(|l| l.starts_with("Channels ")));
+    let meetings_tab = h.get_by(|n| n.role() == Role::Tab && n.label().as_deref().is_some_and(|l| l.starts_with("Meetings "))).rect();
+
+    // Modal must stay comfortably inside the viewport even with 20+ grouped hits.
+    assert!(input.top() > screen.top() + 20.0, "quick switcher does not press against the top edge: {input:?}");
+    assert!(people_tab.right() < meetings_tab.left(), "group tabs lay out left-to-right");
+
+    // Clicking the Channels tab jumps selection into the Channels group.
+    channels_node.click();
+    h.run_steps(3);
+    let sw = h.state().host.session.view().quick_switcher.expect("switcher stays open");
+    assert!(sw.groups.iter().any(|g| g.label == "Channels" && g.current), "Channels group is now active: {:?}", sw.groups);
+}

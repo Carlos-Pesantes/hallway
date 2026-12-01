@@ -154,6 +154,9 @@ pub struct Conversation {
     /// The link that joins this conversation's meeting, for a meeting's chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting_url: Option<String>,
+    /// When the meeting starts on the calendar, if known from the user's calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_at: Option<DateTime<Utc>>,
     /// A team's main channel (the one every member is in): shown under the team's own name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary: bool,

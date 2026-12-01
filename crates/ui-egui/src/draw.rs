@@ -496,35 +496,54 @@ fn picture_clicks(r: &egui::Response, image: &hallway_engine::ImageView, actions
 fn viewer(ui: &mut Ui, image: &hallway_engine::ImageView, theme: &Theme, actions: &mut Actions) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect().size();
-    let max = egui::vec2(screen.x * 0.9, screen.y * 0.8);
+    let max = egui::vec2((screen.x * 0.88 - 32.0).max(260.0), (screen.y * 0.82 - 96.0).max(160.0));
     let pictures: Option<Pictures> = ctx.data(|d| d.get_temp(egui::Id::unique(PICTURES)));
+    let drawn = pictures.as_ref().and_then(|p| p.get(image.id.as_str())).map(|(texture, size)| {
+        // Fit comfortably inside the viewport; upscale modest previews gently without blowing up tiny icons.
+        let s = (max.x / size.x.max(1.0)).min(max.y / size.y.max(1.0)).min(2.5);
+        (*texture, *size * s)
+    });
+    let modal_w = drawn.map_or(360.0_f32.min(max.x), |(_, sz)| sz.x.max(300.0).min(max.x));
     let modal = egui::Modal::new(egui::Id::unique("picture-viewer")).show(&ctx, |ui| {
-        ui.label(RichText::new(&image.alt).size(16.0).strong().color(theme.text));
-        match pictures.as_ref().and_then(|p| p.get(image.id.as_str())) {
+        ui.set_width(modal_w);
+        let title = if image.alt.trim().is_empty() { image.label() } else { image.alt.clone() };
+        let heading = ui.add(egui::Label::new(RichText::new(&title).size(16.0).strong().color(theme.text)).truncate());
+        heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &title));
+        ui.add_space(6.0);
+        match drawn {
             Some((texture, size)) => {
-                // Fitted to the window, larger than it is when there is room.
-                let s = (max.x / size.x.max(1.0)).min(max.y / size.y.max(1.0));
-                let r = ui.add(egui::Image::new((*texture, *size * s)).corner_radius(4).sense(Sense::click()));
-                r.widget_info(|| WidgetInfo::labeled(Role::Image, true, image.label()));
-                if r.secondary_clicked()
-                    && let Some(url) = &image.link
-                {
-                    act(actions, "link.open", json!({"url": url}));
-                }
+                ui.vertical_centered(|ui| {
+                    let r = ui.add(egui::Image::new((texture, size)).corner_radius(4).sense(Sense::click()));
+                    r.widget_info(|| WidgetInfo::labeled(Role::Image, true, image.label()));
+                    if r.secondary_clicked()
+                        && let Some(url) = &image.link
+                    {
+                        act(actions, "link.open", json!({"url": url}));
+                    }
+                });
             }
             None => {
                 ui.label(RichText::new(image.label()).color(theme.muted));
             }
         }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if let Some(url) = &image.link
-                && ui.button("Open file").clicked()
-            {
-                act(actions, "link.open", json!({"url": url}));
+            if let Some(url) = &image.link {
+                let open = ui.button("Open file");
+                open.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open file"));
+                if open.clicked() {
+                    act(actions, "link.open", json!({"url": url}));
+                }
             }
-            if ui.button("Close").clicked() {
+            let close = ui.button("Close");
+            close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+            if close.clicked() {
                 act(actions, "image.close", json!({}));
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let hint = if image.link.is_some() { "O opens · Esc closes" } else { "Esc closes" };
+                ui.label(RichText::new(hint).size(SMALL).color(theme.muted));
+            });
         });
     });
     if modal.should_close() {
@@ -2688,29 +2707,38 @@ fn group_strip(ui: &mut Ui, groups: &[hallway_engine::ResultGroup], command: &st
         return;
     }
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         for (i, g) in groups.iter().enumerate() {
             let text = format!("{} {}", g.label, g.count);
-            let r = ui.selectable_label(g.current, RichText::new(&text).size(SMALL));
+            let fill = if g.current { theme.selection } else { Color32::TRANSPARENT };
+            let stroke = if g.current { Stroke::new(1.0, theme.accent) } else { Stroke::new(1.0, theme.control_border) };
+            let color = if g.current { theme.text } else { theme.muted };
+            let r = ui.add(egui::Button::new(RichText::new(&text).size(SMALL).color(color)).fill(fill).stroke(stroke).corner_radius(6));
             r.widget_info(|| WidgetInfo::selected(Role::Tab, true, g.current, &text));
             if r.clicked() {
                 act(actions, command, json!({"index": i}));
             }
         }
-        ui.label(RichText::new("Tab jumps").size(SMALL).color(theme.muted));
+        ui.add_space(4.0);
+        ui.label(RichText::new("·  Tab jumps").size(11.5).color(theme.muted));
     });
+    ui.add_space(4.0);
 }
 
 /// A heading above a group of results.
-fn group_heading(ui: &mut Ui, label: &str, theme: &Theme) {
-    ui.add_space(4.0);
+fn group_heading(ui: &mut Ui, label: &str, first: bool, theme: &Theme) {
+    ui.add_space(if first { 2.0 } else { 8.0 });
     let r = ui.label(RichText::new(label).size(SMALL).strong().color(theme.muted));
     r.widget_info(|| WidgetInfo::labeled(Role::Heading, true, label));
 }
 
 fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Actions) {
     let ctx = ui.ctx().clone();
-    egui::Modal::new(egui::Id::unique("quick-switcher")).show(&ctx, |ui| {
-        ui.set_width(460.0);
+    let screen = ctx.content_rect().size();
+    let width = 460.0_f32.min((screen.x - 48.0).max(260.0));
+    let list_h = (screen.y * 0.56).clamp(220.0, 440.0);
+    let modal = egui::Modal::new(egui::Id::unique("quick-switcher")).show(&ctx, |ui| {
+        ui.set_width(width);
         if !sw.picked.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("To:").size(SMALL).strong().color(theme.muted));
@@ -2757,44 +2785,58 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
             ui.label(RichText::new(e).color(theme.muted));
         }
         group_strip(ui, &sw.groups, "quickSwitch.group", theme, actions);
-        for (i, res) in sw.results.iter().enumerate() {
-            if let Some(g) = &res.group {
-                group_heading(ui, g, theme);
-            }
-            let rt = RichText::new(&res.label).size(BODY).color(theme.text);
-            let rt = if res.unread > 0 { strong(ui, rt) } else { rt };
-            let show_add = sw.can_group_chat && sw.picked.is_empty() && res.pickable.is_some();
-            let b = ui
-                .horizontal(|ui| {
-                    let add_w = if show_add { 30.0 } else { 0.0 };
-                    let w = (ui.available_width() - add_w).max(60.0);
-                    let row = row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme);
-                    if show_add {
-                        let add_btn = ui
-                            .add_sized(egui::vec2(24.0, 24.0), egui::Button::new(RichText::new("+").size(BODY).color(theme.muted)).frame(false))
-                            .on_hover_text("Add to a new group chat (Ctrl+Enter)");
-                        let add_label = format!("Add {} to group chat", res.label);
-                        add_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &add_label));
-                        if add_btn.clicked() {
-                            act(actions, "quickSwitch.pick", json!({"index": i}));
+        let selected = sw.results.iter().position(|r| r.selected).unwrap_or(0);
+        let follow_cursor = cursor_moved(ui.ctx(), egui::Id::unique("switcher-cursor"), (selected, sw.query.clone()));
+        ScrollArea::vertical().id_salt("quick-switcher-results").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+            for (i, res) in sw.results.iter().enumerate() {
+                if let Some(g) = &res.group {
+                    group_heading(ui, g, i == 0, theme);
+                }
+                let rt = RichText::new(&res.label).size(BODY).color(theme.text);
+                let rt = if res.unread > 0 { strong(ui, rt) } else { rt };
+                let show_add = sw.can_group_chat && sw.picked.is_empty() && res.pickable.is_some();
+                let b = ui
+                    .horizontal(|ui| {
+                        let add_w = if show_add { 30.0 } else { 0.0 };
+                        let w = (ui.available_width() - add_w).max(60.0);
+                        let row = row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme);
+                        if show_add {
+                            let add_btn = ui
+                                .add_sized(egui::vec2(24.0, 24.0), egui::Button::new(RichText::new("+").size(BODY).color(theme.muted)).frame(false))
+                                .on_hover_text("Add to a new group chat (Ctrl+Enter)");
+                            let add_label = format!("Add {} to group chat", res.label);
+                            add_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &add_label));
+                            if add_btn.clicked() {
+                                act(actions, "quickSwitch.pick", json!({"index": i}));
+                            }
                         }
-                    }
-                    row
-                })
-                .inner;
-            b.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, res.selected, &res.label));
-            if pointed(ui, &b) {
-                act(actions, "quickSwitch.accept", json!({"index": i}));
+                        row
+                    })
+                    .inner;
+                b.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, res.selected, &res.label));
+                if res.selected && follow_cursor {
+                    b.scroll_to_me(None);
+                }
+                if pointed(ui, &b) {
+                    act(actions, "quickSwitch.accept", json!({"index": i}));
+                }
             }
-        }
+        });
     });
+    if modal.should_close() {
+        act(actions, "quickSwitch.close", json!({}));
+    }
 }
 
 fn browser(ui: &mut Ui, b: &BrowserView, theme: &Theme, actions: &mut Actions) {
     let ctx = ui.ctx().clone();
-    egui::Modal::new(egui::Id::unique("channel-browser")).show(&ctx, |ui| {
-        ui.set_width(560.0);
-        ui.label(RichText::new(&b.title).size(16.0).strong().color(theme.text));
+    let screen = ctx.content_rect().size();
+    let width = 560.0_f32.min((screen.x - 48.0).max(280.0));
+    let list_h = (screen.y * 0.58).clamp(220.0, 460.0);
+    let modal = egui::Modal::new(egui::Id::unique("channel-browser")).show(&ctx, |ui| {
+        ui.set_width(width);
+        let heading = ui.label(RichText::new(&b.title).size(16.0).strong().color(theme.text));
+        heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &b.title));
         ui.add_space(4.0);
         let r = Frame::new().stroke(Stroke::new(2.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2820,13 +2862,13 @@ fn browser(ui: &mut Ui, b: &BrowserView, theme: &Theme, actions: &mut Actions) {
         group_strip(ui, &b.groups, "browse.group", theme, actions);
         let selected = b.rows.iter().position(|r| r.selected).map_or(b.start, |i| b.start + i);
         let follow_cursor = cursor_moved(ui.ctx(), egui::Id::unique("browser-cursor"), (b.kind as u8, selected, b.query.clone()));
-        ScrollArea::vertical().id_salt(("browser-list", b.kind as u8)).max_height(460.0).auto_shrink([false, true]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(("browser-list", b.kind as u8)).max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
             if b.start > 0 && ui.link(RichText::new("Previous").size(SMALL)).clicked() {
                 act(actions, "browse.move", json!({"delta": -20}));
             }
             for (i, row) in b.rows.iter().enumerate() {
                 if let Some(g) = &row.group {
-                    group_heading(ui, g, theme);
+                    group_heading(ui, g, i == 0, theme);
                 }
                 let index = b.start + i;
                 if b.kind.chat_like() {
@@ -2874,6 +2916,9 @@ fn browser(ui: &mut Ui, b: &BrowserView, theme: &Theme, actions: &mut Actions) {
             act(actions, "browse.older", json!({}));
         }
     });
+    if modal.should_close() {
+        act(actions, "browse.close", json!({}));
+    }
 }
 
 /// A chat in the history: who (picture and availability), the newest message under the name,

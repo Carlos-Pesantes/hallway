@@ -127,6 +127,7 @@ fn channel_mentions_render_with_slug_names_and_hash_autocomplete_notifies_curren
         last_activity: None,
         last_read_at: None,
         meeting_url: None,
+        meeting_at: None,
         primary: false,
         meeting: false,
         last_message: None,
