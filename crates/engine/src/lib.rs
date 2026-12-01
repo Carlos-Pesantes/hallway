@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod account;
 mod commands;
 mod composer;
 mod data;
@@ -39,6 +40,7 @@ use hallway_provider::{Provider, ProviderEvent, ProviderRequest};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+pub use account::{AccountAction, AccountMode, AccountProfileState, AccountState, AccountView, ScopeView, SettingsTab, SettingsView};
 pub use commands::{COMMANDS, CommandInfo, CommandSpec, Effect, command};
 pub use composer::ActiveFormats;
 pub use hallway_model::Presence;
@@ -476,6 +478,88 @@ impl Session {
     /// Changes every time something visible may have changed.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The current signed-in user's id and display name, once known from the provider.
+    pub fn me_identity(&self) -> Option<(String, String)> {
+        let id = self.state.data.me.as_ref()?;
+        Some((id.to_string(), self.state.data.person_name(id)))
+    }
+
+    /// Replace the engine's account & multi-profile state (synced from `hallway-settings` and the
+    /// OS keychain by the desktop/terminal app shell).
+    pub fn set_account_state(&mut self, account: account::AccountState) {
+        let show_sign_in = account.shows_sign_in_screen();
+        self.state.ui.account = account;
+        if show_sign_in {
+            if self.state.ui.settings_modal.is_none() {
+                self.state.ui.focus = Focus::SignIn;
+            }
+        } else if self.state.ui.focus == Focus::SignIn {
+            self.state.ui.focus = Focus::Composer;
+        }
+        self.revision += 1;
+    }
+
+    /// Inspect current account state.
+    pub fn account_state(&self) -> &account::AccountState {
+        &self.state.ui.account
+    }
+
+    /// Update browser sign-in URL once the loopback listener has started.
+    pub fn set_sign_in_browser_url(&mut self, profile_id: String, url: String) {
+        self.state.ui.account.error = None;
+        self.state.ui.account.mode = account::AccountMode::SigningInBrowser { profile_id, url: Some(url) };
+        self.revision += 1;
+    }
+
+    /// Update device-code sign-in challenge once Microsoft returns the user code.
+    pub fn set_sign_in_device_code(&mut self, profile_id: String, user_code: String, verification_uri: String, message: String) {
+        self.state.ui.account.error = None;
+        self.state.ui.account.mode = account::AccountMode::SigningInDeviceCode {
+            profile_id,
+            user_code: Some(user_code),
+            verification_uri: Some(verification_uri),
+            message: (!message.is_empty()).then_some(message),
+        };
+        self.revision += 1;
+    }
+
+    /// Report a sign-in failure and return to the signed-out state (or keep live session if re-authing).
+    pub fn set_sign_in_error(&mut self, error: String) {
+        self.state.ui.account.error = Some(error.clone());
+        if self.state.ui.account.is_signing_in() {
+            self.state.ui.account.mode = account::AccountMode::SignedOut;
+            if self.state.ui.settings_modal.is_none() {
+                self.state.ui.focus = Focus::SignIn;
+            }
+        }
+        self.state.ui.notice = Some(error);
+        self.revision += 1;
+    }
+
+    /// Clear an in-flight sign-in after cancellation.
+    pub fn set_sign_in_cancelled(&mut self) {
+        if self.state.ui.account.is_signing_in() {
+            self.state.ui.account.mode = account::AccountMode::SignedOut;
+            if self.state.ui.settings_modal.is_none() {
+                self.state.ui.focus = Focus::SignIn;
+            }
+        }
+        self.state.ui.account.error = None;
+        self.revision += 1;
+    }
+
+    /// Drain side-effecting account/cache actions requested by commands (`account.*`, `cache.*`).
+    pub fn take_account_actions(&mut self) -> Vec<account::AccountAction> {
+        std::mem::take(&mut self.state.ui.account.actions)
+    }
+
+    /// Update `[saved] keep` flag and display path shown in Settings -> Privacy & Cache.
+    pub fn set_cache_info(&mut self, keep: bool, cache_dir: Option<String>) {
+        self.state.ui.account.keep_saved = keep;
+        self.state.ui.account.cache_dir = cache_dir;
+        self.revision += 1;
     }
 
     pub(crate) fn state(&self) -> &State {

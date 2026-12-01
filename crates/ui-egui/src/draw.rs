@@ -589,6 +589,25 @@ pub(crate) fn act(actions: &mut Actions, id: &str, params: Value) {
 /// Draw everything. The sidebar hides below `narrow` points of width, as the terminal does.
 pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     let narrow = ui.available_width() < 640.0;
+    let multi_account = view.account.profiles.len() > 1;
+    if matches!(
+        view.account.mode,
+        hallway_engine::AccountMode::SignedOut
+            | hallway_engine::AccountMode::SigningInBrowser { .. }
+            | hallway_engine::AccountMode::SigningInDeviceCode { .. }
+    ) {
+        if multi_account {
+            egui::Panel::left("account-rail")
+                .exact_size(58.0)
+                .frame(Frame::new().fill(crate::settings::rail_fill(theme)).inner_margin(Margin::symmetric(0, 6)))
+                .show(ui, |ui| crate::settings::account_rail(ui, view, theme, actions));
+        }
+        crate::settings::sign_in_screen(ui, view, theme, actions);
+        if let Some(sv) = &view.settings {
+            crate::settings::settings_modal(ui, view, sv, theme, actions);
+        }
+        return;
+    }
     if let Some(q) = &view.confirm {
         // The question is answered here or by Enter and Esc, which go to it first.
         egui::Panel::bottom("confirm").frame(Frame::new().fill(theme.sidebar).inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
@@ -616,11 +635,25 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
                     if ui.small_button("Dismiss").clicked() {
                         act(actions, "notice.dismiss", json!({}));
                     }
+                    if view.account.needs_reauth && view.account.managed {
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new("Sign in again").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
+                        );
+                        if btn.clicked() {
+                            act(actions, "account.signIn", json!({"method": "browser", "selectAccount": false}));
+                        }
+                    }
                 });
             });
         });
     }
     let show_sidebar = !narrow || view.focus == Focus::Sidebar;
+    if show_sidebar && multi_account {
+        egui::Panel::left("account-rail")
+            .exact_size(58.0)
+            .frame(Frame::new().fill(crate::settings::rail_fill(theme)).inner_margin(Margin::symmetric(0, 6)))
+            .show(ui, |ui| crate::settings::account_rail(ui, view, theme, actions));
+    }
     if show_sidebar {
         let panel = egui::Panel::left("sidebar").frame(Frame::new().fill(theme.sidebar).inner_margin(Margin::symmetric(8, 10)));
         let panel = if narrow { panel.exact_size(ui.available_width()) } else { panel.default_size(260.0).size_range(180.0..=420.0) };
@@ -686,6 +719,9 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     }
     if let Some(r) = &view.channel_rename {
         channel_rename_modal(ui, r, theme, actions);
+    }
+    if let Some(sv) = &view.settings {
+        crate::settings::settings_modal(ui, view, sv, theme, actions);
     }
     if let Some(p) = &view.picker {
         emoji_picker(ui, p, view.status_editor.is_some(), theme, actions);
@@ -1331,9 +1367,44 @@ fn sidebar(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
         ui.set_max_width(sidebar_w);
         ui.spacing_mut().item_spacing.x = 7.0;
         crate::brand::paint_brand_icon(ui, 22.0);
-        let h = ui.label(RichText::new("Hallway").strong().size(16.0).color(theme.text));
-        h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, "Hallway"));
+        let brand_title = if view.account.profiles.len() > 1 {
+            view.account.profiles.iter().find(|p| p.id == view.account.active_profile).map_or("Hallway", |p| p.label.as_str())
+        } else {
+            "Hallway"
+        };
+        let h = ui.add(egui::Label::new(RichText::new(brand_title).strong().size(16.0).color(theme.text)).truncate());
+        h.widget_info(|| WidgetInfo::labeled(Role::Heading, true, brand_title));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (rect, r) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::click());
+            if r.hovered() {
+                ui.painter().rect_filled(rect, 5, theme.chip);
+            }
+            let col = if r.hovered() { theme.text } else { theme.muted };
+            crate::settings::paint_gear_icon(ui.painter(), rect.center(), col);
+            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Settings"));
+            if r.on_hover_text("Settings (Ctrl+,)").clicked() {
+                act(actions, "settings.open", json!({}));
+            }
+        });
     });
+    if view.account.mode == hallway_engine::AccountMode::Demo {
+        ui.add_space(4.0);
+        Frame::new().fill(theme.surface).stroke(Stroke::new(1.0, theme.accent)).corner_radius(6).inner_margin(Margin::symmetric(8, 4)).show(
+            ui,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Demo mode").size(SMALL).color(theme.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = ui.add(egui::Button::new(RichText::new("Sign in").size(SMALL).color(theme.accent)).frame(false));
+                        btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Sign in to Microsoft Teams"));
+                        if btn.clicked() {
+                            act(actions, "account.leaveDemo", json!({}));
+                        }
+                    });
+                });
+            },
+        );
+    }
     ui.add_space(2.0);
     if let Some(me) = &view.me {
         let presence_text = match (&view.my_presence, &view.my_activity) {

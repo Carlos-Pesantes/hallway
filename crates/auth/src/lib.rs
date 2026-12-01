@@ -29,7 +29,7 @@ pub const DEFAULT_TENANT: &str = "organizations";
 /// The app's own registration: a multi-tenant public client (no secret), so people in any
 /// organisation can sign in without registering anything (docs/graph.md). A client id is not a
 /// secret; `--client-id` or `HALLWAY_CLIENT_ID` names another registration instead.
-pub const BUILT_IN_CLIENT_ID: Option<&str> = Some("75f77dde-88bb-499c-b0b5-7196f08d20d9");
+pub const BUILT_IN_CLIENT_ID: Option<&str> = Some("4723e714-8e6b-4f5b-bd99-78215015d82c");
 
 /// The delegated permissions the Graph provider asks for (docs/graph.md says what each is for).
 pub const SCOPES: &[&str] = &[
@@ -52,6 +52,46 @@ pub const SCOPES: &[&str] = &[
 /// channels. It needs an administrator's consent, and a sign-in that asks for an admin-only
 /// permission nobody has approved is refused outright, so the ordinary sign-in leaves it out.
 pub const CHANNEL_EDIT_SCOPES: &[&str] = &["ChannelMessage.ReadWrite"];
+
+/// One delegated Microsoft Graph permission, for settings UI and registration guides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeInfo {
+    pub name: &'static str,
+    pub purpose: &'static str,
+    pub admin_consent: bool,
+    pub optional: bool,
+}
+
+/// Every delegated Microsoft Graph permission Hallway uses, in setup order.
+pub const SCOPE_DETAILS: &[ScopeInfo] = &[
+    ScopeInfo { name: "offline_access", purpose: "Stay signed in with refresh tokens", admin_consent: false, optional: false },
+    ScopeInfo { name: "User.Read", purpose: "Your profile and organisation id", admin_consent: false, optional: false },
+    ScopeInfo { name: "User.ReadBasic.All", purpose: "Teammates' names, photos, and directory search", admin_consent: false, optional: false },
+    ScopeInfo { name: "Chat.ReadWrite", purpose: "List, read, send, react, and start chats", admin_consent: false, optional: false },
+    ScopeInfo { name: "ChannelMessage.Read.All", purpose: "Read channel messages and thread replies", admin_consent: true, optional: false },
+    ScopeInfo { name: "ChannelMessage.Send", purpose: "Post and react in channels", admin_consent: false, optional: false },
+    ScopeInfo { name: "Team.ReadBasic.All", purpose: "List the teams you belong to", admin_consent: false, optional: false },
+    ScopeInfo { name: "Channel.ReadBasic.All", purpose: "List channels in your teams", admin_consent: false, optional: false },
+    ScopeInfo { name: "Presence.Read.All", purpose: "See teammates' availability and status", admin_consent: false, optional: false },
+    ScopeInfo { name: "Presence.ReadWrite", purpose: "Set your own availability and status message", admin_consent: false, optional: false },
+    ScopeInfo { name: "Files.ReadWrite.All", purpose: "Upload and preview shared files", admin_consent: false, optional: false },
+    ScopeInfo { name: "Tasks.ReadWrite", purpose: "Create /remind tasks in To Do", admin_consent: false, optional: false },
+    ScopeInfo { name: "OnlineMeetings.ReadWrite", purpose: "Create /meet links", admin_consent: false, optional: false },
+    ScopeInfo {
+        name: "ChannelMessage.ReadWrite",
+        purpose: "Edit and delete your own channel messages (opt-in)",
+        admin_consent: true,
+        optional: true,
+    },
+];
+
+/// Whether `id` looks like a Microsoft Entra application (client) UUID (`8-4-4-4-12` hex).
+pub fn is_valid_client_id(id: &str) -> bool {
+    let s = id.trim();
+    let parts: Vec<&str> = s.split('-').collect();
+    parts.len() == 5
+        && [8, 4, 4, 4, 12].into_iter().zip(parts.iter()).all(|(len, part)| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// Who signs in, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,16 +180,27 @@ pub fn state_from_random(bytes: &[u8; 16]) -> String {
 
 /// The page that asks the person to sign in and consent.
 pub fn authorize_url(config: &Config, redirect_uri: &str, state: &str, pkce: &Pkce) -> String {
-    let query = form(&[
+    authorize_url_with_prompt(config, redirect_uri, state, pkce, None)
+}
+
+/// Like [`authorize_url`], with an optional OAuth `prompt` parameter (such as `"select_account"`
+/// when adding another account so the browser asks which account to use).
+pub fn authorize_url_with_prompt(config: &Config, redirect_uri: &str, state: &str, pkce: &Pkce, prompt: Option<&str>) -> String {
+    let scope = config.scope();
+    let mut pairs: Vec<(&str, &str)> = vec![
         ("client_id", &config.client_id),
         ("response_type", "code"),
         ("redirect_uri", redirect_uri),
         ("response_mode", "query"),
-        ("scope", &config.scope()),
+        ("scope", &scope),
         ("state", state),
         ("code_challenge", &pkce.challenge),
         ("code_challenge_method", "S256"),
-    ]);
+    ];
+    if let Some(p) = prompt.filter(|s| !s.is_empty()) {
+        pairs.push(("prompt", p));
+    }
+    let query = form(&pairs);
     format!("{}?{query}", config.endpoint("authorize"))
 }
 
@@ -469,5 +520,22 @@ mod tests {
             Config::resolve(Some(" id ".into()), Some("contoso.example".into())).map(|c| (c.client_id, c.tenant)),
             Ok(("id".into(), "contoso.example".into()))
         );
+    }
+
+    #[test]
+    fn client_id_validation_and_prompt_and_scope_details_stay_in_sync() {
+        assert!(super::is_valid_client_id("4723e714-8e6b-4f5b-bd99-78215015d82c"));
+        assert!(super::is_valid_client_id("  4723E714-8E6B-4F5B-BD99-78215015D82C "));
+        assert!(!super::is_valid_client_id("not-a-uuid"));
+        assert!(!super::is_valid_client_id("4723e714-8e6b-4f5b-bd99-78215015d82z"));
+        let p = Pkce::from_random(&[7; 32]);
+        let url = super::authorize_url_with_prompt(&Config::new("cid"), "http://localhost:5000", "st", &p, Some("select_account"));
+        assert!(url.contains("prompt=select_account"), "{url}");
+        for scope in super::SCOPES {
+            assert!(super::SCOPE_DETAILS.iter().any(|d| d.name == *scope && !d.optional), "missing {scope} in SCOPE_DETAILS");
+        }
+        for scope in super::CHANNEL_EDIT_SCOPES {
+            assert!(super::SCOPE_DETAILS.iter().any(|d| d.name == *scope && d.optional), "missing optional {scope}");
+        }
     }
 }

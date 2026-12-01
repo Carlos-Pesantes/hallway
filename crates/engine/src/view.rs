@@ -121,6 +121,11 @@ pub struct View {
     /// What waits for the person: unread one-to-one messages and mentions elsewhere (the
     /// window title shows it).
     pub badge: usize,
+    /// Multi-account & authentication state (used by the Sign-In screen, sidebar, and Settings).
+    pub account: crate::account::AccountView,
+    /// The open Settings modal (`settings.open`; Esc closes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<crate::account::SettingsView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -3064,7 +3069,49 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
             theme: state.ui.appearance.theme.clone(),
             themes: crate::appearance::PALETTES.iter().map(|p| ThemeChoice { id: p.id, label: p.label, dark: p.dark }).collect(),
         },
+        account: account_view(state),
+        settings: settings_view(state),
     }
+}
+
+fn account_view(state: &State) -> crate::account::AccountView {
+    let a = &state.ui.account;
+    let needs_reauth = a.needs_reauth
+        || state.ui.notice.as_deref().is_some_and(|n| {
+            let low = n.to_ascii_lowercase();
+            low.contains("sign in again") || low.contains("not signed in")
+        });
+    crate::account::AccountView {
+        managed: a.managed,
+        mode: a.mode.clone(),
+        active_profile: a.active_profile.clone(),
+        built_in_client_id: hallway_auth::BUILT_IN_CLIENT_ID.unwrap_or_default().to_string(),
+        default_tenant: hallway_auth::DEFAULT_TENANT.to_string(),
+        profiles: a.profiles.clone(),
+        error: a.error.clone(),
+        needs_reauth,
+        keep_saved: a.keep_saved,
+        cache_dir: a.cache_dir.clone(),
+    }
+}
+
+fn settings_view(state: &State) -> Option<crate::account::SettingsView> {
+    let modal = state.ui.settings_modal.as_ref()?;
+    Some(crate::account::SettingsView {
+        tab: modal.tab,
+        tabs: crate::account::SettingsTab::ALL.iter().map(|t| (t.id(), t.label())).collect(),
+        confirm_sign_out: modal.confirm_sign_out.clone(),
+        confirm_remove: modal.confirm_remove.clone(),
+        show_guide: modal.show_guide,
+        add_request: modal.add_request,
+        cursor: modal.cursor,
+        scopes: crate::account::scope_views(),
+        redirect_uri: "http://localhost",
+        slug_names: !state.ui.channel_slugs_off,
+        emoticons: !state.ui.emoticons_off,
+        skin_tone: state.ui.skin_tone,
+        external_previews: !state.ui.external_previews_off,
+    })
 }
 
 fn profile_view(ctx: &Ctx<'_>) -> Option<ProfileView> {

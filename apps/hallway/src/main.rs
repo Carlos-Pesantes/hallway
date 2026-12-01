@@ -11,21 +11,22 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use clap::Parser;
-use hallway_automation::Host;
+use hallway_settings::manager::{AccountManager, LaunchOptions};
 use hallway_ui_egui::{ChatApp, answer, screenshot_reply};
 
 #[derive(Parser)]
 #[command(version, about = "Hallway — Skip the maze. A fast, structured Rust client for Microsoft Teams.")]
 struct Args {
-    /// Fixture persona (busy-org, new-user, rtl-long-names, flaky-network) or scenario file.
-    #[arg(long, default_value = "busy-org", conflicts_with = "graph")]
-    scenario: String,
-    /// Your real account through Microsoft Graph (sign in first: `hallway-cli login`).
+    /// Run offline on a fixture persona (busy-org, new-user, rtl-long-names, flaky-network) or scenario file instead of signing in.
+    #[arg(long, conflicts_with = "graph")]
+    scenario: Option<String>,
+    /// Connect to your Microsoft Teams account through Microsoft Graph (the default when --scenario is omitted).
     #[arg(long)]
     graph: bool,
-    /// Another app registration's client id; without it, the app's own (docs/graph.md).
+    /// Another app registration's client id; without it, your saved profile or Hallway's built-in registration (docs/graph.md).
     #[arg(long, env = "HALLWAY_CLIENT_ID")]
     client_id: Option<String>,
+    /// Tenant id or domain; `organizations` by default.
     #[arg(long, env = "HALLWAY_TENANT")]
     tenant: Option<String>,
     /// Dark colours (our dark theme, unless a theme is chosen).
@@ -46,7 +47,7 @@ struct Args {
 struct Desktop {
     app: ChatApp,
     server: Option<hallway_control::Server>,
-    settings: hallway_settings::Settings,
+    manager: AccountManager,
 }
 
 impl eframe::App for Desktop {
@@ -75,14 +76,14 @@ impl eframe::App for Desktop {
                 let _ = req.reply.send(hallway_control::reply(outcome));
             }
         }
-        self.settings.tick(&mut self.app.host);
-        self.settings.save_copy(&mut self.app.host, false);
+        if self.manager.tick(&mut self.app.host) {
+            self.app.reset_account_cache();
+        }
         if self.app.quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        // The provider answers between frames: look again soon while it is working, and rest
-        // otherwise. Input wakes the window by itself, and so does a control request.
-        let soon = self.app.host.working();
+        // The provider or background sign-in answers between frames: look again soon while active.
+        let soon = self.app.host.working() || self.manager.signing_in();
         ctx.request_repaint_after(Duration::from_millis(if soon { 100 } else { 1000 }));
     }
 
@@ -91,10 +92,7 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self) {
-        self.settings.save_copy(&mut self.app.host, true);
-        if let Err(e) = self.settings.flush() {
-            eprintln!("hallway: settings weren't saved: {e}");
-        }
+        self.manager.shutdown(&mut self.app.host);
     }
 }
 
@@ -160,27 +158,9 @@ return out"#;
     }
 }
 
-fn graph_host(client_id: Option<String>, tenant: Option<String>) -> Result<Host, String> {
-    let config = hallway_auth::Config::resolve(client_id, tenant)?;
-    let provider = hallway_net::with_web_previews(hallway_net::graph_provider(config)?);
-    let session = hallway_engine::Session::new(hallway_net::SystemClock);
-    let mut host = Host::new(session, Box::new(provider), "graph");
-    host.local_files = true;
-    host.settle();
-    Ok(host)
-}
-
 fn run(args: Args) -> Result<(), String> {
-    let graph = args.graph;
-    let host = if args.graph {
-        graph_host(args.client_id, args.tenant)?
-    } else {
-        {
-            let mut h = Host::fixture(&args.scenario)?;
-            h.local_files = true;
-            h
-        }
-    };
+    let (manager, host, _) =
+        AccountManager::start(LaunchOptions { scenario: args.scenario, client_id: args.client_id, tenant: args.tenant, theme: args.theme })?;
     // The window, once it exists: a control request wakes it, so it needn't look every frame.
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
     let server = match args.control {
@@ -200,21 +180,6 @@ fn run(args: Args) -> Result<(), String> {
         }
         None => None,
     };
-    let (mut settings, problems) = hallway_settings::Settings::open();
-    let mut host = host;
-    settings.apply(&mut host);
-    if graph {
-        // What the account showed last time, until Microsoft Graph answers (or offline).
-        settings.restore_saved(&mut host);
-    } else {
-        settings.keep_saved_in(None);
-    }
-    if let Some(p) = problems.first() {
-        let _ = host.execute("notice.show", &serde_json::json!({"text": p}));
-    }
-    if let Some(t) = &args.theme {
-        host.execute("appearance.set", &serde_json::json!({"theme": t}))?;
-    }
     let mut app = ChatApp::new(host);
     app.dark = args.dark;
     app.follow_system = !args.dark;
@@ -237,7 +202,7 @@ fn run(args: Args) -> Result<(), String> {
             // Before the first frame, so the installed fonts start indexing at once.
             hallway_ui_egui::fonts::install(&cc.egui_ctx, hallway_ui_egui::fonts::Installed::Background);
             let _ = window.set(cc.egui_ctx.clone());
-            Ok(Box::new(Desktop { app, server, settings }))
+            Ok(Box::new(Desktop { app, server, manager }))
         }),
     )
     .map_err(|e| e.to_string())

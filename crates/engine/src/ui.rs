@@ -35,6 +35,10 @@ pub enum Focus {
     ChannelRename,
     /// Viewing a channel's description, members and files (`channel.details`).
     ChannelDetails,
+    /// Settings modal (`settings.open`).
+    Settings,
+    /// Welcome / sign-in screen when not signed in to an account.
+    SignIn,
 }
 
 impl Focus {
@@ -58,6 +62,8 @@ impl Focus {
             Focus::Status => "status",
             Focus::ChannelRename => "channelRename",
             Focus::ChannelDetails => "channelDetails",
+            Focus::Settings => "settings",
+            Focus::SignIn => "signIn",
         }
     }
 
@@ -78,6 +84,8 @@ impl Focus {
             Focus::Status,
             Focus::ChannelRename,
             Focus::ChannelDetails,
+            Focus::Settings,
+            Focus::SignIn,
         ]
         .into_iter()
         .find(|f| f.id() == s)
@@ -187,6 +195,10 @@ pub(crate) struct Ui {
     pub(crate) channel_rename: Option<ChannelRename>,
     /// Channel details modal (`channel.details`): conversation and return focus.
     pub(crate) channel_details: Option<(ConversationId, Focus)>,
+    /// Open Settings modal (`settings.open`).
+    pub(crate) settings_modal: Option<crate::account::SettingsModal>,
+    /// Account / authentication / local-cache state managed by the app shell.
+    pub(crate) account: crate::account::AccountState,
     /// Local display name overrides for channels (kept with the account, never changes Teams).
     pub(crate) channel_names: BTreeMap<ConversationId, String>,
     /// User-saved custom status presets (roamed with the account).

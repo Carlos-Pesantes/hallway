@@ -13,49 +13,64 @@ its own short-lived permission). Nothing else is reached.
 ## Setting up
 
 Nothing to set up: the app has its own registration, a multi-tenant public client (no secret,
-`BUILT_IN_CLIENT_ID` in `crates/auth`), so anyone with a work or school account can sign in:
+`BUILT_IN_CLIENT_ID` in `crates/auth`), so anyone with a work or school account can sign in
+directly from the desktop or terminal app:
 
 ```sh
-hallway-cli login                 # opens your browser
+hallway                           # opens Sign-In screen on first run, or straight into your account
+hallway-tui                       # same in the terminal (browser or device-code sign-in)
+```
+
+You can also sign in, sign out, or inspect status from the CLI:
+
+```sh
+hallway-cli login                 # opens your browser (--profile ID for a named profile)
 hallway-cli login --device-code   # or: a code to enter on any device
 hallway-cli status
-hallway-tui --graph               # add --control 7990 to drive it from the CLI or MCP
 hallway-cli logout
 ```
+
+To run offline against a built-in synthetic organisation instead of signing in, pass
+`--scenario busy-org` (or choose **Try demo workspace** on the Sign-In screen).
 
 The first sign-in in an organisation asks for consent to the permissions below.
 `ChannelMessage.Read.All` always needs an administrator's consent; until an admin grants it,
 chats work and channels are refused with a consent message. Editing and deleting in channels
 needs `ChannelMessage.ReadWrite`, also admin-only, which the ordinary sign-in leaves out: a
 sign-in that asks for an admin-only permission nobody has approved is refused outright. Once an
-admin has consented, `hallway-cli login --channel-edits` asks for it too. A renewal only
+admin has consented, enable **Allow editing & deleting channel messages** in the Sign-In screen /
+Settings → Account (or pass `hallway-cli login --channel-edits`). A renewal only
 ever asks for what the sign-in was granted.
 Microsoft shows the registration as from an **unverified publisher** until the publisher is
 verified (Microsoft's publisher verification); some organisations' policies don't let people
 consent to unverified apps at all, and an admin has to.
 
-### Your own registration instead
+### Your own registration & multiple accounts
 
-An organisation that wants its own (its own name, consent and policies) registers one in a tenant
-it administers:
+An organisation that wants its own registration (its own name, consent and policies) — or anyone
+using multiple Microsoft work/school accounts — can configure profiles right inside **Settings →
+Account** (`Ctrl+,` or **Custom app…** on the Sign-In screen), which also includes a built-in
+step-by-step guide with copyable redirect URI and permissions list:
 
 1. In the Microsoft Entra admin center, add an app registration. Choose "Accounts in any
-   organizational directory" if more than one organisation will use it.
+   organizational directory" if more than one organisation will use it (or single-tenant and set
+   your Tenant ID).
 2. Under Authentication, add the platform "Mobile and desktop applications" with the redirect URI
    `http://localhost`. The port is not part of the match, so the app can listen on any free
    port. Turn on "Allow public client flows" (device code sign-in needs it).
 3. Under API permissions, add the delegated Microsoft Graph permissions below. Grant admin consent
    for `ChannelMessage.Read.All` and `ChannelMessage.ReadWrite`: they always need it.
-4. Use the application (client) id: `export HALLWAY_CLIENT_ID=<the id>` (or
-   `--client-id`) before the commands above. Saved sign-ins are kept per client id.
+4. Paste the application (client) id in **Settings → Account** (stored under `[[accounts.profiles]]`
+   in `config.toml`), or override temporarily with `HALLWAY_CLIENT_ID=<id>` / `--client-id`.
 
-`--tenant` (or `HALLWAY_TENANT`) signs in to one tenant; the default is
+`--tenant` (or `HALLWAY_TENANT`, or a profile's `tenant`) signs in to one tenant; the default is
 `organizations`.
 
 Tokens go to the operating system's keychain (Keychain on macOS, Credential Manager on
-Windows, the Secret Service on Linux), one entry per client id and tenant. Where there is no
-keychain, signing in fails: tokens are never written to a file. Renewed tokens are saved back.
-When renewal is refused, the saved sign-in is forgotten and the app asks you to sign in again.
+Windows, the Secret Service on Linux), isolated per profile, client id, and tenant. Where there is
+no keychain, signing in fails: tokens are never written to a file. Renewed tokens are saved back.
+When renewal is refused, the saved sign-in is forgotten and the app offers a one-click **Sign in
+again** prompt.
 
 ## Permissions
 

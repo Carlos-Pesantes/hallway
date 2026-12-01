@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod manager;
 pub mod saved;
 
 use craft_keymap::Overrides;
@@ -57,6 +58,95 @@ impl Default for ChannelPrefs {
     }
 }
 
+/// One configured Microsoft Teams account profile (`[[accounts.profiles]]`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct AccountProfile {
+    /// Stable profile identifier (`"default"` for the first profile, slug for added accounts).
+    pub id: String,
+    /// Human-friendly label shown in the account switcher and settings.
+    pub label: String,
+    /// Custom Entra application (client) id; `None` / empty uses Hallway's built-in registration.
+    pub client_id: Option<String>,
+    /// Tenant id or domain; `None` / empty uses `"organizations"`.
+    pub tenant: Option<String>,
+    /// Whether to also request `ChannelMessage.ReadWrite` (requires admin consent).
+    pub channel_edits: bool,
+    /// Cached signed-in user display name (populated after Graph `/me` answers).
+    pub user_name: Option<String>,
+    /// Cached Graph user id so multi-account offline copies stay isolated per account.
+    pub user_id: Option<String>,
+}
+
+impl Default for AccountProfile {
+    fn default() -> Self {
+        Self {
+            id: "default".into(),
+            label: "Primary account".into(),
+            client_id: None,
+            tenant: None,
+            channel_edits: false,
+            user_name: None,
+            user_id: None,
+        }
+    }
+}
+
+/// `[accounts]`: multi-account profile list and which profile is currently active.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct AccountsPrefs {
+    pub active: String,
+    pub profiles: Vec<AccountProfile>,
+}
+
+impl Default for AccountsPrefs {
+    fn default() -> Self {
+        Self { active: "default".into(), profiles: vec![AccountProfile::default()] }
+    }
+}
+
+impl AccountsPrefs {
+    /// Ensure at least one profile exists and `active` names one of them.
+    pub fn normalized(mut self) -> Self {
+        if self.profiles.is_empty() {
+            self.profiles.push(AccountProfile::default());
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active) {
+            self.active = self.profiles[0].id.clone();
+        }
+        self
+    }
+
+    /// The currently active profile (always present after normalization).
+    pub fn active_profile(&self) -> Option<&AccountProfile> {
+        self.profiles.iter().find(|p| p.id == self.active).or_else(|| self.profiles.first())
+    }
+
+    /// Generate a unique stable profile id for a new account.
+    pub fn next_id(&self, label: &str) -> String {
+        let base: String = label
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let base = if base.is_empty() || base == "default" { "account".to_string() } else { base };
+        if !self.profiles.iter().any(|p| p.id == base) {
+            return base;
+        }
+        for n in 2..10_000 {
+            let candidate = format!("{base}-{n}");
+            if !self.profiles.iter().any(|p| p.id == candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}-new")
+    }
+}
+
 /// What the file holds.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -73,6 +163,7 @@ pub struct Prefs {
     pub notifications: NotificationPrefs,
     pub previews: PreviewPrefs,
     pub channels: ChannelPrefs,
+    pub accounts: AccountsPrefs,
 }
 
 /// `[notifications]`: what notifies (`notifications.set`), and in the terminal app how
@@ -153,6 +244,79 @@ impl Settings {
 
     pub fn prefs(&self) -> &Prefs {
         self.store.get()
+    }
+
+    /// Normalized multi-account configuration (`[accounts]`).
+    pub fn accounts(&self) -> AccountsPrefs {
+        self.prefs().accounts.clone().normalized()
+    }
+
+    /// Update `[accounts]` in `config.toml` and flush immediately.
+    ///
+    /// # Errors
+    /// When the settings file can't be written.
+    pub fn update_accounts(&mut self, f: impl FnOnce(&mut AccountsPrefs)) -> Result<(), String> {
+        let mut next = self.accounts();
+        f(&mut next);
+        let next = next.normalized();
+        if self.store.update(|p| p.accounts = next) {
+            self.store.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Update `[saved] keep` and update the active cache directory accordingly.
+    ///
+    /// # Errors
+    /// When the settings file can't be written.
+    pub fn set_keep_saved(&mut self, keep: bool) -> Result<(), String> {
+        self.saved_in = if keep { saved::folder() } else { None };
+        if self.store.update(|p| p.saved.keep = keep) {
+            self.store.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Where saved copies live when enabled.
+    pub fn saved_dir(&self) -> Option<&std::path::Path> {
+        self.saved_in.as_deref()
+    }
+
+    /// Clear all locally saved offline copies and cached pictures.
+    ///
+    /// # Errors
+    /// When cached files cannot be deleted.
+    pub fn clear_saved(&mut self) -> Result<usize, String> {
+        let Some(dir) = saved::folder() else { return Ok(0) };
+        self.last_copy = (0, None);
+        saved::forget(&dir)
+    }
+
+    /// Clear only the offline saved copy belonging to `user_id` under `provider`.
+    ///
+    /// # Errors
+    /// When the cached file cannot be deleted.
+    pub fn clear_saved_for(&mut self, provider: &str, user_id: Option<&str>) -> Result<(), String> {
+        let Some(dir) = saved::folder() else { return Ok(()) };
+        self.last_copy = (0, None);
+        if let Some(id) = user_id {
+            let _ = saved::forget_one(&dir, provider, id)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the saved offline copy for a specific account (`user_id`), falling back to the
+    /// newest copy only when `allow_newest` is true (default profile before first identity capture).
+    pub fn restore_saved_for(&self, host: &mut Host, user_id: Option<&str>, allow_newest: bool) -> bool {
+        let Some(dir) = &self.saved_in else { return false };
+        let provider = host.provider.info().id;
+        let Some(copy) = saved::load_for(dir, &provider, user_id, allow_newest) else { return false };
+        let pictures = copy.pictures.clone();
+        if !host.session.restore(copy) {
+            return false;
+        }
+        host.session.restore_pictures(saved::load_pictures(dir, &pictures));
+        true
     }
 
     /// Where the file is, when there is one.

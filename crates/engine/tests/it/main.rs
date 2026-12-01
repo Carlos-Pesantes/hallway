@@ -3,6 +3,7 @@
 
 mod support;
 
+mod account;
 mod appearance;
 mod attachments;
 mod composer;

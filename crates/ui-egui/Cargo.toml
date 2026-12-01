@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hallway-auth = { workspace = true }
 hallway-engine = { workspace = true }
 hallway-model = { workspace = true }
 hallway-automation = { workspace = true }

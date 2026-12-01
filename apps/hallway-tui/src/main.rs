@@ -108,13 +108,13 @@ fn leave_terminal() {
 #[derive(Parser)]
 #[command(version, about = "Hallway in the terminal — Skip the maze. A fast, structured Rust client for Microsoft Teams.")]
 struct Args {
-    /// Fixture persona (busy-org, new-user, rtl-long-names, flaky-network) or scenario file.
-    #[arg(long, default_value = "busy-org", conflicts_with = "graph")]
-    scenario: String,
-    /// Your real account through Microsoft Graph (sign in first: `hallway-cli login`).
+    /// Run offline on a fixture persona (busy-org, new-user, rtl-long-names, flaky-network) or scenario file instead of signing in.
+    #[arg(long, conflicts_with = "graph")]
+    scenario: Option<String>,
+    /// Connect to your Microsoft Teams account through Microsoft Graph (the default when --scenario is omitted).
     #[arg(long)]
     graph: bool,
-    /// Another app registration's client id; without it, the app's own (docs/graph.md).
+    /// Another app registration's client id; without it, your saved profile or Hallway's built-in registration (docs/graph.md).
     #[arg(long, env = "HALLWAY_CLIENT_ID")]
     client_id: Option<String>,
     /// Tenant id or domain; `organizations` by default.
@@ -150,30 +150,12 @@ fn main() {
 }
 
 fn run(args: Args) -> Result<(), String> {
-    let mut host = if args.graph {
-        graph_host(args.client_id.clone(), args.tenant.clone())?
-    } else {
-        {
-            let mut h = Host::fixture(&args.scenario)?;
-            h.local_files = true;
-            h
-        }
-    };
-    let (mut settings, problems) = hallway_settings::Settings::open();
-    settings.apply(&mut host);
-    if let Some(t) = &args.theme {
-        let id = if t == "terminal" { "auto" } else { t.as_str() };
-        host.execute("appearance.set", &serde_json::json!({"theme": id}))?;
-    }
-    if args.graph {
-        // What the account showed last time, until Microsoft Graph answers (or offline).
-        settings.restore_saved(&mut host);
-    } else {
-        settings.keep_saved_in(None);
-    }
-    if let Some(p) = problems.first() {
-        let _ = host.execute("notice.show", &serde_json::json!({"text": p}));
-    }
+    let (mut manager, mut host, _) = hallway_settings::manager::AccountManager::start(hallway_settings::manager::LaunchOptions {
+        scenario: args.scenario,
+        client_id: args.client_id,
+        tenant: args.tenant,
+        theme: args.theme,
+    })?;
     let server = match args.control {
         Some(port) => {
             let s = hallway_control::start((port != 0).then_some(port), args.control_token, || {}).map_err(|e| format!("control channel: {e}"))?;
@@ -206,28 +188,14 @@ fn run(args: Args) -> Result<(), String> {
     };
     let mut overlay = Overlay { mode, ..Overlay::default() };
     let mut alerts = Alerts::default();
-    let notifier = pick_notifier(settings.prefs().notifications.via.as_deref());
+    let notifier = pick_notifier(manager.settings.prefs().notifications.via.as_deref());
     host.session.set_notification_delivery(notifier.as_ref().map(|n| n.name()).map_err(Clone::clone));
     alerts.notifier = notifier.ok();
-    let result = event_loop(&mut terminal, &mut host, server.as_ref(), &mut overlay, &mut settings, &mut alerts);
+    let result = event_loop(&mut terminal, &mut host, server.as_ref(), &mut overlay, &mut manager, &mut alerts);
     overlay.forget();
-    settings.save_copy(&mut host, true);
-    if let Err(e) = settings.flush() {
-        eprintln!("hallway-tui: settings weren't saved: {e}");
-    }
+    manager.shutdown(&mut host);
     leave_terminal();
     result
-}
-
-/// A live session on the signed-in account.
-fn graph_host(client_id: Option<String>, tenant: Option<String>) -> Result<Host, String> {
-    let config = hallway_auth::Config::resolve(client_id, tenant)?;
-    let provider = hallway_net::with_web_previews(hallway_net::graph_provider(config)?);
-    let session = hallway_engine::Session::new(hallway_net::SystemClock);
-    let mut host = Host::new(session, Box::new(provider), "graph");
-    host.local_files = true;
-    host.settle();
-    Ok(host)
 }
 
 /// A cell's size in pixels, from the terminal; 8 × 16 when it doesn't say.
@@ -366,23 +334,24 @@ fn event_loop(
     host: &mut Host,
     server: Option<&hallway_control::Server>,
     overlay: &mut Overlay,
-    settings: &mut hallway_settings::Settings,
+    manager: &mut hallway_settings::manager::AccountManager,
     alerts: &mut Alerts,
 ) -> Result<(), String> {
     // What was last drawn: the session's revision and the terminal's size. Nothing new, nothing
     // drawn (the terminal keeps showing it).
     let mut drawn: Option<(u64, (u16, u16))> = None;
     loop {
-        settings.tick(host);
-        settings.save_copy(host, false);
+        if manager.tick(host) {
+            drawn = None;
+        }
         let size = terminal.size().map(|s| (s.width, s.height)).unwrap_or((120, 32));
         let now = (host.session.revision(), size);
         if drawn != Some(now) {
             drawn = Some(now);
             draw_once(terminal, host, overlay)?;
         }
-        // Look often while the provider is answering (or agents may call), rest otherwise.
-        let wait = if host.working() || server.is_some() { TICK } else { IDLE };
+        // Look often while the provider or sign-in is active (or agents may call), rest otherwise.
+        let wait = if host.working() || manager.signing_in() || server.is_some() { TICK } else { IDLE };
         if event::poll(wait).map_err(|e| e.to_string())? {
             match event::read().map_err(|e| e.to_string())? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {

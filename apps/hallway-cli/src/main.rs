@@ -136,10 +136,13 @@ enum Cmd {
     },
 }
 
-/// Which app registration and tenant to sign in with.
+/// Which app registration, tenant, and profile to sign in with.
 #[derive(clap::Args)]
 struct Account {
-    /// Another app registration's client id; without it, the app's own (docs/graph.md).
+    /// Account profile id from config.toml (defaults to the active profile).
+    #[arg(long, env = "HALLWAY_PROFILE")]
+    profile: Option<String>,
+    /// Another app registration's client id; without it, the profile's or Hallway's built-in one (docs/graph.md).
     #[arg(long, env = "HALLWAY_CLIENT_ID")]
     client_id: Option<String>,
     /// Tenant id or domain; `organizations` by default.
@@ -148,8 +151,16 @@ struct Account {
 }
 
 impl Account {
-    fn config(self) -> Result<hallway_auth::Config, String> {
-        hallway_auth::Config::resolve(self.client_id, self.tenant)
+    fn resolve(self) -> Result<(String, hallway_auth::Config, bool), String> {
+        let (settings, _) = hallway_settings::Settings::open();
+        let accounts = settings.accounts();
+        let chosen = self.profile.as_deref().and_then(|id| accounts.profiles.iter().find(|p| p.id == id)).or_else(|| accounts.active_profile());
+        let profile_id = self.profile.or_else(|| chosen.map(|p| p.id.clone())).unwrap_or_else(|| "default".into());
+        let client_id = self.client_id.or_else(|| chosen.and_then(|p| p.client_id.clone()));
+        let tenant = self.tenant.or_else(|| chosen.and_then(|p| p.tenant.clone()));
+        let channel_edits = chosen.is_some_and(|p| p.channel_edits);
+        let config = hallway_auth::Config::resolve(client_id, tenant)?;
+        Ok((profile_id, config, channel_edits))
     }
 }
 
@@ -167,22 +178,8 @@ impl hallway_net::SignIn for Terminal {
 
     fn open(&mut self, url: &str) {
         eprintln!("Opening your browser to sign in. If it does not open, visit:\n{url}");
-        open_browser(url);
+        hallway_net::open_browser(url);
     }
-}
-
-fn open_browser(url: &str) {
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    // Not opening is fine: the address is printed above.
-    let _ = cmd.arg(url).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 #[derive(Subcommand)]
@@ -313,42 +310,50 @@ fn run(cli: Cli) -> Result<(), String> {
             if results.iter().all(journeys::Outcome::passed) { Ok(()) } else { Err("some journeys failed or went over budget".into()) }
         }
         Cmd::Login { device_code, channel_edits, account } => {
-            let config = if channel_edits { account.config()?.with_channel_edits() } else { account.config()? };
-            let keychain = hallway_net::Keychain::for_config(&config);
+            let (profile_id, base_config, profile_edits) = account.resolve()?;
+            let config = if channel_edits || profile_edits { base_config.with_channel_edits() } else { base_config };
+            let keychain = hallway_net::Keychain::for_profile(&profile_id, &config);
             let tokens = if device_code {
                 hallway_net::sign_in_device_code(&config, &mut Terminal)?
             } else {
                 hallway_net::sign_in_browser(&config, &mut Terminal)?
             };
             keychain.save(&tokens).map_err(|e| format!("signed in, but the sign-in could not be kept: {e}"))?;
-            eprintln!("Signed in. Run `hallway-tui --graph` to open your account.");
+            eprintln!("Signed in (profile `{profile_id}`). Run `hallway` or `hallway-tui` to open your account.");
             Ok(())
         }
         Cmd::Logout { account } => {
-            hallway_net::Keychain::for_config(&account.config()?).forget()?;
+            let (profile_id, config, _) = account.resolve()?;
+            hallway_net::Keychain::for_profile(&profile_id, &config).forget()?;
             // The saved copies hold messages: they go with the sign-in.
             if let Some(dir) = hallway_settings::saved::folder() {
                 hallway_settings::saved::forget(&dir)?;
             }
-            eprintln!("Signed out on this computer; saved copies of your account deleted.");
+            eprintln!("Signed out on this computer (profile `{profile_id}`); saved copies deleted.");
             Ok(())
         }
         Cmd::Status { account } => {
-            let config = account.config()?;
-            match hallway_net::Keychain::for_config(&config).load()? {
+            let (profile_id, config, _) = account.resolve()?;
+            match hallway_net::Keychain::for_profile(&profile_id, &config).load()? {
                 Some(t) => println!(
-                    "signed in (client {}, tenant {}); access until {}, {}",
+                    "signed in (profile {profile_id}, client {}, tenant {}); access until {}, {}",
                     config.client_id,
                     config.tenant,
                     t.expires_at.to_rfc3339(),
                     if t.refresh_token.is_some() { "renews by itself" } else { "sign in again after that" }
                 ),
-                None => println!("not signed in (client {}, tenant {})", config.client_id, config.tenant),
+                None => println!("not signed in (profile {profile_id}, client {}, tenant {})", config.client_id, config.tenant),
             }
             Ok(())
         }
-        Cmd::Check { account } => check::run(&account.config()?),
-        Cmd::Shape { path, beta, account } => check::shape(&account.config()?, &path, beta),
+        Cmd::Check { account } => {
+            let (_, config, _) = account.resolve()?;
+            check::run(&config)
+        }
+        Cmd::Shape { path, beta, account } => {
+            let (_, config, _) = account.resolve()?;
+            check::shape(&config, &path, beta)
+        }
         Cmd::Provider { action: ProviderCmd::Check { exe } } => Err(format!(
             "provider plug-ins are not supported yet: the provider protocol over IPC arrives with provider contract v1 (ROADMAP.md, phase 5); {} was not run",
             exe.display()

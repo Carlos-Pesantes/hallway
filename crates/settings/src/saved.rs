@@ -133,6 +133,34 @@ pub fn save(dir: &Path, host: &Host) -> Result<(), String> {
     keep_pictures(dir, host, &copy.pictures)
 }
 
+/// The copy for a specific `me` id under `provider` if known; otherwise, when `allow_newest` is
+/// true (legacy single-account fallback), the newest copy for `provider`.
+pub fn load_for(dir: &Path, provider: &str, me: Option<&str>, allow_newest: bool) -> Option<SavedCopy> {
+    if let Some(id) = me.filter(|s| !s.is_empty()) {
+        let path = file_for(dir, provider, id);
+        let meta = std::fs::metadata(&path).ok()?;
+        if meta.len() > MAX_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        return serde_json::from_slice(&bytes).ok();
+    }
+    if allow_newest { load(dir, provider) } else { None }
+}
+
+/// Delete the saved copy for one account (`provider`, `me`), leaving other accounts' copies intact.
+///
+/// # Errors
+/// When the file exists and can't be deleted.
+pub fn forget_one(dir: &Path, provider: &str, me: &str) -> Result<bool, String> {
+    let path = file_for(dir, provider, me);
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(true)
+}
+
 /// Delete every saved copy and the pictures kept with them (signing out).
 ///
 /// # Errors

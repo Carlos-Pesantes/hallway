@@ -1,0 +1,465 @@
+//! Live account lifecycle manager shared by the desktop and terminal apps.
+//!
+//! Owns the settings store, resolves CLI/env/profile Entra registration overrides, runs
+//! cancellable background OAuth flows (`hallway-net`), manages OS keychain entries per profile,
+//! and hot-swaps [`Host`] cleanly between Signed-Out, Live Graph, and Demo workspaces without
+//! restarting the application.
+
+use hallway_auth::Config;
+use hallway_automation::Host;
+use hallway_engine::{AccountAction, AccountMode, AccountProfileState, AccountState, Session};
+use hallway_net::{Keychain, SignInHandle, SignInUpdate, SystemClock};
+use hallway_provider::{CapabilitySet, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
+
+use crate::{AccountProfile, Settings, saved};
+
+/// Launch options parsed by the desktop or terminal binary.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions {
+    /// Explicit `--scenario <name>` (offline fixture/demo mode). `None` launches account-managed mode.
+    pub scenario: Option<String>,
+    /// Optional `--client-id` / `HALLWAY_CLIENT_ID` override.
+    pub client_id: Option<String>,
+    /// Optional `--tenant` / `HALLWAY_TENANT` override.
+    pub tenant: Option<String>,
+    /// Optional `--theme` override.
+    pub theme: Option<String>,
+}
+
+/// Zero-I/O placeholder provider used while the user is on the Welcome / Sign-In screen.
+struct SignedOutProvider;
+
+impl Provider for SignedOutProvider {
+    fn info(&self) -> ProviderInfo {
+        ProviderInfo { id: "signed-out".into(), name: "Hallway".into(), protocol_version: PROTOCOL_VERSION, capabilities: CapabilitySet::default() }
+    }
+
+    fn handle(&mut self, _: &ProviderRequest) -> Vec<ProviderEvent> {
+        Vec::new()
+    }
+
+    fn poll(&mut self) -> Vec<ProviderEvent> {
+        Vec::new()
+    }
+}
+
+struct InFlightSignIn {
+    profile_id: String,
+    config: Config,
+    handle: SignInHandle,
+}
+
+/// Coordinates `Settings`, OS keychain tokens, background OAuth flows, and live `Host` swaps.
+pub struct AccountManager {
+    pub settings: Settings,
+    managed: bool,
+    cli_client_id: Option<String>,
+    cli_tenant: Option<String>,
+    in_flight: Option<InFlightSignIn>,
+}
+
+impl AccountManager {
+    /// Open settings and construct the initial [`Host`] according to `opts`.
+    ///
+    /// # Errors
+    /// When an explicit `--scenario` cannot be loaded or an explicit `--theme` is invalid.
+    pub fn start(opts: LaunchOptions) -> Result<(Self, Host, Vec<String>), String> {
+        let (settings, problems) = Settings::open();
+        let managed = opts.scenario.is_none();
+        let mut manager = Self { settings, managed, cli_client_id: opts.client_id, cli_tenant: opts.tenant, in_flight: None };
+
+        let mut host = if let Some(scenario) = opts.scenario {
+            manager.settings.keep_saved_in(None);
+            let mut h = Host::fixture(&scenario)?;
+            h.local_files = true;
+            manager.settings.apply(&mut h);
+            let state = manager.build_account_state(AccountMode::Live, None);
+            h.session.set_account_state(state);
+            h
+        } else {
+            let active_id = manager.settings.accounts().active;
+            manager.connect_or_sign_in_host(&active_id)
+        };
+
+        if let Some(p) = problems.first() {
+            let _ = host.execute("notice.show", &serde_json::json!({"text": p}));
+        }
+        if let Some(t) = &opts.theme {
+            let id = if t == "terminal" { "auto" } else { t.as_str() };
+            host.execute("appearance.set", &serde_json::json!({"theme": id}))?;
+        }
+        Ok((manager, host, problems))
+    }
+
+    /// True while a background browser or device-code sign-in is waiting on Microsoft.
+    pub fn signing_in(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Advance settings persistence, identity capture, background OAuth polling, and account
+    /// actions. Returns `true` when `host` was hot-swapped to a different session/account.
+    pub fn tick(&mut self, host: &mut Host) -> bool {
+        self.settings.tick(host);
+        let is_live = self.managed && matches!(host.session.account_state().mode, AccountMode::Live);
+        if is_live {
+            self.settings.save_copy(host, false);
+            self.capture_identity(host);
+        }
+        let mut swapped = self.poll_sign_in(host);
+        let actions = host.session.take_account_actions();
+        for action in actions {
+            swapped |= self.handle_action(host, action);
+        }
+        swapped
+    }
+
+    /// Flush saved copy and `config.toml` on clean application exit.
+    pub fn shutdown(&mut self, host: &mut Host) {
+        self.in_flight = None;
+        if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
+            self.settings.save_copy(host, true);
+        }
+        if let Err(e) = self.settings.flush() {
+            eprintln!("hallway: settings weren't saved: {e}");
+        }
+    }
+
+    fn resolve_config(&self, profile: &AccountProfile, with_channel_edits: bool) -> Result<Config, String> {
+        let client_id = self.cli_client_id.clone().or_else(|| profile.client_id.clone());
+        let tenant = self.cli_tenant.clone().or_else(|| profile.tenant.clone());
+        let cfg = Config::resolve(client_id, tenant)?;
+        Ok(if with_channel_edits { cfg.with_channel_edits() } else { cfg })
+    }
+
+    fn build_account_state(&self, mode: AccountMode, error: Option<String>) -> AccountState {
+        let accounts = self.settings.accounts();
+        let profiles = accounts
+            .profiles
+            .iter()
+            .map(|p| {
+                let (signed_in, token_status) = match self.resolve_config(p, false) {
+                    Ok(cfg) => match Keychain::for_profile(&p.id, &cfg).load() {
+                        Ok(Some(tokens)) => {
+                            let status = if tokens.refresh_token.is_some() {
+                                "Session active (renews automatically)".to_string()
+                            } else {
+                                format!("Access token until {}", tokens.expires_at.format("%H:%M UTC"))
+                            };
+                            (true, Some(status))
+                        }
+                        Ok(None) | Err(_) => (false, None),
+                    },
+                    Err(_) => (false, None),
+                };
+                AccountProfileState {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                    client_id: p.client_id.clone(),
+                    tenant: p.tenant.clone(),
+                    channel_edits: p.channel_edits,
+                    user_name: p.user_name.clone(),
+                    signed_in,
+                    token_status,
+                }
+            })
+            .collect();
+        AccountState {
+            managed: self.managed,
+            mode,
+            active_profile: accounts.active,
+            profiles,
+            error,
+            keep_saved: self.settings.prefs().saved.keep,
+            cache_dir: saved::folder().map(|d| d.display().to_string()),
+            needs_reauth: false,
+            actions: Vec::new(),
+        }
+    }
+
+    fn connect_or_sign_in_host(&mut self, profile_id: &str) -> Host {
+        let accounts = self.settings.accounts();
+        let profile = accounts.profiles.iter().find(|p| p.id == profile_id).or_else(|| accounts.active_profile()).cloned().unwrap_or_default();
+        let saved_dir = if self.settings.prefs().saved.keep { saved::folder() } else { None };
+        self.settings.keep_saved_in(saved_dir);
+
+        let config = match self.resolve_config(&profile, profile.channel_edits) {
+            Ok(c) => c,
+            Err(e) => return self.signed_out_host(Some(e)),
+        };
+
+        match Keychain::for_profile(&profile.id, &config).load() {
+            Ok(Some(tokens)) => self.live_graph_host(&profile, config, tokens),
+            Ok(None) => self.signed_out_host(None),
+            Err(e) => self.signed_out_host(Some(format!("Could not read OS keychain: {e}"))),
+        }
+    }
+
+    fn live_graph_host(&self, profile: &AccountProfile, config: Config, tokens: hallway_auth::Tokens) -> Host {
+        let provider = hallway_net::with_web_previews(hallway_net::graph_provider_with_tokens(&profile.id, config, tokens));
+        let session = Session::new(SystemClock);
+        let mut host = Host::new(session, Box::new(provider), "graph");
+        host.local_files = true;
+        self.settings.apply(&mut host);
+        self.settings.restore_saved_for(&mut host, profile.user_id.as_deref(), profile.id == "default");
+        host.session.set_account_state(self.build_account_state(AccountMode::Live, None));
+        host.settle();
+        host
+    }
+
+    fn signed_out_host(&self, error: Option<String>) -> Host {
+        let session = Session::new(SystemClock);
+        let mut host = Host::new(session, Box::new(SignedOutProvider), "signed-out");
+        host.local_files = true;
+        self.settings.apply(&mut host);
+        host.session.set_account_state(self.build_account_state(AccountMode::SignedOut, error));
+        host
+    }
+
+    fn capture_identity(&mut self, host: &mut Host) {
+        let Some((uid, name)) = host.session.me_identity() else { return };
+        let active_id = self.settings.accounts().active;
+        let needs_update = self
+            .settings
+            .accounts()
+            .profiles
+            .iter()
+            .find(|p| p.id == active_id)
+            .is_some_and(|p| p.user_id.as_deref() != Some(uid.as_str()) || p.user_name.as_deref() != Some(name.as_str()));
+        if needs_update {
+            let _ = self.settings.update_accounts(|a| {
+                if let Some(p) = a.profiles.iter_mut().find(|p| p.id == active_id) {
+                    p.user_id = Some(uid.clone());
+                    p.user_name = Some(name.clone());
+                }
+            });
+            let mode = host.session.account_state().mode.clone();
+            let err = host.session.account_state().error.clone();
+            host.session.set_account_state(self.build_account_state(mode, err));
+        }
+    }
+
+    fn poll_sign_in(&mut self, host: &mut Host) -> bool {
+        let updates = match &self.in_flight {
+            Some(job) => (job.profile_id.clone(), job.handle.poll()),
+            None => return false,
+        };
+        let (profile_id, list) = updates;
+        let mut swapped = false;
+        for u in list {
+            match u {
+                SignInUpdate::BrowserUrl(url) => {
+                    host.session.set_sign_in_browser_url(profile_id.clone(), url);
+                }
+                SignInUpdate::DeviceCode(code) => {
+                    host.session.set_sign_in_device_code(profile_id.clone(), code.user_code, code.verification_uri, code.message);
+                }
+                SignInUpdate::Succeeded(tokens) => {
+                    let Some(job) = self.in_flight.take() else { break };
+                    let keychain = Keychain::for_profile(&job.profile_id, &job.config);
+                    if let Err(e) = keychain.save(&tokens) {
+                        host.session.set_sign_in_error(format!("Signed in, but could not save token to OS keychain: {e}"));
+                        break;
+                    }
+                    let _ = self.settings.update_accounts(|a| {
+                        a.active = job.profile_id.clone();
+                    });
+                    let profile = self.settings.accounts().profiles.into_iter().find(|p| p.id == job.profile_id).unwrap_or_default();
+                    let saved_dir = if self.settings.prefs().saved.keep { saved::folder() } else { None };
+                    self.settings.keep_saved_in(saved_dir);
+                    *host = self.live_graph_host(&profile, job.config, tokens);
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Signed in to {}.", profile.label)}));
+                    swapped = true;
+                    break;
+                }
+                SignInUpdate::Failed(err) => {
+                    self.in_flight = None;
+                    host.session.set_sign_in_error(err);
+                    break;
+                }
+                SignInUpdate::Cancelled => {
+                    self.in_flight = None;
+                    host.session.set_sign_in_cancelled();
+                    break;
+                }
+            }
+        }
+        swapped
+    }
+
+    fn start_sign_in(&mut self, host: &mut Host, profile_id: String, browser: bool, channel_edits: bool, select_account: bool) {
+        self.in_flight = None;
+        let accounts = self.settings.accounts();
+        let Some(profile) = accounts.profiles.iter().find(|p| p.id == profile_id).cloned() else {
+            host.session.set_sign_in_error(format!("Account profile `{profile_id}` was not found."));
+            return;
+        };
+        let config = match self.resolve_config(&profile, channel_edits) {
+            Ok(c) => c,
+            Err(e) => {
+                host.session.set_sign_in_error(e);
+                return;
+            }
+        };
+        let handle =
+            if browser { SignInHandle::start_browser(config.clone(), select_account) } else { SignInHandle::start_device_code(config.clone()) };
+        self.in_flight = Some(InFlightSignIn { profile_id, config, handle });
+    }
+
+    fn handle_action(&mut self, host: &mut Host, action: AccountAction) -> bool {
+        match action {
+            AccountAction::SignInBrowser { profile_id, channel_edits, select_account } => {
+                self.start_sign_in(host, profile_id, true, channel_edits, select_account);
+                false
+            }
+            AccountAction::SignInDeviceCode { profile_id, channel_edits } => {
+                self.start_sign_in(host, profile_id, false, channel_edits, false);
+                false
+            }
+            AccountAction::CancelSignIn => {
+                self.in_flight = None;
+                false
+            }
+            AccountAction::SignOut { profile_id } => {
+                self.in_flight = None;
+                let accounts = self.settings.accounts();
+                if let Some(profile) = accounts.profiles.iter().find(|p| p.id == profile_id) {
+                    if let Ok(cfg) = self.resolve_config(profile, false) {
+                        let _ = Keychain::for_profile(&profile.id, &cfg).forget();
+                    }
+                    let _ = self.settings.clear_saved_for("graph", profile.user_id.as_deref());
+                }
+                let _ = self.settings.update_accounts(|a| {
+                    if let Some(p) = a.profiles.iter_mut().find(|p| p.id == profile_id) {
+                        p.user_name = None;
+                        p.user_id = None;
+                    }
+                });
+                if self.managed && accounts.active == profile_id {
+                    *host = self.signed_out_host(None);
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": "Signed out; keychain token and local cache cleared."}));
+                    true
+                } else {
+                    let mode = host.session.account_state().mode.clone();
+                    host.session.set_account_state(self.build_account_state(mode, None));
+                    false
+                }
+            }
+            AccountAction::SwitchProfile { profile_id } => {
+                self.in_flight = None;
+                if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
+                    self.settings.save_copy(host, true);
+                }
+                let _ = self.settings.update_accounts(|a| {
+                    a.active = profile_id.clone();
+                });
+                if self.managed {
+                    *host = self.connect_or_sign_in_host(&profile_id);
+                    true
+                } else {
+                    let mode = host.session.account_state().mode.clone();
+                    host.session.set_account_state(self.build_account_state(mode, None));
+                    false
+                }
+            }
+            AccountAction::SaveProfile { profile_id, label, client_id, tenant, channel_edits, sign_in_after } => {
+                let _ = self.settings.update_accounts(|a| {
+                    if let Some(p) = a.profiles.iter_mut().find(|p| p.id == profile_id) {
+                        p.label = label;
+                        p.client_id = client_id;
+                        p.tenant = tenant;
+                        p.channel_edits = channel_edits;
+                    }
+                });
+                let mode = host.session.account_state().mode.clone();
+                host.session.set_account_state(self.build_account_state(mode, None));
+                if sign_in_after {
+                    let select = self.settings.accounts().profiles.len() > 1;
+                    let _ = host.execute("settings.close", &serde_json::json!({}));
+                    let _ = host.execute(
+                        "account.signIn",
+                        &serde_json::json!({"method": "browser", "profile": profile_id, "channelEdits": channel_edits, "selectAccount": select}),
+                    );
+                }
+                false
+            }
+            AccountAction::AddProfile { label, client_id, tenant, channel_edits, sign_in_after } => {
+                let mut created_id = String::new();
+                let _ = self.settings.update_accounts(|a| {
+                    let id = a.next_id(&label);
+                    created_id = id.clone();
+                    a.profiles.push(AccountProfile { id: id.clone(), label, client_id, tenant, channel_edits, user_name: None, user_id: None });
+                    a.active = id;
+                });
+                let mode = host.session.account_state().mode.clone();
+                host.session.set_account_state(self.build_account_state(mode, None));
+                if sign_in_after && !created_id.is_empty() {
+                    let _ = host.execute("settings.close", &serde_json::json!({}));
+                    let _ = host.execute(
+                        "account.signIn",
+                        &serde_json::json!({"method": "browser", "profile": created_id, "channelEdits": channel_edits, "selectAccount": true}),
+                    );
+                }
+                false
+            }
+            AccountAction::RemoveProfile { profile_id } => {
+                let was_active = self.settings.accounts().active == profile_id;
+                if let Some(profile) = self.settings.accounts().profiles.iter().find(|p| p.id == profile_id) {
+                    if let Ok(cfg) = self.resolve_config(profile, false) {
+                        let _ = Keychain::for_profile(&profile.id, &cfg).forget();
+                    }
+                    let _ = self.settings.clear_saved_for("graph", profile.user_id.as_deref());
+                }
+                let _ = self.settings.update_accounts(|a| {
+                    if a.profiles.len() > 1 {
+                        a.profiles.retain(|p| p.id != profile_id);
+                    }
+                });
+                let next_active = self.settings.accounts().active;
+                if self.managed && was_active {
+                    *host = self.connect_or_sign_in_host(&next_active);
+                    true
+                } else {
+                    let mode = host.session.account_state().mode.clone();
+                    host.session.set_account_state(self.build_account_state(mode, None));
+                    false
+                }
+            }
+            AccountAction::TryDemo => {
+                self.in_flight = None;
+                self.settings.keep_saved_in(None);
+                match Host::fixture("busy-org") {
+                    Ok(mut demo) => {
+                        demo.local_files = true;
+                        self.settings.apply(&mut demo);
+                        demo.session.set_account_state(self.build_account_state(AccountMode::Demo, None));
+                        *host = demo;
+                        true
+                    }
+                    Err(e) => {
+                        host.session.set_sign_in_error(format!("Could not open demo workspace: {e}"));
+                        false
+                    }
+                }
+            }
+            AccountAction::LeaveDemo => {
+                self.in_flight = None;
+                let active_id = self.settings.accounts().active;
+                *host = self.connect_or_sign_in_host(&active_id);
+                true
+            }
+            AccountAction::SetKeepSaved(keep) => {
+                if let Err(e) = self.settings.set_keep_saved(keep) {
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Settings weren't saved: {e}")}));
+                }
+                host.session.set_cache_info(keep, saved::folder().map(|d| d.display().to_string()));
+                false
+            }
+            AccountAction::ClearCache => {
+                if let Err(e) = self.settings.clear_saved() {
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Could not clear cache: {e}")}));
+                }
+                false
+            }
+        }
+    }
+}

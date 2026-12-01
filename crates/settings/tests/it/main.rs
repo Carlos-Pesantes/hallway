@@ -150,3 +150,55 @@ fn channel_slug_names_defaults_on_and_roundtrips_through_config_toml() {
     assert!(!next.session.channel_slugs(), "opt-out persists to the next run");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn multi_account_profiles_persist_and_isolate_saved_copies() {
+    let dir = folder("multi-account");
+    let (mut settings, _) = Settings::open_in(Location::Dir(dir.join("config")));
+    let initial = settings.accounts();
+    assert_eq!(initial.active, "default");
+    assert_eq!(initial.profiles.len(), 1);
+
+    let custom_id = "11111111-2222-3333-4444-555555555555";
+    settings
+        .update_accounts(|a| {
+            let id = a.next_id("Client Org");
+            assert_eq!(id, "client-org");
+            a.profiles.push(hallway_settings::AccountProfile {
+                id: id.clone(),
+                label: "Client Org".into(),
+                client_id: Some(custom_id.into()),
+                tenant: Some("contoso.onmicrosoft.com".into()),
+                channel_edits: true,
+                user_name: None,
+                user_id: None,
+            });
+            a.active = id;
+        })
+        .unwrap();
+
+    // Reload from disk and verify custom registration & active profile persisted.
+    let (reloaded, _) = Settings::open_in(Location::Dir(dir.join("config")));
+    let accounts = reloaded.accounts();
+    assert_eq!(accounts.active, "client-org");
+    let active = accounts.active_profile().unwrap();
+    assert_eq!(active.client_id.as_deref(), Some(custom_id));
+    assert_eq!(active.tenant.as_deref(), Some("contoso.onmicrosoft.com"));
+    assert!(active.channel_edits);
+
+    // Offline cache isolation: a non-default profile with no saved user_id must not restore another account's copy.
+    let cache = dir.join("cache");
+    let mut s = reloaded;
+    s.keep_saved_in(Some(cache.clone()));
+    let mut host = Host::fixture("busy-org").unwrap();
+    s.save_copy(&mut host, true);
+
+    let mut fresh_other = Host::new(
+        hallway_engine::Session::new(hallway_model::FixedClock(chrono::Utc::now())),
+        Box::new(hallway_fixtures::FixtureProvider::new(hallway_fixtures::Scenario::load("busy-org").unwrap())),
+        "busy-org",
+    );
+    assert!(!s.restore_saved_for(&mut fresh_other, None, false), "new profile never flashes another account's copy");
+    assert!(s.restore_saved_for(&mut fresh_other, Some("me"), false), "matching user_id restores its own copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}

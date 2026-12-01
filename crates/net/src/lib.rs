@@ -26,7 +26,7 @@ use hallway_model::Clock;
 use hallway_provider::{Network, Provider};
 
 pub use previews::{WEB_IMAGE_PREFIX, WebPreviewProvider, check_public_url, is_public_ip, parse_html, resolve_url};
-pub use signin::{SignIn, sign_in_browser, sign_in_device_code};
+pub use signin::{SignIn, SignInHandle, SignInUpdate, open_browser, sign_in_browser, sign_in_device_code};
 
 /// Longest answer read, in bytes.
 const MAX_BODY: u64 = 32 << 20;
@@ -180,7 +180,20 @@ pub struct Keychain {
 
 impl Keychain {
     pub fn for_config(config: &Config) -> Self {
-        Self { account: format!("graph:{}:{}", config.client_id, config.tenant) }
+        Self::for_profile("default", config)
+    }
+
+    /// Keychain entry scoped to an account profile so multiple accounts can share the built-in
+    /// client id without overwriting one another's tokens. The `"default"` profile uses the
+    /// legacy `graph:{client_id}:{tenant}` key for backwards compatibility with existing CLI logins.
+    pub fn for_profile(profile_id: &str, config: &Config) -> Self {
+        let trimmed = profile_id.trim();
+        let account = if trimmed.is_empty() || trimmed == "default" {
+            format!("graph:{}:{}", config.client_id, config.tenant)
+        } else {
+            format!("graph:{trimmed}:{}:{}", config.client_id, config.tenant)
+        };
+        Self { account }
     }
 
     fn entry(&self) -> Result<keyring::Entry, String> {
@@ -224,9 +237,23 @@ impl Keychain {
 /// # Errors
 /// When there are no saved tokens (sign in first) or the keychain cannot be read.
 pub fn graph_provider(config: Config) -> Result<GraphProvider, String> {
-    let keychain = Keychain::for_config(&config);
-    let tokens = keychain.load()?.ok_or("not signed in: run `hallway-cli login` first")?;
-    let sink = keychain.clone();
+    graph_provider_for_profile("default", config)
+}
+
+/// Like [`graph_provider`], scoped to a named account profile.
+///
+/// # Errors
+/// When there are no saved tokens for `profile_id` or the keychain cannot be read.
+pub fn graph_provider_for_profile(profile_id: &str, config: Config) -> Result<GraphProvider, String> {
+    let keychain = Keychain::for_profile(profile_id, &config);
+    let tokens = keychain.load()?.ok_or("not signed in: sign in through Hallway or run `hallway-cli login`")?;
+    Ok(graph_provider_with_tokens(profile_id, config, tokens))
+}
+
+/// Build a live [`GraphProvider`] from freshly acquired `tokens`, saving renewals to the OS
+/// keychain entry for `(profile_id, config)`.
+pub fn graph_provider_with_tokens(profile_id: &str, config: Config, tokens: Tokens) -> GraphProvider {
+    let sink = Keychain::for_profile(profile_id, &config);
     let on_tokens = Box::new(move |t: Option<&Tokens>| {
         // A failed save costs a sign-in next time, nothing now.
         let _ = match t {
@@ -234,7 +261,7 @@ pub fn graph_provider(config: Config) -> Result<GraphProvider, String> {
             None => sink.forget(),
         };
     });
-    Ok(GraphProvider::new(config, Some(tokens), on_tokens, Box::new(Https::new()), Box::new(MicrosoftOnly), Box::new(SystemClock)))
+    GraphProvider::new(config, Some(tokens), on_tokens, Box::new(Https::new()), Box::new(MicrosoftOnly), Box::new(SystemClock))
 }
 
 /// Wrap `provider` so non-Microsoft `https://` links resolve OpenGraph previews and thumbnails

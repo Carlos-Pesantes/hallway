@@ -36,12 +36,30 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     top_bar(f, top, view, t, pics);
     hint_bar(f, hints, view, t);
 
+    if matches!(
+        view.account.mode,
+        hallway_engine::AccountMode::SignedOut
+            | hallway_engine::AccountMode::SigningInBrowser { .. }
+            | hallway_engine::AccountMode::SigningInDeviceCode { .. }
+    ) {
+        sign_in_screen(f, body, view, t, pics);
+        if let Some(sv) = &view.settings {
+            settings_overlay(f, area, view, sv, t, pics);
+        }
+        return;
+    }
+
     let narrow = area.width < NARROW;
     let show_sidebar = !narrow || view.focus == Focus::Sidebar;
+    let show_rail = show_sidebar && view.account.profiles.len() > 1;
     let show_main = !narrow || view.focus != Focus::Sidebar;
-    let sidebar_w = if narrow { body.width } else { SIDEBAR_WIDTH.min(body.width / 3) };
+    let rail_w: u16 = if show_rail { 5 } else { 0 };
+    let sidebar_w = if narrow { body.width.saturating_sub(rail_w) } else { SIDEBAR_WIDTH.min(body.width / 3) };
     let thread_open = view.thread.is_some() && show_main;
     let mut constraints = Vec::new();
+    if show_rail {
+        constraints.push(Constraint::Length(rail_w));
+    }
     if show_sidebar {
         constraints.push(Constraint::Length(sidebar_w));
     }
@@ -57,6 +75,10 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     }
     let cols = Layout::horizontal(constraints).split(body);
     let mut i = 0;
+    if show_rail {
+        account_rail(f, cols[i], view, t, pics);
+        i += 1;
+    }
     if show_sidebar {
         sidebar(f, cols[i], &view.sidebar, view.focus == Focus::Sidebar, t, pics);
         i += 1;
@@ -79,6 +101,10 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
             thread(f, *rect, th, view.focus == Focus::Thread, t, pics);
         }
     }
+    draw_dialogs(f, area, body, view, t, pics);
+}
+
+fn draw_dialogs(f: &mut Frame, area: Rect, body: Rect, view: &View, t: &Tokens, pics: &Pictures) {
     // A dialog over the middle of the screen: no picture goes over it, and the ones beside it
     // stay where they are.
     let under = pics.placements.borrow().clone();
@@ -112,6 +138,9 @@ pub fn draw_with(f: &mut Frame, view: &View, t: &Tokens, pics: &Pictures) {
     }
     if let Some(p) = &view.pinned {
         dialogs.push(pinned_overlay(f, area, p, t, pics));
+    }
+    if let Some(sv) = &view.settings {
+        dialogs.push(settings_overlay(f, area, view, sv, t, pics));
     }
     if !dialogs.is_empty() {
         *pics.placements.borrow_mut() = under.into_iter().filter(|p| !dialogs.iter().any(|d| covered(p, *d))).collect();
@@ -738,6 +767,8 @@ fn hint_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens) {
         ],
         Focus::ChannelRename => &[("type", "local name"), ("Ctrl+U", "clear"), ("Enter", "save"), ("Esc", "cancel")],
         Focus::ChannelDetails => &[("Esc", "close")],
+        Focus::Settings => &[("←→/Tab", "tab"), ("↑↓", "item"), ("Enter", "toggle/run"), ("g", "guide"), ("Esc", "close")],
+        Focus::SignIn => &[("b", "browser sign-in"), ("d", "device code"), ("s", "custom app / settings"), ("t", "demo"), ("q", "quit")],
         Focus::Profile => &[("Esc", "close")],
         Focus::Pinned => &[("↑↓", "choose"), ("Enter", "jump to message"), ("Esc", "close")],
         Focus::Reader => &[("↑↓", "move"), ("R", "mark read"), ("Enter", "open"), ("Esc", "close"), ("Shift+Esc", "mark all read"), ("F6", "pane")],
@@ -2249,6 +2280,265 @@ fn browser(f: &mut Frame, area: Rect, b: &BrowserView, t: &Tokens, pics: &Pictur
         }
         pics.mouse.run(Rect { y, height: 1, ..inner }, "browse.older", serde_json::json!({}));
         lines.push(Line::styled(truncate(older, iw), Style::new().fg(t.accent)));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    rect
+}
+
+/// Compact 5-column account switcher rail on the far left when multiple accounts exist.
+fn account_rail(f: &mut Frame, area: Rect, view: &View, t: &Tokens, pics: &Pictures) {
+    let block = Block::new().borders(Borders::RIGHT).border_style(t.dim()).style(t.sidebar.map(|bg| Style::new().bg(bg)).unwrap_or_default());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for (idx, prof) in view.account.profiles.iter().enumerate() {
+        let active = prof.id == view.account.active_profile;
+        let words: Vec<&str> = prof.label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let mono: String = match words.as_slice() {
+            [] => "A".into(),
+            [only] => only.chars().take(2).flat_map(char::to_uppercase).take(2).collect(),
+            [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).flat_map(char::to_uppercase).take(2).collect(),
+        };
+        let y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+        if y < inner.bottom() {
+            pics.mouse.run(Rect { y, height: 1, ..inner }, "account.switch", serde_json::json!({"profile": prof.id}));
+        }
+        let style = if active { t.selection.add_modifier(Modifier::BOLD) } else { Style::new() };
+        lines.push(Line::styled(format!(" {mono:<2} "), style));
+        if idx < 9 {
+            lines.push(Line::styled(format!(" ^{} ", idx + 1), t.dim()));
+        }
+        lines.push(Line::raw(""));
+    }
+    let plus_y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+    if plus_y < inner.bottom() {
+        pics.mouse.run(Rect { y: plus_y, height: 1, ..inner }, "settings.open", serde_json::json!({"tab": "account", "addAccount": true}));
+    }
+    lines.push(Line::styled(" [+] ", t.dim()));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Welcome / Sign-In screen in the terminal app.
+fn sign_in_screen(f: &mut Frame, area: Rect, view: &View, t: &Tokens, pics: &Pictures) {
+    let w = area.width.min(76).max(32.min(area.width));
+    let h = area.height.min(22).max(10.min(area.height));
+    let rect = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    let block = frame_block("Hallway — Sign in", true, t);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let iw = usize::from(inner.width).max(1);
+    let account = &view.account;
+    let active = account.profiles.iter().find(|p| p.id == account.active_profile).or_else(|| account.profiles.first());
+
+    let mut lines = vec![
+        Line::styled("Welcome to Hallway", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+        Line::styled("Fast, keyboard-first Microsoft Teams via official Microsoft Graph.", t.dim()),
+        Line::raw(""),
+    ];
+    if let Some(prof) = active {
+        let reg = if prof.is_custom_app() {
+            format!("Registration: Custom ({}) · tenant {}", prof.effective_client_id(), prof.effective_tenant())
+        } else {
+            format!("Registration: Built-in Hallway app · tenant {}", prof.effective_tenant())
+        };
+        lines.push(Line::styled(truncate(&format!("Profile: {}", prof.label), iw), Style::new().add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled(truncate(&reg, iw), t.dim()));
+        lines.push(Line::raw(""));
+    }
+    if let Some(err) = &account.error {
+        for chunk in wrap(err, iw) {
+            lines.push(Line::styled(chunk, Style::new().fg(t.error)));
+        }
+        lines.push(Line::raw(""));
+    }
+    match &account.mode {
+        hallway_engine::AccountMode::SigningInBrowser { url, .. } => {
+            lines.push(Line::styled("Waiting for sign-in in your browser…", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)));
+            if let Some(u) = url {
+                for chunk in wrap(u, iw) {
+                    lines.push(Line::styled(chunk, t.dim()));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("[c / Esc] Cancel sign-in", Style::new().fg(t.error)));
+        }
+        hallway_engine::AccountMode::SigningInDeviceCode { user_code, verification_uri, message, .. } => {
+            lines.push(Line::styled("Sign in with device code", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)));
+            if let Some(code) = user_code {
+                let uri = verification_uri.as_deref().unwrap_or("https://microsoft.com/devicelogin");
+                if let Some(m) = message {
+                    for chunk in wrap(m, iw) {
+                        lines.push(Line::styled(chunk, t.dim()));
+                    }
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(vec![
+                    Span::styled("Code: ", t.dim()),
+                    Span::styled(code.clone(), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!("   at {uri}"), t.dim()),
+                ]));
+            } else {
+                lines.push(Line::styled("Requesting a device code from Microsoft…", t.dim()));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("[c / Esc] Cancel sign-in", Style::new().fg(t.error)));
+        }
+        _ => {
+            let add_btn = |lines: &mut Vec<Line<'static>>, label: &str, cmd: &str, params: serde_json::Value| {
+                let y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+                if y < inner.bottom() {
+                    pics.mouse.run(Rect { y, height: 1, ..inner }, cmd, params);
+                }
+                lines.push(Line::styled(label.to_string(), Style::new().fg(t.accent)));
+            };
+            add_btn(&mut lines, "[b / Enter] Sign in with Microsoft (browser)", "account.signIn", serde_json::json!({"method": "browser"}));
+            add_btn(&mut lines, "[d]         Sign in with device code", "account.signIn", serde_json::json!({"method": "deviceCode"}));
+            add_btn(
+                &mut lines,
+                "[s]         Custom app registration & settings",
+                "settings.open",
+                serde_json::json!({"tab": "account", "guide": true}),
+            );
+            add_btn(&mut lines, "[t]         Try demo workspace (busy-org)", "account.tryDemo", serde_json::json!({}));
+            lines.push(Line::styled("[q]         Quit", t.dim()));
+        }
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Tabbed Settings overlay in the terminal app (`settings.open`).
+fn settings_overlay(f: &mut Frame, area: Rect, view: &View, s: &hallway_engine::SettingsView, t: &Tokens, pics: &Pictures) -> Rect {
+    let w = area.width.saturating_sub(6).min(96).max(40.min(area.width));
+    let h = area.height.saturating_sub(4).min(28).max(12.min(area.height));
+    let rect = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+    f.render_widget(Clear, rect);
+    pics.mouse.cover(rect);
+    let block = frame_block("Settings  (Ctrl+,)", true, t);
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    let iw = usize::from(inner.width).max(1);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Tab strip.
+    let mut tab_spans: Vec<Span<'static>> = Vec::new();
+    let mut x = inner.x;
+    for (idx, (id, label)) in s.tabs.iter().enumerate() {
+        let active = s.tab.id() == *id;
+        let text = format!(" {}:{} ", idx + 1, label);
+        let tw = u16::try_from(text.width()).unwrap_or(8);
+        pics.mouse.run(Rect { x, y: inner.y, width: tw, height: 1 }, "settings.setTab", serde_json::json!({"tab": id}));
+        tab_spans.push(Span::styled(text, if active { t.selection.add_modifier(Modifier::BOLD) } else { t.dim() }));
+        x = x.saturating_add(tw + 1);
+        tab_spans.push(Span::raw(" "));
+    }
+    lines.push(Line::from(tab_spans));
+    lines.push(Line::styled("─".repeat(iw), t.dim()));
+
+    let row = |lines: &mut Vec<Line<'static>>, idx: usize, text: String| {
+        let sel = s.cursor == idx;
+        let style = if sel { t.selection } else { Style::new() };
+        let prefix = if sel { "▸ " } else { "  " };
+        let padded = format!("{prefix}{}", truncate(&text, iw.saturating_sub(2)));
+        let pad = iw.saturating_sub(padded.width());
+        lines.push(Line::styled(format!("{padded}{}", " ".repeat(pad)), style));
+    };
+
+    match s.tab {
+        hallway_engine::SettingsTab::Account => {
+            if let Some(pid) = &s.confirm_sign_out {
+                lines.push(Line::styled(
+                    format!("Confirm sign out of `{pid}`? Press Enter to confirm, Esc to cancel."),
+                    Style::new().fg(t.error).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::raw(""));
+            }
+            if let Some(pid) = &s.confirm_remove {
+                lines.push(Line::styled(
+                    format!("Confirm removing profile `{pid}`? Press Enter to confirm, Esc to cancel."),
+                    Style::new().fg(t.error).add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::raw(""));
+            }
+            row(&mut lines, 0, "Sign in with browser".into());
+            row(&mut lines, 1, "Sign in with device code".into());
+            row(&mut lines, 2, "Sign out of active account".into());
+            row(
+                &mut lines,
+                3,
+                if s.show_guide { "Hide Entra app registration guide [g]".into() } else { "Show Entra app registration guide [g]".into() },
+            );
+            lines.push(Line::raw(""));
+            lines.push(Line::styled("Configured account profiles (Enter switches):", t.dim()));
+            for (i, p) in view.account.profiles.iter().enumerate() {
+                let mark = if p.id == view.account.active_profile { "*" } else { " " };
+                let state = if p.signed_in {
+                    p.user_name.as_deref().map_or_else(|| "signed in".to_string(), |u| format!("signed in as {u}"))
+                } else {
+                    "not signed in".to_string()
+                };
+                let app = if p.is_custom_app() { "custom app" } else { "built-in app" };
+                row(&mut lines, 4 + i, format!("[{mark}] {} ({state} · {app} · tenant {})", p.label, p.effective_tenant()));
+            }
+            if s.show_guide {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled("Custom Microsoft Entra App Registration:", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)));
+                lines.push(Line::styled("1. Entra admin center -> App registrations -> New registration.", t.dim()));
+                lines.push(Line::styled(
+                    format!("2. Authentication -> Mobile & desktop -> Redirect URI: {} + Allow public client flows.", s.redirect_uri),
+                    t.dim(),
+                ));
+                lines.push(Line::styled("3. API permissions -> Microsoft Graph (Delegated); admin consent for ChannelMessage.Read.All.", t.dim()));
+                lines.push(Line::styled("4. Set client_id in config.toml under [[accounts.profiles]] or via Desktop Settings -> Account.", t.dim()));
+            }
+        }
+        hallway_engine::SettingsTab::Appearance => {
+            row(&mut lines, 0, format!("[{}] Normalize channel names (#channel-slug)", if s.slug_names { "x" } else { " " }));
+            row(&mut lines, 1, format!("[{}] Convert typed emoticons (:), <3) into emoji", if s.emoticons { "x" } else { " " }));
+            row(&mut lines, 2, format!("Emoji skin tone: {} (Enter cycles)", s.skin_tone));
+            row(&mut lines, 3, format!("[{}] Theme: Auto (terminal default)", if view.appearance.theme.is_none() { "*" } else { " " }));
+            for (i, theme) in view.appearance.themes.iter().enumerate() {
+                let on = view.appearance.theme.as_deref() == Some(theme.id);
+                row(&mut lines, 4 + i, format!("[{}] Theme: {}", if on { "*" } else { " " }, theme.label));
+            }
+        }
+        hallway_engine::SettingsTab::Notifications => {
+            let p = &view.notifications.prefs;
+            row(&mut lines, 0, format!("[{}] Enable notifications", if p.enabled { "x" } else { " " }));
+            row(&mut lines, 1, format!("[{}] Direct messages", if p.direct { "x" } else { " " }));
+            row(&mut lines, 2, format!("[{}] @Mentions", if p.mentions { "x" } else { " " }));
+            row(&mut lines, 3, format!("[{}] Show message preview", if p.preview { "x" } else { " " }));
+            row(&mut lines, 4, format!("[{}] Play sound", if p.sound { "x" } else { " " }));
+        }
+        hallway_engine::SettingsTab::Time => {
+            let hours = match view.time.chosen.hours {
+                None => "Auto",
+                Some(hallway_engine::time::Hours::H12) => "12-hour",
+                Some(hallway_engine::time::Hours::H24) => "24-hour",
+            };
+            let dates = match view.time.chosen.dates {
+                None => "Auto",
+                Some(hallway_engine::time::Dates::MonthDay) => "Month Day",
+                Some(hallway_engine::time::Dates::DayMonth) => "Day Month",
+            };
+            row(&mut lines, 0, format!("Clock format: {hours} (Enter cycles)"));
+            row(&mut lines, 1, format!("Date order:   {dates} (Enter cycles)"));
+            row(&mut lines, 2, format!("Time zone:    {} (Enter resets to Auto)", view.time.zone));
+        }
+        hallway_engine::SettingsTab::Privacy => {
+            row(&mut lines, 0, format!("[{}] External https:// link previews", if s.external_previews { "x" } else { " " }));
+            row(&mut lines, 1, format!("[{}] Keep private local offline cache", if view.account.keep_saved { "x" } else { " " }));
+            row(&mut lines, 2, "Clear local offline cache now".into());
+            if let Some(dir) = &view.account.cache_dir {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(truncate(&format!("Cache folder: {dir}"), iw), t.dim()));
+            }
+        }
+    }
+
+    let max_lines = usize::from(inner.height);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
     }
     f.render_widget(Paragraph::new(lines), inner);
     rect

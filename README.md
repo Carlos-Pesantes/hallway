@@ -76,21 +76,22 @@ Turn plain Teams availability into something genuinely useful — and readable a
 
 ## Quick Start
 
-### 1. Try it right away (no account needed)
-Launch Hallway on a built-in synthetic organisation to explore the full UI offline:
+### 1. Sign in directly in the app
+Launch Hallway to sign in with your Microsoft work or school account right from the welcome screen (browser PKCE or device-code sign-in, no CLI step required). Tokens are stored strictly in your operating system keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
 
 ```sh
-cargo run -p hallway-desktop -- --scenario busy-org        # desktop app (--dark or --theme nord)
-cargo run -p hallway-tui-app -- --scenario busy-org        # terminal app
+cargo run -p hallway-desktop                               # desktop app (--dark or --theme nord)
+cargo run -p hallway-tui-app                               # terminal app (--images kitty|sixel|blocks|off)
 ```
 
-### 2. Connect your Microsoft Teams account
-Signing in uses Hallway's built-in multi-tenant public client registration and stores tokens strictly in your operating system keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service).
+To use your organisation's own Microsoft Entra app registration or add multiple work/school accounts, open **Settings → Account** (`Ctrl+,` / `Cmd+,`) or click **Custom app…** on the Sign-In screen for a built-in step-by-step setup guide. You can also sign in via the CLI (`cargo run -p hallway-cli -- login`).
+
+### 2. Try it offline (no account needed)
+Launch Hallway on a built-in synthetic organisation — or click **Try demo workspace** on the Sign-In screen:
 
 ```sh
-cargo run -p hallway-cli -- login                          # opens browser (--device-code for a code)
-cargo run -p hallway-desktop -- --graph                    # desktop app on your real account
-cargo run -p hallway-tui-app -- --graph                    # terminal app (--images kitty|sixel|blocks|off)
+cargo run -p hallway-desktop -- --scenario busy-org        # desktop demo
+cargo run -p hallway-tui-app -- --scenario busy-org        # terminal demo
 ```
 
 > **Note on sync & permissions:** Hallway uses documented Microsoft Graph v1.0 endpoints only. New messages refresh every few seconds in the open conversation and every minute or two elsewhere (real-time push relay is planned on the [roadmap](ROADMAP.md)). See [docs/graph.md](docs/graph.md) for the exact permissions requested and what an organisation administrator may need to consent to.
@@ -99,7 +100,7 @@ cargo run -p hallway-tui-app -- --graph                    # terminal app (--ima
 
 ## Customization
 
-Configure shortcuts, themes, clock/date format, notifications, and channel naming in `~/.config/hallway/config.toml` (or your platform's standard config folder):
+Press `Ctrl+,` (`Cmd+,` on macOS) or click the gear icon in the sidebar to open **Settings** (Accounts & App Registration, Appearance & Themes, Notifications, Time & Dates, Privacy & Cache). Everything is saved cleanly to `~/.config/hallway/config.toml` (or your platform's standard config folder):
 
 ```toml
 [appearance]
@@ -121,6 +122,7 @@ keys = ["Ctrl+P"]
 | Action | Shortcut |
 |---|---|
 | Quick switcher (jump to any chat, channel, or meeting) | `Ctrl+K` |
+| Settings (accounts, app registration, themes, notifications) | `Ctrl+,` |
 | Search messages | `Ctrl+F` |
 | Set status | `Ctrl+Shift+Y` or `/status` |
 | Unreads / Threads reader | `Ctrl+Shift+A` / `Ctrl+Shift+T` |

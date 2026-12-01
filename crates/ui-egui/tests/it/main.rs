@@ -901,3 +901,131 @@ fn pasted_markdown_document_renders_formatted_in_composer_and_timeline() {
     let reaction = h.get_by(|n| n.role() == Role::Button && n.label().as_deref().is_some_and(|l| l.contains("reaction"))).rect();
     assert!(reaction.right() <= 1280.0, "reactions must stay inside the readable area, got {reaction:?}");
 }
+
+#[test]
+fn sign_in_screen_and_tabbed_settings_modal_render_accessibly_without_missing_glyphs() {
+    let mut h = harness("new-user", (1280.0, 800.0));
+
+    // 1. Switch into account-managed SignedOut state and verify the Welcome / Sign-In screen.
+    let mut state = hallway_engine::AccountState {
+        managed: true,
+        mode: hallway_engine::AccountMode::SignedOut,
+        active_profile: "default".into(),
+        profiles: vec![hallway_engine::AccountProfileState::default()],
+        error: None,
+        keep_saved: true,
+        cache_dir: Some("/tmp/hallway-cache".into()),
+        needs_reauth: false,
+        actions: Vec::new(),
+    };
+    h.state_mut().host.session.set_account_state(state.clone());
+    h.run_steps(3);
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Welcome to Hallway")).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Sign in with Microsoft")).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Sign in with device code")).is_some());
+
+    // Device code in-progress state renders the code and cancel button cleanly.
+    h.state_mut().host.session.set_sign_in_device_code(
+        "default".into(),
+        "ABCD-1234".into(),
+        "https://microsoft.com/devicelogin".into(),
+        "Open the page and enter the code.".into(),
+    );
+    h.run_steps(2);
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Copy code")).is_some());
+
+    // Return to signed-out and click "Configure custom app registration" -> opens Settings Account tab with guide.
+    state.mode = hallway_engine::AccountMode::SignedOut;
+    h.state_mut().host.session.set_account_state(state);
+    h.run_steps(2);
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Configure custom app registration")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().settings.as_ref().is_some_and(|s| s.show_guide));
+    assert!(h.query_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Settings")).is_some());
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Copy redirect URI")).is_some());
+
+    // Walk every Settings tab to ensure all controls and glyphs render cleanly.
+    for tab in ["appearance", "notifications", "time", "privacy", "account"] {
+        h.state_mut().host.execute("settings.setTab", &serde_json::json!({"tab": tab})).unwrap();
+        h.run_steps(2);
+        assert_eq!(h.state().host.session.view().settings.as_ref().unwrap().tab.id(), tab);
+    }
+
+    // Close Settings modal cleanly.
+    let heading_rect = h.get_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Settings")).rect();
+    let close_rect = h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close settings")).rect();
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Close settings")).click();
+    h.run_steps(2);
+    assert!(
+        h.state().host.session.view().settings.is_none(),
+        "Close settings did not close modal; heading_rect={heading_rect:?}, close_rect={close_rect:?}, notice={:?}, focus={:?}",
+        h.state().host.session.view().notice,
+        h.state().host.session.view().focus
+    );
+}
+
+#[test]
+fn left_account_rail_appears_only_when_multiple_accounts_exist() {
+    let mut h = harness("busy-org", (1280.0, 800.0));
+
+    // Single account: no left account rail, sidebar shows Hallway heading.
+    assert!(
+        h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Add account")).is_none(),
+        "single-account mode must not show the left account rail"
+    );
+
+    // Add a second account -> left account rail appears to the left of the sidebar.
+    let state = hallway_engine::AccountState {
+        managed: true,
+        mode: hallway_engine::AccountMode::Live,
+        active_profile: "default".into(),
+        profiles: vec![
+            hallway_engine::AccountProfileState {
+                id: "default".into(),
+                label: "Northwind Corp".into(),
+                client_id: None,
+                tenant: None,
+                channel_edits: false,
+                user_name: Some("Sam Rivera".into()),
+                signed_in: true,
+                token_status: Some("Session active".into()),
+            },
+            hallway_engine::AccountProfileState {
+                id: "client-org".into(),
+                label: "Contoso Labs".into(),
+                client_id: Some("11111111-2222-3333-4444-555555555555".into()),
+                tenant: Some("contoso.com".into()),
+                channel_edits: false,
+                user_name: Some("Sam R.".into()),
+                signed_in: true,
+                token_status: Some("Session active".into()),
+            },
+        ],
+        error: None,
+        keep_saved: true,
+        cache_dir: None,
+        needs_reauth: false,
+        actions: Vec::new(),
+    };
+    h.state_mut().host.session.set_account_state(state);
+    h.run_steps(3);
+
+    let acc1 = h.get_by(|n| n.role() == Role::Button && n.label().as_deref().is_some_and(|l| l.starts_with("Account 1: Northwind Corp"))).rect();
+    let acc2_node = h.get_by(|n| n.role() == Role::Button && n.label().as_deref().is_some_and(|l| l.starts_with("Account 2: Contoso Labs")));
+    let acc2 = acc2_node.rect();
+    let sidebar_heading = h.get_by(|n| n.role() == Role::Heading && n.label().as_deref() == Some("Northwind Corp")).rect();
+    assert!(acc1.right() < sidebar_heading.left(), "account rail must sit to the left of the sidebar: rail={acc1:?}, heading={sidebar_heading:?}");
+    assert!(acc2.top() > acc1.bottom(), "account tiles stack vertically: acc1={acc1:?}, acc2={acc2:?}");
+
+    // Clicking Account 2 switches the active profile.
+    acc2_node.click();
+    h.run_steps(3);
+    assert_eq!(h.state().host.session.view().account.active_profile, "client-org");
+
+    // Clicking "+" (Add account) opens Settings -> Account in add-account mode.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Add account")).click();
+    h.run_steps(3);
+    let sv = h.state().host.session.view().settings.expect("Settings modal opened from rail +");
+    assert_eq!(sv.tab, hallway_engine::SettingsTab::Account);
+    assert!(sv.add_request > 0);
+}

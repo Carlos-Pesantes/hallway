@@ -227,7 +227,14 @@ impl crate::State {
     fn focus_is_overlay(&self) -> bool {
         matches!(
             self.ui.focus,
-            Focus::QuickSwitcher | Focus::Browser | Focus::Picker | Focus::Profile | Focus::Pinned | Focus::ChannelDetails | Focus::Document
+            Focus::QuickSwitcher
+                | Focus::Browser
+                | Focus::Picker
+                | Focus::Profile
+                | Focus::Pinned
+                | Focus::ChannelDetails
+                | Focus::Document
+                | Focus::Settings
         )
     }
 }
@@ -3309,6 +3316,306 @@ fn run_call(_: &mut Session, _: &Value) -> Result<Value, CommandError> {
     Err(CommandError("calls are not implemented in this build yet".into()))
 }
 
+// ---- settings, multi-account & authentication ----
+
+fn settings_open_check(s: &Session) -> Result<(), String> {
+    if s.state().ui.settings_modal.is_some() { Ok(()) } else { Err("settings is not open".into()) }
+}
+
+fn run_settings_open(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let add_account = opt_bool(p, "addAccount")?.unwrap_or(false);
+    let tab = if add_account {
+        crate::account::SettingsTab::Account
+    } else {
+        match opt_str(p, "tab")? {
+            Some(id) => crate::account::SettingsTab::from_id(id)
+                .ok_or_else(|| CommandError(format!("unknown settings tab `{id}` (account, appearance, notifications, time, privacy)")))?,
+            None => s.state().ui.settings_modal.as_ref().map_or(crate::account::SettingsTab::Account, |m| m.tab),
+        }
+    };
+    let show_guide = opt_bool(p, "guide")?.unwrap_or(false);
+    let ui = &mut s.state_mut().ui;
+    let return_focus = match &ui.settings_modal {
+        Some(existing) => existing.return_focus,
+        None if ui.account.shows_sign_in_screen() => Focus::SignIn,
+        None if ui.focus == Focus::Settings => Focus::Composer,
+        None => ui.focus,
+    };
+    let add_request = if add_account {
+        ui.next_ref += 1;
+        ui.next_ref
+    } else {
+        0
+    };
+    ui.settings_modal =
+        Some(crate::account::SettingsModal { tab, return_focus, confirm_sign_out: None, confirm_remove: None, show_guide, add_request, cursor: 0 });
+    ui.focus = Focus::Settings;
+    Ok(json!({"tab": tab.id()}))
+}
+
+fn run_settings_close(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    if let Some(modal) = ui.settings_modal.take() {
+        ui.focus = if ui.account.shows_sign_in_screen() { Focus::SignIn } else { modal.return_focus };
+    }
+    Ok(json!({}))
+}
+
+fn run_settings_set_tab(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let tab = if let Some(id) = opt_str(p, "tab")? {
+        crate::account::SettingsTab::from_id(id).ok_or_else(|| CommandError(format!("unknown settings tab `{id}`")))?
+    } else if let Some(delta) = opt_i64(p, "delta")? {
+        let cur = s.state().ui.settings_modal.as_ref().map_or(crate::account::SettingsTab::Account, |m| m.tab);
+        let all = crate::account::SettingsTab::ALL;
+        let idx = all.iter().position(|t| *t == cur).unwrap_or(0);
+        let len = i64::try_from(all.len()).unwrap_or(1);
+        let next = usize::try_from((i64::try_from(idx).unwrap_or(0) + delta).rem_euclid(len)).unwrap_or(0);
+        all[next]
+    } else {
+        return Err(CommandError("pass `tab` or `delta`".into()));
+    };
+    let modal = s.state_mut().ui.settings_modal.as_mut().ok_or_else(|| CommandError("settings is not open".into()))?;
+    modal.tab = tab;
+    modal.cursor = 0;
+    modal.confirm_sign_out = None;
+    modal.confirm_remove = None;
+    Ok(json!({"tab": tab.id()}))
+}
+
+fn run_settings_toggle_guide(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let open = opt_bool(p, "open")?;
+    let modal = s.state_mut().ui.settings_modal.as_mut().ok_or_else(|| CommandError("settings is not open".into()))?;
+    modal.show_guide = open.unwrap_or(!modal.show_guide);
+    Ok(json!({"open": modal.show_guide}))
+}
+
+fn run_settings_move(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let delta = opt_i64(p, "delta")?.unwrap_or(1);
+    let modal = s.state_mut().ui.settings_modal.as_mut().ok_or_else(|| CommandError("settings is not open".into()))?;
+    let next = (i64::try_from(modal.cursor).unwrap_or(0) + delta).max(0);
+    modal.cursor = usize::try_from(next).unwrap_or(0);
+    Ok(json!({"cursor": modal.cursor}))
+}
+
+fn run_account_sign_in(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let method = opt_str(p, "method")?.unwrap_or("browser");
+    let profile_id = opt_str(p, "profile")?.map(str::to_string).unwrap_or_else(|| s.state().ui.account.active_profile.clone());
+    let select_account = opt_bool(p, "selectAccount")?.unwrap_or(false);
+    let channel_edits_override = opt_bool(p, "channelEdits")?;
+    let ui = &mut s.state_mut().ui;
+    let profile =
+        ui.account.profiles.iter_mut().find(|pr| pr.id == profile_id).ok_or_else(|| CommandError(format!("no account profile `{profile_id}`")))?;
+    if let Some(ce) = channel_edits_override {
+        profile.channel_edits = ce;
+    }
+    let channel_edits = profile.channel_edits;
+    ui.account.active_profile = profile_id.clone();
+    ui.account.error = None;
+    ui.account.needs_reauth = false;
+    match method {
+        "browser" => {
+            ui.account.mode = crate::account::AccountMode::SigningInBrowser { profile_id: profile_id.clone(), url: None };
+            ui.account.actions.push(crate::account::AccountAction::SignInBrowser { profile_id: profile_id.clone(), channel_edits, select_account });
+        }
+        "deviceCode" => {
+            ui.account.mode = crate::account::AccountMode::SigningInDeviceCode {
+                profile_id: profile_id.clone(),
+                user_code: None,
+                verification_uri: None,
+                message: None,
+            };
+            ui.account.actions.push(crate::account::AccountAction::SignInDeviceCode { profile_id: profile_id.clone(), channel_edits });
+        }
+        other => return Err(CommandError(format!("unknown sign-in method `{other}` (browser or deviceCode)"))),
+    }
+    if ui.settings_modal.is_none() {
+        ui.focus = Focus::SignIn;
+    }
+    Ok(json!({"profile": profile_id, "method": method}))
+}
+
+fn run_account_cancel_sign_in(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    ui.account.actions.push(crate::account::AccountAction::CancelSignIn);
+    if ui.account.is_signing_in() {
+        ui.account.mode = crate::account::AccountMode::SignedOut;
+        if ui.settings_modal.is_none() {
+            ui.focus = Focus::SignIn;
+        }
+    }
+    ui.account.error = None;
+    Ok(json!({}))
+}
+
+fn run_account_sign_out(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let profile_id = opt_str(p, "profile")?.map(str::to_string).unwrap_or_else(|| s.state().ui.account.active_profile.clone());
+    let confirm = opt_bool(p, "confirm")?.unwrap_or(false);
+    let ui = &mut s.state_mut().ui;
+    if !confirm {
+        if let Some(modal) = &mut ui.settings_modal {
+            modal.confirm_sign_out = Some(profile_id.clone());
+        } else {
+            ui.notice = Some("Sign out from Settings -> Account (or pass confirm: true).".into());
+        }
+        return Ok(json!({"confirmRequired": true, "profile": profile_id}));
+    }
+    if let Some(modal) = &mut ui.settings_modal {
+        modal.confirm_sign_out = None;
+    }
+    ui.account.actions.push(crate::account::AccountAction::SignOut { profile_id: profile_id.clone() });
+    Ok(json!({"profile": profile_id}))
+}
+
+fn has_multiple_accounts(s: &Session) -> Result<(), String> {
+    if s.state().ui.account.profiles.len() > 1 { Ok(()) } else { Err("only one account is configured".into()) }
+}
+
+fn run_account_switch(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let profile_id = if let Some(id) = opt_str(p, "profile")? {
+        if !s.state().ui.account.profiles.iter().any(|pr| pr.id == id) {
+            return Err(CommandError(format!("no account profile `{id}`")));
+        }
+        id.to_string()
+    } else if let Some(index) = opt_i64(p, "index")? {
+        let idx = usize::try_from(index).map_err(|_| CommandError("invalid account index".into()))?;
+        s.state().ui.account.profiles.get(idx).map(|pr| pr.id.clone()).ok_or_else(|| CommandError(format!("no account at position {}", idx + 1)))?
+    } else {
+        return Err(CommandError("pass `profile` or `index`".into()));
+    };
+    let ui = &mut s.state_mut().ui;
+    if ui.account.active_profile == profile_id && !ui.account.shows_sign_in_screen() {
+        return Ok(json!({"profile": profile_id}));
+    }
+    ui.account.active_profile = profile_id.clone();
+    ui.account.error = None;
+    ui.account.actions.push(crate::account::AccountAction::SwitchProfile { profile_id: profile_id.clone() });
+    Ok(json!({"profile": profile_id}))
+}
+
+fn run_account_save_profile(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let profile_id = opt_str(p, "profile")?.map(str::to_string).unwrap_or_else(|| s.state().ui.account.active_profile.clone());
+    let label = opt_str(p, "label")?.map(str::trim).unwrap_or("").to_string();
+    let client_id = crate::account::validate_optional_client_id(opt_str(p, "clientId")?).map_err(CommandError)?;
+    let tenant = opt_str(p, "tenant")?.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let channel_edits = opt_bool(p, "channelEdits")?.unwrap_or(false);
+    let sign_in_after = opt_bool(p, "signIn")?.unwrap_or(false);
+    let ui = &mut s.state_mut().ui;
+    let profile =
+        ui.account.profiles.iter_mut().find(|pr| pr.id == profile_id).ok_or_else(|| CommandError(format!("no account profile `{profile_id}`")))?;
+    let final_label = if label.is_empty() { profile.label.clone() } else { label };
+    profile.label = final_label.clone();
+    profile.client_id = client_id.clone();
+    profile.tenant = tenant.clone();
+    profile.channel_edits = channel_edits;
+    ui.account.error = None;
+    ui.account.actions.push(crate::account::AccountAction::SaveProfile {
+        profile_id: profile_id.clone(),
+        label: final_label,
+        client_id,
+        tenant,
+        channel_edits,
+        sign_in_after,
+    });
+    ui.notice = Some("Account registration settings saved.".into());
+    Ok(json!({"profile": profile_id}))
+}
+
+fn run_account_add(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let label = opt_str(p, "label")?.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Work account").to_string();
+    let client_id = crate::account::validate_optional_client_id(opt_str(p, "clientId")?).map_err(CommandError)?;
+    let tenant = opt_str(p, "tenant")?.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let channel_edits = opt_bool(p, "channelEdits")?.unwrap_or(false);
+    let sign_in_after = opt_bool(p, "signIn")?.unwrap_or(false);
+    let ui = &mut s.state_mut().ui;
+    // Generate a preview id locally for headless/test sessions; the app shell persists canonically.
+    let base: String =
+        label.to_ascii_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').to_string();
+    let base = if base.is_empty() || base == "default" { "account".to_string() } else { base };
+    let mut id = base.clone();
+    let mut n = 2usize;
+    while ui.account.profiles.iter().any(|pr| pr.id == id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    ui.account.profiles.push(crate::account::AccountProfileState {
+        id: id.clone(),
+        label: label.clone(),
+        client_id: client_id.clone(),
+        tenant: tenant.clone(),
+        channel_edits,
+        user_name: None,
+        signed_in: false,
+        token_status: None,
+    });
+    ui.account.active_profile = id.clone();
+    ui.account.error = None;
+    ui.account.actions.push(crate::account::AccountAction::AddProfile { label, client_id, tenant, channel_edits, sign_in_after });
+    Ok(json!({"profile": id}))
+}
+
+fn run_account_remove(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let profile_id = str_param(p, "profile")?.to_string();
+    let confirm = opt_bool(p, "confirm")?.unwrap_or(false);
+    let ui = &mut s.state_mut().ui;
+    if ui.account.profiles.len() <= 1 {
+        return Err(CommandError("you need at least one account profile".into()));
+    }
+    if !ui.account.profiles.iter().any(|pr| pr.id == profile_id) {
+        return Err(CommandError(format!("no account profile `{profile_id}`")));
+    }
+    if !confirm {
+        if let Some(modal) = &mut ui.settings_modal {
+            modal.confirm_remove = Some(profile_id.clone());
+        }
+        return Ok(json!({"confirmRequired": true, "profile": profile_id}));
+    }
+    if let Some(modal) = &mut ui.settings_modal {
+        modal.confirm_remove = None;
+    }
+    ui.account.profiles.retain(|pr| pr.id != profile_id);
+    if ui.account.active_profile == profile_id
+        && let Some(first) = ui.account.profiles.first()
+    {
+        ui.account.active_profile = first.id.clone();
+    }
+    ui.account.actions.push(crate::account::AccountAction::RemoveProfile { profile_id: profile_id.clone() });
+    Ok(json!({"removed": profile_id}))
+}
+
+fn run_account_try_demo(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    ui.account.mode = crate::account::AccountMode::Demo;
+    ui.account.error = None;
+    ui.settings_modal = None;
+    ui.focus = Focus::Composer;
+    ui.account.actions.push(crate::account::AccountAction::TryDemo);
+    Ok(json!({}))
+}
+
+fn run_account_leave_demo(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    ui.account.mode = crate::account::AccountMode::SignedOut;
+    ui.settings_modal = None;
+    ui.focus = Focus::SignIn;
+    ui.account.actions.push(crate::account::AccountAction::LeaveDemo);
+    Ok(json!({}))
+}
+
+fn run_cache_set_keep(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let keep = opt_bool(p, "keep")?.ok_or_else(|| CommandError("pass `keep`: true or false".into()))?;
+    let ui = &mut s.state_mut().ui;
+    ui.account.keep_saved = keep;
+    ui.account.actions.push(crate::account::AccountAction::SetKeepSaved(keep));
+    Ok(json!({"keep": keep}))
+}
+
+fn run_cache_clear(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let ui = &mut s.state_mut().ui;
+    ui.account.actions.push(crate::account::AccountAction::ClearCache);
+    ui.notice = Some("Cleared local offline cache.".into());
+    Ok(json!({}))
+}
+
 macro_rules! cmd {
     ($id:literal, $label:literal, $desc:literal, $effect:ident, $needs:expr, $journal:literal, $params:expr, $run:expr, $enabled:expr) => {
         CommandSpec {
@@ -4770,6 +5077,192 @@ pub static COMMANDS: &[CommandSpec] = &[
         run_call,
         has_conversation
     ),
+    cmd!(
+        "settings.open",
+        "Settings",
+        "Open the Settings screen (tabs: account, appearance, notifications, time, privacy).",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "tab": {"type": "string", "enum": ["account", "appearance", "notifications", "time", "privacy"]},
+                "guide": {"type": "boolean"},
+                "addAccount": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_settings_open,
+        always
+    ),
+    cmd!("settings.close", "Close settings", "Close the Settings screen.", Edits, None, false, none, run_settings_close, settings_open_check),
+    cmd!(
+        "settings.setTab",
+        "Switch settings tab",
+        "Switch the active tab in Settings by name (`tab`) or relative offset (`delta`).",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "tab": {"type": "string", "enum": ["account", "appearance", "notifications", "time", "privacy"]},
+                "delta": {"type": "integer"}
+            }),
+            &[]
+        ),
+        run_settings_set_tab,
+        settings_open_check
+    ),
+    cmd!(
+        "settings.toggleGuide",
+        "Toggle custom app registration guide",
+        "Expand or collapse the Entra app registration instructions in Settings -> Account.",
+        Edits,
+        None,
+        false,
+        || props(json!({"open": {"type": "boolean"}}), &[]),
+        run_settings_toggle_guide,
+        settings_open_check
+    ),
+    cmd!(
+        "settings.move",
+        "Move in settings",
+        "Move the selection cursor in the Settings overlay.",
+        Edits,
+        None,
+        false,
+        delta_param,
+        run_settings_move,
+        settings_open_check
+    ),
+    cmd!(
+        "account.signIn",
+        "Sign in",
+        "Start Microsoft sign-in for an account profile (`method`: browser or deviceCode).",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "method": {"type": "string", "enum": ["browser", "deviceCode"]},
+                "profile": {"type": "string"},
+                "channelEdits": {"type": "boolean"},
+                "selectAccount": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_account_sign_in,
+        always
+    ),
+    cmd!("account.cancelSignIn", "Cancel sign-in", "Cancel an in-progress sign-in.", Edits, None, false, none, run_account_cancel_sign_in, always),
+    cmd!(
+        "account.signOut",
+        "Sign out",
+        "Sign out of an account profile, removing its keychain token and local offline copy.",
+        Edits,
+        None,
+        false,
+        || props(json!({"profile": {"type": "string"}, "confirm": {"type": "boolean"}}), &[]),
+        run_account_sign_out,
+        always
+    ),
+    cmd!(
+        "account.switch",
+        "Switch account",
+        "Switch to another configured account profile by `profile` id or 0-based `index`.",
+        Edits,
+        None,
+        false,
+        || props(json!({"profile": {"type": "string"}, "index": {"type": "integer", "minimum": 0}}), &[]),
+        run_account_switch,
+        has_multiple_accounts
+    ),
+    cmd!(
+        "account.saveProfile",
+        "Save account registration",
+        "Save an account profile's label, custom client id, tenant, and channel-edit scope preference.",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "profile": {"type": "string"},
+                "label": {"type": "string"},
+                "clientId": {"type": "string"},
+                "tenant": {"type": "string"},
+                "channelEdits": {"type": "boolean"},
+                "signIn": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_account_save_profile,
+        always
+    ),
+    cmd!(
+        "account.add",
+        "Add account",
+        "Add another Microsoft account profile (built-in or custom app registration).",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "label": {"type": "string"},
+                "clientId": {"type": "string"},
+                "tenant": {"type": "string"},
+                "channelEdits": {"type": "boolean"},
+                "signIn": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_account_add,
+        always
+    ),
+    cmd!(
+        "account.remove",
+        "Remove account",
+        "Remove an account profile and forget its keychain token.",
+        Edits,
+        None,
+        false,
+        || props(json!({"profile": {"type": "string"}, "confirm": {"type": "boolean"}}), &["profile"]),
+        run_account_remove,
+        always
+    ),
+    cmd!(
+        "account.tryDemo",
+        "Try demo workspace",
+        "Open the built-in synthetic busy-org workspace without signing in.",
+        Edits,
+        None,
+        false,
+        none,
+        run_account_try_demo,
+        always
+    ),
+    cmd!(
+        "account.leaveDemo",
+        "Return to sign-in",
+        "Leave the demo workspace and return to the Sign-In screen.",
+        Edits,
+        None,
+        false,
+        none,
+        run_account_leave_demo,
+        always
+    ),
+    cmd!(
+        "cache.setKeep",
+        "Keep local offline cache",
+        "Toggle whether Hallway keeps an encrypted-permission local copy of your account for instant startup.",
+        Edits,
+        None,
+        false,
+        || props(json!({"keep": {"type": "boolean"}}), &["keep"]),
+        run_cache_set_keep,
+        always
+    ),
+    cmd!("cache.clear", "Clear local cache", "Delete locally cached account copies and pictures.", Edits, None, false, none, run_cache_clear, always),
 ];
 
 #[cfg(test)]

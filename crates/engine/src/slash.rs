@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{CommandError, Session};
 
 /// Every slash command: name, how to use it, what it does.
-pub(crate) const SLASH: [(&str, &str, &str); 17] = [
+pub(crate) const SLASH: [(&str, &str, &str); 19] = [
     ("status", "/status [emoji/text] [for 30m|2h|until 5pm|today|clear]", "Set your status, open the status editor, or clear it"),
     ("away", "/away [for 1h]", "Show as away"),
     ("brb", "/brb [for 30m]", "Show as be right back"),
@@ -22,6 +22,8 @@ pub(crate) const SLASH: [(&str, &str, &str); 17] = [
     ("remind", "/remind me [to] what in 20m|at 15:30|tomorrow", "A reminder in your tasks"),
     ("upload", "/upload path", "Share a file from this computer"),
     ("meet", "/meet [subject]", "Start a meeting now and share its link"),
+    ("settings", "/settings [account|appearance|notifications|time|privacy]", "Open Settings"),
+    ("logout", "/logout", "Open Account settings to sign out"),
     ("shrug", "/shrug [text]", "Send text with ¯\\_(ツ)_/¯"),
     ("me", "/me text", "Send an action, in italics"),
     ("help", "/help", "List these commands"),
@@ -118,6 +120,17 @@ pub(crate) fn run(s: &mut Session, text: &str) -> Result<Outcome, CommandError> 
             }
             s.state_mut().ui.file_requests.push(args.to_string());
             Ok(Outcome::Ran(json!({"path": args})))
+        }
+        "settings" => {
+            if args.is_empty() {
+                exec(s, "settings.open", json!({}))
+            } else {
+                exec(s, "settings.open", json!({"tab": args}))
+            }
+        }
+        "logout" => {
+            let _ = exec(s, "settings.open", json!({"tab": "account"}))?;
+            exec(s, "account.signOut", json!({"confirm": false}))
         }
         "shrug" => Ok(Outcome::Send(format!("{args} ¯\\_(ツ)_/¯").trim_start().to_string())),
         "me" if !args.is_empty() => Ok(Outcome::Send(format!("_{args}_"))),

@@ -102,10 +102,12 @@ pub fn panel(focus: Focus) -> &'static str {
         Focus::Status => "Status",
         Focus::ChannelRename => "ChannelRename",
         Focus::ChannelDetails => "ChannelDetails",
+        Focus::Settings => "Settings",
+        Focus::SignIn => "SignIn",
     }
 }
 
-const PANELS: [Focus; 16] = [
+const PANELS: [Focus; 18] = [
     Focus::Sidebar,
     Focus::Timeline,
     Focus::Composer,
@@ -122,6 +124,8 @@ const PANELS: [Focus; 16] = [
     Focus::Status,
     Focus::ChannelRename,
     Focus::ChannelDetails,
+    Focus::Settings,
+    Focus::SignIn,
 ];
 
 /// Rows PageUp and PageDown move in a long list.
@@ -142,6 +146,16 @@ const CATALOG: &[Entry] = &[
     ("reader.open", Some(r#"{"kind":"unreads"}"#), "Unreads", None, &["Ctrl+Shift+A"]),
     ("reader.open", Some(r#"{"kind":"threads"}"#), "Threads", None, &["Ctrl+Shift+T"]),
     ("status.open", None, "Set status", None, &["Ctrl+Shift+Y"]),
+    ("settings.open", None, "Settings", None, &["Ctrl+,"]),
+    ("account.switch", Some(r#"{"index":0}"#), "Switch to account 1", None, &["Ctrl+1"]),
+    ("account.switch", Some(r#"{"index":1}"#), "Switch to account 2", None, &["Ctrl+2"]),
+    ("account.switch", Some(r#"{"index":2}"#), "Switch to account 3", None, &["Ctrl+3"]),
+    ("account.switch", Some(r#"{"index":3}"#), "Switch to account 4", None, &["Ctrl+4"]),
+    ("account.switch", Some(r#"{"index":4}"#), "Switch to account 5", None, &["Ctrl+5"]),
+    ("account.switch", Some(r#"{"index":5}"#), "Switch to account 6", None, &["Ctrl+6"]),
+    ("account.switch", Some(r#"{"index":6}"#), "Switch to account 7", None, &["Ctrl+7"]),
+    ("account.switch", Some(r#"{"index":7}"#), "Switch to account 8", None, &["Ctrl+8"]),
+    ("account.switch", Some(r#"{"index":8}"#), "Switch to account 9", None, &["Ctrl+9"]),
     ("reader.move", Some(r#"{"delta":1}"#), "Next in the reader", Some("Reader"), &["Down", "J"]),
     ("reader.move", Some(r#"{"delta":-1}"#), "Previous in the reader", Some("Reader"), &["Up", "K"]),
     ("reader.markRead", None, "Mark read", Some("Reader"), &["R"]),
@@ -296,6 +310,8 @@ pub fn input(host: &Host, key: KeyEvent) -> Input {
         Focus::Status => status_keys(&view, key),
         Focus::ChannelRename => channel_rename_keys(&view, key),
         Focus::ChannelDetails => channel_details_keys(key),
+        Focus::Settings => settings_keys(&view, key),
+        Focus::SignIn => sign_in_keys(&view, key),
         Focus::Composer | Focus::Thread => composer_keys(&view, key),
         Focus::Timeline | Focus::Sidebar | Focus::Reader => Input::Nothing,
     }
@@ -318,6 +334,8 @@ fn shortcut(keymap: &Keymap, view: &View, key: KeyEvent) -> Option<CommandRef> {
             | Focus::Status
             | Focus::ChannelRename
             | Focus::ChannelDetails
+            | Focus::Settings
+            | Focus::SignIn
     );
     if overlay && !chord.has_command() {
         return None;
@@ -396,6 +414,111 @@ fn profile_keys(key: KeyEvent) -> Input {
 fn channel_details_keys(key: KeyEvent) -> Input {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q' | 'Q') => one("channel.detailsClose", json!({})),
+        _ => Input::Nothing,
+    }
+}
+
+fn settings_keys(view: &View, key: KeyEvent) -> Input {
+    let Some(settings) = view.settings.as_ref() else { return Input::Nothing };
+    match key.code {
+        KeyCode::Esc => one("settings.close", json!({})),
+        KeyCode::Tab | KeyCode::Right => one("settings.setTab", json!({"delta": 1})),
+        KeyCode::BackTab | KeyCode::Left => one("settings.setTab", json!({"delta": -1})),
+        KeyCode::Down | KeyCode::Char('j') => one("settings.move", json!({"delta": 1})),
+        KeyCode::Up | KeyCode::Char('k') => one("settings.move", json!({"delta": -1})),
+        KeyCode::Char('1') => one("settings.setTab", json!({"tab": "account"})),
+        KeyCode::Char('2') => one("settings.setTab", json!({"tab": "appearance"})),
+        KeyCode::Char('3') => one("settings.setTab", json!({"tab": "notifications"})),
+        KeyCode::Char('4') => one("settings.setTab", json!({"tab": "time"})),
+        KeyCode::Char('5') => one("settings.setTab", json!({"tab": "privacy"})),
+        KeyCode::Char('g' | 'G') if settings.tab == hallway_engine::SettingsTab::Account => one("settings.toggleGuide", json!({})),
+        KeyCode::Enter | KeyCode::Char(' ') => settings_activate(view, settings),
+        _ => Input::Nothing,
+    }
+}
+
+/// Activate the highlighted row in the Settings overlay (terminal keyboard flow).
+fn settings_activate(view: &View, settings: &hallway_engine::SettingsView) -> Input {
+    use hallway_engine::SettingsTab;
+    match settings.tab {
+        SettingsTab::Account => {
+            if let Some(pid) = &settings.confirm_sign_out {
+                return one("account.signOut", json!({"profile": pid, "confirm": true}));
+            }
+            if let Some(pid) = &settings.confirm_remove {
+                return one("account.remove", json!({"profile": pid, "confirm": true}));
+            }
+            match settings.cursor {
+                0 => one("account.signIn", json!({"method": "browser"})),
+                1 => one("account.signIn", json!({"method": "deviceCode"})),
+                2 => one("account.signOut", json!({"confirm": false})),
+                3 => one("settings.toggleGuide", json!({})),
+                _ => {
+                    let idx = settings.cursor.saturating_sub(4);
+                    view.account.profiles.get(idx).map_or(Input::Nothing, |p| one("account.switch", json!({"profile": p.id})))
+                }
+            }
+        }
+        SettingsTab::Appearance => match settings.cursor {
+            0 => one("channels.slugNames", json!({"on": !settings.slug_names})),
+            1 => one("composer.emoticons", json!({"on": !settings.emoticons})),
+            2 => one("emoji.skinTone", json!({"tone": (settings.skin_tone + 1) % 6})),
+            3 => one("appearance.set", json!({"theme": "auto"})),
+            n => {
+                let idx = n.saturating_sub(4);
+                view.appearance.themes.get(idx).map_or(Input::Nothing, |t| one("appearance.set", json!({"theme": t.id})))
+            }
+        },
+        SettingsTab::Notifications => {
+            let p = &view.notifications.prefs;
+            match settings.cursor {
+                0 => one("notifications.set", json!({"enabled": !p.enabled})),
+                1 => one("notifications.set", json!({"direct": !p.direct})),
+                2 => one("notifications.set", json!({"mentions": !p.mentions})),
+                3 => one("notifications.set", json!({"preview": !p.preview})),
+                4 => one("notifications.set", json!({"sound": !p.sound})),
+                _ => Input::Nothing,
+            }
+        }
+        SettingsTab::Time => match settings.cursor {
+            0 => {
+                let next = match view.time.chosen.hours {
+                    None => "12h",
+                    Some(hallway_engine::time::Hours::H12) => "24h",
+                    Some(hallway_engine::time::Hours::H24) => "auto",
+                };
+                one("time.set", json!({"hours": next}))
+            }
+            1 => {
+                let next = match view.time.chosen.dates {
+                    None => "month-day",
+                    Some(hallway_engine::time::Dates::MonthDay) => "day-month",
+                    Some(hallway_engine::time::Dates::DayMonth) => "auto",
+                };
+                one("time.set", json!({"dates": next}))
+            }
+            2 => one("time.set", json!({"zone": "auto"})),
+            _ => Input::Nothing,
+        },
+        SettingsTab::Privacy => match settings.cursor {
+            0 => one("previews.external", json!({"on": !settings.external_previews})),
+            1 => one("cache.setKeep", json!({"keep": !view.account.keep_saved})),
+            2 => one("cache.clear", json!({})),
+            _ => Input::Nothing,
+        },
+    }
+}
+
+fn sign_in_keys(view: &View, key: KeyEvent) -> Input {
+    let signing_in =
+        matches!(view.account.mode, hallway_engine::AccountMode::SigningInBrowser { .. } | hallway_engine::AccountMode::SigningInDeviceCode { .. });
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('c' | 'C') if signing_in => one("account.cancelSignIn", json!({})),
+        KeyCode::Char('b' | 'B') | KeyCode::Enter if !signing_in => one("account.signIn", json!({"method": "browser"})),
+        KeyCode::Char('d' | 'D') if !signing_in => one("account.signIn", json!({"method": "deviceCode"})),
+        KeyCode::Char('s' | 'S') => one("settings.open", json!({"tab": "account", "guide": true})),
+        KeyCode::Char('t' | 'T') if !signing_in => one("account.tryDemo", json!({})),
+        KeyCode::Char('q' | 'Q') => Input::Quit,
         _ => Input::Nothing,
     }
 }

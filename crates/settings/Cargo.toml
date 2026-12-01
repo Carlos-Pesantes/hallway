@@ -11,9 +11,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hallway-auth = { workspace = true }
 hallway-automation = { workspace = true }
 hallway-engine = { workspace = true }
+hallway-fixtures = { workspace = true }
 hallway-model = { workspace = true }
+hallway-net = { workspace = true }
+hallway-provider = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
 iana-time-zone = { workspace = true }
 craft-settings = { workspace = true }

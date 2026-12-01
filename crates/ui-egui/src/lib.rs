@@ -16,6 +16,7 @@ pub mod fonts;
 mod keys;
 mod markdown;
 mod markup;
+mod settings;
 mod theme;
 
 use base64::Engine;
@@ -87,6 +88,12 @@ impl ChatApp {
         }
     }
 
+    /// Clear cached GPU textures and window badge when switching or signing out of an account.
+    pub fn reset_account_cache(&mut self) {
+        self.textures.clear();
+        self.badge = None;
+    }
+
     /// Install a native file picker for the composer's Attach button (used by the desktop binary).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_file_picker(&mut self, picker: impl FnMut() -> Vec<std::path::PathBuf> + 'static) {
@@ -130,8 +137,18 @@ impl ChatApp {
             self.window = Some(window);
             let _ = self.host.execute("app.window", &json!({"focused": window.0, "visible": window.1}));
         }
+        let egui_typing = matches!(self.host.session.focus(), Focus::Settings | Focus::SignIn) && ctx.egui_wants_keyboard_input();
         let events = ctx.input(|i| i.events.clone());
         for e in events {
+            if egui_typing {
+                // Let native egui TextEdit widgets inside Settings handle typing, paste, and selection.
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = e
+                    && self.host.session.focus() == Focus::Settings
+                {
+                    let _ = self.host.execute("settings.close", &json!({}));
+                }
+                continue;
+            }
             match e {
                 egui::Event::Key { key, pressed: true, modifiers, .. } => {
                     // Ctrl+C / Cmd+C with a composer selection copies instead of quitting.
@@ -341,8 +358,10 @@ impl ChatApp {
                 self.host.execute("browse.setQuery", &json!({"query": query + text}))
             }
             Focus::Composer | Focus::Thread => self.host.execute("composer.paste", &json!({"text": text})),
-            // Nothing to paste into over a picture, document viewer, profile card, pinned list, or channel details.
-            Focus::Viewer | Focus::Document | Focus::Profile | Focus::Pinned | Focus::ChannelDetails => Ok(Value::Null),
+            // Nothing to paste into here (Settings TextEdit widgets receive Paste directly from egui).
+            Focus::Viewer | Focus::Document | Focus::Profile | Focus::Pinned | Focus::ChannelDetails | Focus::Settings | Focus::SignIn => {
+                Ok(Value::Null)
+            }
             Focus::Picker => {
                 let query = self.host.session.view().picker.map(|p| p.query).unwrap_or_default();
                 self.host.execute("picker.setQuery", &json!({"query": query + text}))
