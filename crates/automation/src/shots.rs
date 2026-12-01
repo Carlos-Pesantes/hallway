@@ -53,6 +53,25 @@ pub fn shots_for(scenario: &Scenario) -> Vec<Shot> {
             size: (120, 32),
         },
         Shot { name: "status-editor", steps: vec![step("status.open", json!({})), step("status.usePreset", json!({"index": 0}))], size: (120, 32) },
+        Shot {
+            name: "rich-composer",
+            steps: vec![
+                step(
+                    "chat.send",
+                    json!({
+                        "text": "## Release checklist\n\n| Area | Owner | Status |\n| --- | --- | --- |\n| Graph sync | Sam Rivera | Ready |\n| Rich composer | Ada Ashgrove | Shipped |\n| Markdown viewer | Luca Northcote | Ready |"
+                    }),
+                ),
+                step("focus.set", json!({"pane": "composer"})),
+                step(
+                    "composer.setText",
+                    json!({
+                        "text": "Ready for **v0.9** — verified `cargo xtask ci` and updated the [release notes](https://example.com/notes):\n> Teammates on official Teams see ordinary formatted HTML.\n- Clean hidden markers with _live preview_\n- Drag-and-drop or paste images straight into the draft"
+                    }),
+                ),
+            ],
+            size: (120, 32),
+        },
     ];
     if let Some(reply) = scenario.messages.iter().find(|m| m.reply_to.is_some()) {
         shots.push(Shot {

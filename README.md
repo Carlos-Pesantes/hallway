@@ -25,18 +25,28 @@ Workplace chat shouldn't feel like fighting a browser tab. **Hallway** brings ca
 ### Calm, focus-first sidebar & 3-pane threads
 Everything you actually need stays within reach, and noise stays out of the way:
 - **Unreads** (`Ctrl+Shift+A`) and **Threads** (`Ctrl+Shift+T`) gather messages asking for attention — mentions first — so you can catch up without clicking through twenty channels.
-- **Starred** chats, custom **Sections**, normalized `#channel-slug` names, and a collapsed, quiet **Meetings** group that only interrupts when someone mentions you.
-- **Side-by-side Threads** keep channel replies organized in their own pane without losing your place in the main timeline.
+- **Starred** chats, custom **Sections**, disambiguated `#channel` and `#team:channel` names, compact status badges beside teammates' names, and a collapsed, quiet **Meetings** group that only interrupts when someone mentions you.
+- **Side-by-side Threads & Channel Details** keep replies, channel descriptions, members, and shared files in their own right-hand pane without losing your place in the main timeline.
 
 <p align="center">
   <img src="docs/assets/screenshots/threads-dark.png" alt="Hallway three-pane view with sidebar, channel timeline, and open thread pane" width="900">
 </p>
 
+### Rich live-preview composer & Markdown
+Write naturally in Markdown with clean, live formatting that delivers natively to Microsoft Teams:
+- **Live-styled editing with clean hidden markers** — `**bold**`, `_italic_`, `~~strike~~`, `` `code` ``, quotes, lists, and `[links](url)` style as you type, with a formatting toolbar that expands on focus and adapts cleanly to narrow thread panes.
+- **Clipboard & drag-and-drop media** — paste text or screenshots straight from the clipboard, or drag and drop images and files into a staged thumbnail tray; inline images upload via Graph `hostedContents` alongside your formatted caption.
+- **Formatted Markdown everywhere** — pasted Markdown documents (headings, lists, code blocks, horizontal rules, and pipe tables) convert cleanly to Teams-compatible HTML, and `.md` file attachments render as compact inline previews with a full-width document viewer.
+
+<p align="center">
+  <img src="docs/assets/screenshots/rich-composer-dark.png" alt="Hallway live-preview rich composer with formatting toolbar and rendered Markdown table in the timeline" width="900">
+</p>
+
 ### Keyboard-first speed everywhere
 Every navigation step, message action, and search is built to stay on the keyboard (and works with the mouse whenever you prefer):
-- **Instant Quick Switcher (`Ctrl+K`)** — jump across people, channels, and meetings in a couple of keystrokes, or start a new DM directly from your organisation's directory.
+- **Instant Quick Switcher (`Ctrl+K`)** — jump across people, channels, and meetings in a couple of keystrokes, or pick multiple people to start a group chat directly from your organisation's directory.
 - **Structured Search (`Ctrl+F`)** — filter with `from:@name`, `in:#channel`, `before:` / `after:` / `on:`, `has:file|link|image|reaction`, and `"exact phrases"`.
-- **Slash Commands & Rich Markdown** — `/status`, `/brb`, `/away`, `/busy`, `/dnd`, `/remind`, `/meet`, `/upload`, `/search`, `:shortcode:` emoji autocomplete with skin-tone preferences, `@mention` and `#channel` autocomplete, and customizable shortcuts.
+- **Slash Commands & Autocomplete** — `/status`, `/brb`, `/away`, `/busy`, `/dnd`, `/remind`, `/meet`, `/upload`, `/search`, `:shortcode:` emoji autocomplete with skin-tone preferences, `@mention` and `#channel` autocomplete, and customizable shortcuts.
 
 <p align="center">
   <img src="docs/assets/screenshots/quick-switcher-dark.png" alt="Hallway Ctrl+K quick switcher filtering people, channels, and meetings" width="900">
