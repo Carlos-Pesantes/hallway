@@ -148,16 +148,68 @@ impl Card {
                         self.line(Some(format!("{t}: {v}")));
                     }
                 }
-                "Image" => self.line(text_of(item, "altText").map(|a| format!("[{a}]"))),
+                "Image" => self.image(item),
+                "ImageSet" => {
+                    for img in item.get("images").and_then(Value::as_array).into_iter().flatten() {
+                        self.image(img);
+                    }
+                }
                 "Container" => self.elements(item.get("items"), depth + 1),
                 "ColumnSet" => {
-                    for c in item.get("columns").and_then(Value::as_array).into_iter().flatten() {
-                        self.elements(c.get("items"), depth + 1);
+                    // Columns sit side by side: keep their text on one line, as the card shows it.
+                    let cells: Vec<_> = item.get("columns").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("items")).collect();
+                    let row = self.cells(cells, depth).join(" | ");
+                    self.line(Some(row));
+                }
+                "Table" => {
+                    // Written as a Markdown pipe table, which the message view draws as a grid.
+                    let rows: Vec<Vec<String>> = item
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .map(|row| {
+                            let cells: Vec<_> = row.get("cells").and_then(Value::as_array).into_iter().flatten().map(|c| c.get("items")).collect();
+                            self.cells(cells, depth).into_iter().map(|c| c.replace('|', "/")).collect()
+                        })
+                        .collect();
+                    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+                    if width > 0 {
+                        for (i, row) in rows.iter().enumerate() {
+                            let cells: Vec<&str> = (0..width).map(|c| row.get(c).map_or("", String::as_str)).collect();
+                            self.line(Some(format!("| {} |", cells.join(" | "))));
+                            if i == 0 {
+                                self.line(Some(format!("|{}", " --- |".repeat(width))));
+                            }
+                        }
                     }
                 }
                 "ActionSet" => self.actions(item.get("actions"), depth + 1),
                 _ => {}
             }
+        }
+    }
+
+    /// The text of each cell or column; links they carry are kept.
+    fn cells(&mut self, cells: Vec<Option<&Value>>, depth: usize) -> Vec<String> {
+        let mut parts = Vec::new();
+        for items in cells {
+            let mut sub = Card::default();
+            sub.elements(items, depth + 1);
+            let text: Vec<String> = sub.title.into_iter().chain(sub.lines).collect();
+            self.links.extend(sub.links);
+            parts.push(text.join(" "));
+        }
+        parts
+    }
+
+    /// A picture the app can't fetch for itself (it only loads Graph-hosted ones) is offered as a
+    /// link that opens in the browser; without a link, its alt text stands in.
+    fn image(&mut self, item: &Value) {
+        let alt = text_of(item, "altText");
+        match item.get("url").and_then(Value::as_str).and_then(https) {
+            Some(url) => self.links.push(CardAction { title: alt.map_or_else(|| "View image".to_string(), |a| format!("Image: {a}")), url }),
+            None => self.line(alt.map(|a| format!("[{a}]"))),
         }
     }
 
@@ -250,6 +302,26 @@ mod tests {
         assert_eq!(title.as_deref(), Some("Build failed"));
         assert!(text.contains("Pipeline *main* broke") && text.contains("Stage: test") && text.contains("left"));
         assert_eq!(actions.len(), 1, "only https links, no bot buttons");
+    }
+
+    #[test]
+    fn tables_and_columns_keep_their_cells_on_one_line_and_external_images_become_links() {
+        let cell = |t: &str| json!({"type": "TableCell", "items": [{"type": "TextBlock", "text": t}]});
+        let c = json!({"type": "AdaptiveCard", "body": [
+            {"type": "Table", "rows": [
+                {"type": "TableRow", "cells": [cell("Service"), cell("Status")]},
+                {"type": "TableRow", "cells": [cell("api"), cell("down")]}
+            ]},
+            {"type": "ColumnSet", "columns": [
+                {"items": [{"type": "TextBlock", "text": "Env"}]},
+                {"items": [{"type": "TextBlock", "text": "prod"}]}
+            ]},
+            {"type": "Image", "url": "https://grafana.example/chart.png", "altText": "CPU"}
+        ]});
+        let Some(Attachment::Card { text, actions, .. }) = attachment(&card("application/vnd.microsoft.card.adaptive", &c)) else { panic!() };
+        assert!(text.contains("| Service | Status |") && text.contains("| --- | --- |") && text.contains("| api | down |") && text.contains("Env | prod"), "{text}");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].url, "https://grafana.example/chart.png");
     }
 
     #[test]

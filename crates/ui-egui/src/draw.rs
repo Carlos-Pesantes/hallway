@@ -101,8 +101,14 @@ fn attachment(
             if let Some(t) = title {
                 ui.label(RichText::new(t).strong().size(BODY).color(theme.text));
             }
-            if !text.is_empty() {
-                linked_text(ui, text, SMALL, &[], theme, actions);
+            for (is_table, chunk) in split_body_tables(text) {
+                if is_table {
+                    ui.add_space(4.0);
+                    crate::markdown::render(ui, &chunk, false, theme, actions);
+                    ui.add_space(4.0);
+                } else if !chunk.trim().is_empty() {
+                    linked_text(ui, &chunk, SMALL, &[], theme, actions);
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 for l in links {
