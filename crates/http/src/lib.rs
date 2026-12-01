@@ -55,6 +55,10 @@ impl Request {
         Self { method: Method::Get, url: url.into(), headers: Vec::new(), body: None }
     }
 
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self { method: Method::Delete, url: url.into(), headers: Vec::new(), body: None }
+    }
+
     /// A POST with a JSON body.
     pub fn post_json(url: impl Into<String>, body: &serde_json::Value) -> Self {
         Self {

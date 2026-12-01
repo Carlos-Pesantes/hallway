@@ -917,6 +917,7 @@ fn sign_in_screen_and_tabbed_settings_modal_render_accessibly_without_missing_gl
         cache_dir: Some("/tmp/hallway-cache".into()),
         needs_reauth: false,
         actions: Vec::new(),
+        ..Default::default()
     };
     h.state_mut().host.session.set_account_state(state.clone());
     h.run_steps(3);
@@ -949,6 +950,11 @@ fn sign_in_screen_and_tabbed_settings_modal_render_accessibly_without_missing_gl
         h.state_mut().host.execute("settings.setTab", &serde_json::json!({"tab": tab})).unwrap();
         h.run_steps(2);
         assert_eq!(h.state().host.session.view().settings.as_ref().unwrap().tab.id(), tab);
+        if tab == "notifications" {
+            assert!(h.query_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Relay URL")).is_some());
+            assert!(h.query_by(|n| n.role() == Role::TextInput && n.label().as_deref() == Some("Relay bearer token")).is_some());
+            assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Save relay")).is_some());
+        }
     }
 
     // Close Settings modal cleanly.
@@ -1006,6 +1012,7 @@ fn left_account_rail_appears_only_when_multiple_accounts_exist() {
         cache_dir: None,
         needs_reauth: false,
         actions: Vec::new(),
+        ..Default::default()
     };
     h.state_mut().host.session.set_account_state(state);
     h.run_steps(3);

@@ -151,18 +151,50 @@ pub enum AccountMode {
 /// Side-effecting account/cache actions emitted by engine commands for the app shell to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountAction {
-    SignInBrowser { profile_id: String, channel_edits: bool, select_account: bool },
-    SignInDeviceCode { profile_id: String, channel_edits: bool },
+    SignInBrowser {
+        profile_id: String,
+        channel_edits: bool,
+        select_account: bool,
+    },
+    SignInDeviceCode {
+        profile_id: String,
+        channel_edits: bool,
+    },
     CancelSignIn,
-    SignOut { profile_id: String },
-    SwitchProfile { profile_id: String },
-    SaveProfile { profile_id: String, label: String, client_id: Option<String>, tenant: Option<String>, channel_edits: bool, sign_in_after: bool },
-    AddProfile { label: String, client_id: Option<String>, tenant: Option<String>, channel_edits: bool, sign_in_after: bool },
-    RemoveProfile { profile_id: String },
+    SignOut {
+        profile_id: String,
+    },
+    SwitchProfile {
+        profile_id: String,
+    },
+    SaveProfile {
+        profile_id: String,
+        label: String,
+        client_id: Option<String>,
+        tenant: Option<String>,
+        channel_edits: bool,
+        sign_in_after: bool,
+    },
+    AddProfile {
+        label: String,
+        client_id: Option<String>,
+        tenant: Option<String>,
+        channel_edits: bool,
+        sign_in_after: bool,
+    },
+    RemoveProfile {
+        profile_id: String,
+    },
     TryDemo,
     LeaveDemo,
     SetKeepSaved(bool),
     ClearCache,
+    /// Configure or disable the self-hosted Graph webhook relay.
+    /// `token`: `None` keeps any existing keychain token, `Some(None)` clears it, `Some(Some(t))` saves `t`.
+    SetRelay {
+        url: Option<String>,
+        token: Option<Option<String>>,
+    },
 }
 
 /// Account & local-cache state owned by [`crate::ui::Ui`].
@@ -179,6 +211,12 @@ pub struct AccountState {
     pub keep_saved: bool,
     /// Display path of the local offline cache folder, if any.
     pub cache_dir: Option<String>,
+    /// Configured self-hosted Graph webhook relay base URL, if any.
+    pub relay_url: Option<String>,
+    /// Whether a relay bearer token is currently saved (never exposes the secret itself).
+    pub relay_has_token: bool,
+    /// Human-readable live relay status summary.
+    pub relay_status: Option<String>,
     /// Whether the session's token refresh expired mid-use (offers one-click "Sign in again").
     pub needs_reauth: bool,
     /// Pending actions for the app shell (`Session::take_account_actions`).
@@ -195,6 +233,9 @@ impl Default for AccountState {
             error: None,
             keep_saved: true,
             cache_dir: None,
+            relay_url: None,
+            relay_has_token: false,
+            relay_status: None,
             needs_reauth: false,
             actions: Vec::new(),
         }
@@ -246,6 +287,11 @@ pub struct AccountView {
     pub keep_saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub relay_has_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_status: Option<String>,
 }
 
 /// View projection of the open Settings modal (`settings.open`).
@@ -289,4 +335,36 @@ pub fn validate_optional_client_id(raw: Option<&str>) -> Result<Option<String>, 
     } else {
         Err("Client ID must be a valid Microsoft Entra UUID (e.g. 00000000-0000-0000-0000-000000000000).".into())
     }
+}
+
+/// Validate an optional relay URL; empty disables the relay, non-empty requires `https://`
+/// (or loopback `http://localhost` / `http://127.0.0.1` / `http://[::1]` for local dev).
+///
+/// # Errors
+/// When non-empty and not an allowed URL.
+pub fn validate_optional_relay_url(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return Err("Relay URL must include a valid host.".into());
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let loopback = authority == "localhost"
+            || authority.starts_with("localhost:")
+            || authority == "127.0.0.1"
+            || authority.starts_with("127.0.0.1:")
+            || authority == "[::1]"
+            || authority.starts_with("[::1]:");
+        if loopback {
+            return Ok(Some(trimmed.to_string()));
+        }
+        return Err("Relay URL must use https:// (http:// is only allowed for localhost/127.0.0.1).".into());
+    }
+    Err("Relay URL must start with https://.".into())
 }

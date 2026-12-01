@@ -1,0 +1,29 @@
+[Unit]
+Description=Hallway Microsoft Graph Webhook Relay
+Documentation=https://github.com/CoreyKaylor/hallway/blob/main/docs/relay.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/hallway-relay
+EnvironmentFile=/etc/hallway-relay.env
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+
+# Hardened sandboxing
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -374,6 +374,8 @@ mod tests {
         let msg = wire::ChatMessage {
             id: "m1".into(),
             reply_to_id: None,
+            chat_id: None,
+            channel_identity: None,
             message_type: Some("message".into()),
             created_date_time: None,
             last_edited_date_time: None,

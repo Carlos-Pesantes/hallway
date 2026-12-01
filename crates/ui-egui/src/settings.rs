@@ -26,6 +26,9 @@ struct SettingsFormState {
     channel_edits: bool,
     tz_draft: String,
     tz_initialized: bool,
+    relay_url: String,
+    relay_token: String,
+    relay_initialized: bool,
     validation_error: Option<String>,
 }
 
@@ -585,7 +588,7 @@ pub(crate) fn settings_modal(ui: &mut Ui, view: &View, settings: &SettingsView, 
                                     match settings.tab {
                                         SettingsTab::Account => draw_account_tab(ui, view, settings, &mut form, theme, actions),
                                         SettingsTab::Appearance => draw_appearance_tab(ui, view, settings, theme, actions),
-                                        SettingsTab::Notifications => draw_notifications_tab(ui, view, theme, actions),
+                                        SettingsTab::Notifications => draw_notifications_tab(ui, view, &mut form, theme, actions),
                                         SettingsTab::Time => draw_time_tab(ui, view, &mut form, theme, actions),
                                         SettingsTab::Privacy => draw_privacy_tab(ui, view, settings, theme, actions),
                                     }
@@ -1010,7 +1013,7 @@ fn draw_appearance_tab(ui: &mut Ui, view: &View, settings: &SettingsView, theme:
     });
 }
 
-fn draw_notifications_tab(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
+fn draw_notifications_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {
     let p = &view.notifications.prefs;
     ui.label(RichText::new("Notifications").strong().size(15.0).color(theme.text));
     ui.add_space(6.0);
@@ -1041,6 +1044,89 @@ fn draw_notifications_tab(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut
         let mut sound = p.sound;
         if ui.checkbox(&mut sound, "Play notification sound").changed() {
             act(actions, "notifications.set", json!({"sound": sound}));
+        }
+    });
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(10.0);
+
+    draw_relay_section(ui, view, form, theme, actions);
+}
+
+fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {
+    if !form.relay_initialized {
+        form.relay_url = view.account.relay_url.clone().unwrap_or_default();
+        form.relay_token.clear();
+        form.relay_initialized = true;
+    }
+    ui.label(RichText::new("Live updates (webhook relay)").strong().size(15.0).color(theme.text));
+    ui.add_space(4.0);
+    if let Some(status) = &view.account.relay_status {
+        ui.label(RichText::new(format!("Status: {status}")).size(SMALL).color(theme.muted));
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Optional self-hosted hallway-relay for sub-second push delivery. Microsoft Graph encrypts payloads end-to-end to this client; the relay never sees your Microsoft token or message text.",
+            )
+            .size(SMALL)
+            .color(theme.muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(6.0);
+
+    ui.label(RichText::new("Relay URL").size(SMALL).color(theme.muted));
+    let url_edit = ui.add(
+        egui::TextEdit::singleline(&mut form.relay_url)
+            .desired_width(ui.available_width().min(380.0))
+            .hint_text("https://relay.example.com (blank = periodic checks)"),
+    );
+    url_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Relay URL"));
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("Relay bearer token (optional, saved in OS keychain)").size(SMALL).color(theme.muted));
+    let token_hint = if view.account.relay_has_token {
+        "Saved in OS keychain (leave blank to keep)"
+    } else {
+        "Leave blank if relay allows private network access"
+    };
+    let token_edit =
+        ui.add(egui::TextEdit::singleline(&mut form.relay_token).password(true).desired_width(ui.available_width().min(380.0)).hint_text(token_hint));
+    token_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Relay bearer token"));
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let save = ui
+            .add(egui::Button::new(RichText::new("Save relay").color(theme.on_accent)).fill(theme.accent).corner_radius(6))
+            .on_hover_text("Apply relay URL and token");
+        save.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Save relay"));
+        if save.clicked() {
+            let mut params = serde_json::Map::new();
+            params.insert("url".into(), json!(form.relay_url.trim()));
+            if !form.relay_token.trim().is_empty() {
+                params.insert("token".into(), json!(form.relay_token.trim()));
+            }
+            form.relay_token.clear();
+            act(actions, "relay.set", serde_json::Value::Object(params));
+        }
+        if view.account.relay_url.is_some() {
+            let disable = ui.button("Disable relay");
+            disable.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Disable relay"));
+            if disable.clicked() {
+                form.relay_url.clear();
+                form.relay_token.clear();
+                act(actions, "relay.set", json!({"url": ""}));
+            }
+        }
+        if view.account.relay_has_token {
+            let clear = ui.button("Clear token");
+            clear.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Clear token"));
+            if clear.clicked() {
+                form.relay_token.clear();
+                act(actions, "relay.set", json!({"url": form.relay_url.trim(), "clearToken": true}));
+            }
         }
     });
 }

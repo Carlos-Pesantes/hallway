@@ -3092,6 +3092,9 @@ fn account_view(state: &State) -> crate::account::AccountView {
         needs_reauth,
         keep_saved: a.keep_saved,
         cache_dir: a.cache_dir.clone(),
+        relay_url: a.relay_url.clone(),
+        relay_has_token: a.relay_has_token,
+        relay_status: a.relay_status.clone(),
     }
 }
 

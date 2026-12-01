@@ -81,8 +81,9 @@ fn config() -> Result<hallway_auth::Config, String> {
 pub async fn start() -> Result<(), String> {
     let host = if hallway_web::returning_from_sign_in() {
         let config = config()?;
+        let relay_url = query_param("relay").or_else(|| option_env!("HALLWAY_RELAY_URL").map(str::to_string));
         let tokens = hallway_web::finish_sign_in(&config).await?;
-        let provider = hallway_web::graph_provider(config, tokens);
+        let provider = hallway_web::graph_provider_with_relay(config, tokens, relay_url, None);
         let mut host = Host::new(Session::new(WebClock), Box::new(provider), "graph");
         host.settle();
         host

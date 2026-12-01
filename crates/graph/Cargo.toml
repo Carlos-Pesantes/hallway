@@ -15,15 +15,18 @@ hallway-model = { workspace = true }
 hallway-provider = { workspace = true }
 hallway-http = { workspace = true }
 hallway-auth = { workspace = true }
+hallway-relay-protocol = { workspace = true }
 craft-html = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+subtle = { workspace = true }
 # Pictures come back base64-encoded inside a `$batch` answer.
 base64 = { workspace = true }
 
 [dev-dependencies]
 hallway-engine = { workspace = true }
+hallway-relay-protocol = { path = "../relay-protocol", features = ["test-encrypt"] }
 craft-png = { workspace = true }
 
 [[test]]

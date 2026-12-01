@@ -14,8 +14,11 @@ use crate::{body, map, wire};
 
 mod changes;
 mod live;
+mod relay;
 use changes::Reads;
 use live::Live;
+use relay::{RELAY_PRESENCE_SAFETY_SECONDS, RelayState, SubTarget};
+pub use relay::{RelayFeed, RelayInput, RelayStatus};
 
 /// Graph v1.0.
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
@@ -271,6 +274,17 @@ enum Job {
     /// Fetch metadata (type, topic, members, read state) for a chat opened from search or cache
     /// that wasn't in the initial `/me/chats` listing.
     Chat,
+    /// Create a Microsoft Graph change-notification subscription pointing at the relay.
+    Subscribe {
+        target: SubTarget,
+        client_state: String,
+    },
+    /// Extend an active Microsoft Graph subscription before expiry.
+    RenewSubscription {
+        id: String,
+    },
+    /// Best-effort deletion of a Graph subscription on replacement or graceful exit.
+    DeleteSubscription,
 }
 
 /// A file on its way into a conversation.
@@ -414,6 +428,8 @@ pub struct GraphProvider {
     members: HashMap<ConversationId, Vec<String>>,
     /// What is kept current without live updates, and when it was last checked.
     live: Live,
+    /// Live Graph webhook subscriptions delivered through the self-hosted relay.
+    relay: RelayState,
     /// Reads waiting to be reported to Microsoft.
     reads: Reads,
     /// Profile photos asked for and not sent yet: they go together, up to [`PHOTO_BATCH`] a call.
@@ -509,6 +525,7 @@ impl GraphProvider {
             cache: HashMap::new(),
             members: HashMap::new(),
             live: Live::default(),
+            relay: RelayState::default(),
             reads: Reads::default(),
             photos: Vec::new(),
             channel_details: HashMap::new(),
@@ -804,6 +821,9 @@ impl GraphProvider {
             }
             Job::Check { .. } | Job::CheckChats { .. } => self.check_failed(error),
             Job::Chat => {}
+            Job::Subscribe { target, .. } => self.on_subscription_failed(target),
+            Job::RenewSubscription { id } => self.on_subscription_renew_failed(&id),
+            Job::DeleteSubscription => {}
             Job::Edit { message, .. } => {
                 self.out.push(ProviderEvent::Failed { request: "editMessage".into(), client_ref: Some(message.to_string()), error })
             }
@@ -999,6 +1019,11 @@ impl GraphProvider {
                     self.out.push(ProviderEvent::Conversations { conversations: vec![c], last: false, missing: false });
                 }
             }),
+            Job::Subscribe { target, client_state } => {
+                parse::<wire::Subscription>(text).map(|sub| self.on_subscription_created(target, client_state, sub))
+            }
+            Job::RenewSubscription { id } => parse::<wire::Subscription>(text).map(|sub| self.on_subscription_renewed(&id, sub)),
+            Job::DeleteSubscription => Ok(()),
         };
         if let Err(e) = result {
             let error = format!("unexpected answer from Microsoft Graph: {e}");
@@ -1373,7 +1398,8 @@ impl GraphProvider {
     /// then the provider asks every minute.
     fn check_presence(&mut self) {
         let now = self.clock.now();
-        let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(PRESENCE_EVERY_SECONDS));
+        let every = if self.relay.covers_presence() { RELAY_PRESENCE_SAFETY_SECONDS } else { PRESENCE_EVERY_SECONDS };
+        let due = self.presence_at.is_none_or(|at| now - at >= Duration::seconds(every));
         let asking = self.inflight.values().any(|c| matches!(c.job, Job::Presence));
         if self.watched.is_empty() || !due || asking || self.tokens.is_none() || self.build.is_some() {
             return;
@@ -2273,7 +2299,11 @@ impl Provider for GraphProvider {
     }
 
     fn info(&self) -> ProviderInfo {
-        ProviderInfo { id: "graph".into(), name: "Microsoft Graph".into(), protocol_version: PROTOCOL_VERSION, capabilities: capabilities() }
+        let mut caps = capabilities();
+        if self.relay.configured() || self.relay.is_live() {
+            caps.0.insert(Capability::Realtime);
+        }
+        ProviderInfo { id: "graph".into(), name: "Microsoft Graph".into(), protocol_version: PROTOCOL_VERSION, capabilities: caps }
     }
 
     fn handle(&mut self, request: &ProviderRequest) -> Vec<ProviderEvent> {
@@ -2406,6 +2436,7 @@ impl Provider for GraphProvider {
     }
 
     fn poll(&mut self) -> Vec<ProviderEvent> {
+        self.poll_relay();
         if !self.photos.is_empty() {
             self.send_photos();
         }
@@ -2455,6 +2486,7 @@ fn request_name(job: &Job) -> &'static str {
         Job::FindPeople => "findPeople",
         Job::StartChat { .. } => "startChat",
         Job::Check { .. } | Job::CheckChats { .. } => "check for new messages",
+        Job::Subscribe { .. } | Job::RenewSubscription { .. } | Job::DeleteSubscription => "relay",
         Job::Edit { .. } => "editMessage",
         Job::Delete { .. } => "deleteMessage",
         Job::HideChat => "hideChat",

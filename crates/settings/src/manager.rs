@@ -8,7 +8,7 @@
 use hallway_auth::Config;
 use hallway_automation::Host;
 use hallway_engine::{AccountAction, AccountMode, AccountProfileState, AccountState, Session};
-use hallway_net::{Keychain, SignInHandle, SignInUpdate, SystemClock};
+use hallway_net::{Keychain, RelayClientConfig, RelayKeychain, SignInHandle, SignInUpdate, SystemClock};
 use hallway_provider::{CapabilitySet, PROTOCOL_VERSION, Provider, ProviderEvent, ProviderInfo, ProviderRequest};
 
 use crate::{AccountProfile, Settings, saved};
@@ -163,6 +163,16 @@ impl AccountManager {
                 }
             })
             .collect();
+        let relay = self.resolve_relay();
+        let relay_url = relay.as_ref().map(|r| r.url.clone());
+        let relay_has_token = relay.as_ref().is_some_and(|r| r.token.is_some())
+            || std::env::var("HALLWAY_RELAY_TOKEN").ok().is_some_and(|s| !s.trim().is_empty())
+            || RelayKeychain::load().ok().flatten().is_some()
+            || self.settings.prefs().relay.token.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let relay_status = Some(match &relay_url {
+            Some(u) => format!("Live updates via {u}"),
+            None => "Periodic checks (no relay configured)".into(),
+        });
         AccountState {
             managed: self.managed,
             mode,
@@ -171,9 +181,24 @@ impl AccountManager {
             error,
             keep_saved: self.settings.prefs().saved.keep,
             cache_dir: saved::folder().map(|d| d.display().to_string()),
+            relay_url,
+            relay_has_token,
+            relay_status,
             needs_reauth: false,
             actions: Vec::new(),
         }
+    }
+
+    fn resolve_relay(&self) -> Option<RelayClientConfig> {
+        let raw_url = std::env::var("HALLWAY_RELAY_URL").ok().filter(|s| !s.trim().is_empty()).or_else(|| self.settings.prefs().relay.url.clone())?;
+        let url = hallway_net::validate_relay_url(&raw_url).ok()?;
+        let token = std::env::var("HALLWAY_RELAY_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| RelayKeychain::load().ok().flatten())
+            .or_else(|| self.settings.prefs().relay.token.clone().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        Some(RelayClientConfig { url, token })
     }
 
     fn connect_or_sign_in_host(&mut self, profile_id: &str) -> Host {
@@ -195,7 +220,8 @@ impl AccountManager {
     }
 
     fn live_graph_host(&self, profile: &AccountProfile, config: Config, tokens: hallway_auth::Tokens) -> Host {
-        let provider = hallway_net::with_web_previews(hallway_net::graph_provider_with_tokens(&profile.id, config, tokens));
+        let relay = self.resolve_relay();
+        let provider = hallway_net::with_web_previews(hallway_net::graph_provider_with_relay(&profile.id, config, tokens, relay));
         let session = Session::new(SystemClock);
         let mut host = Host::new(session, Box::new(provider), "graph");
         host.local_files = true;
@@ -459,6 +485,30 @@ impl AccountManager {
                     let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Could not clear cache: {e}")}));
                 }
                 false
+            }
+            AccountAction::SetRelay { url, token } => {
+                if let Err(e) = self.settings.set_relay_url(url) {
+                    let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay settings weren't saved: {e}")}));
+                }
+                if let Some(tok_change) = token {
+                    let res = match tok_change {
+                        Some(tok) => RelayKeychain::save(&tok),
+                        None => RelayKeychain::forget(),
+                    };
+                    if let Err(e) = res {
+                        let _ = host.execute("notice.show", &serde_json::json!({"text": format!("Relay token wasn't saved to keychain: {e}")}));
+                    }
+                }
+                if self.managed && matches!(host.session.account_state().mode, AccountMode::Live) {
+                    self.settings.save_copy(host, true);
+                    let active_id = self.settings.accounts().active;
+                    *host = self.connect_or_sign_in_host(&active_id);
+                    true
+                } else {
+                    let mode = host.session.account_state().mode.clone();
+                    host.session.set_account_state(self.build_account_state(mode, None));
+                    false
+                }
             }
         }
     }

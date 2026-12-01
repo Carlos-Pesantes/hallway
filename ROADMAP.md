@@ -105,7 +105,7 @@ Driven by daily use on a real account; what is still missing is ranked in docs/d
       conversation every 5–30 s by how lively it is, the chat list every 30 s, loaded channels in
       turns; slower while the window is behind or hidden and after Graph asks to wait; messages
       arriving out of sight stay unread (`app.window`)
-- [ ] Self-hosted Graph webhook relay, with the checks as the fallback
+- [x] Self-hosted Graph webhook relay (`apps/hallway-relay`, `crates/relay-protocol`, `docs/relay.md`, `deploy/relay/`): zero-knowledge stateless HMAC webhook router over SSE with client-side E2E encrypted rich notifications (`includeResourceData: true`), native & browser SSE clients, Settings UI + `relay.set` command, and automatic polling fallback
 - [x] Notifications (docs/notifications.md): every one-to-one message, mentions in group chats
       and channels; on the Linux desktop (D-Bus), in the browser and in terminals (OSC 99/777/9 or
       the bell); the unread badge in the window title. macOS and Windows wait for an installer

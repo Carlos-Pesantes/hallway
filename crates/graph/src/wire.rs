@@ -175,6 +175,12 @@ pub struct ChatMessage {
     pub id: String,
     #[serde(default)]
     pub reply_to_id: Option<String>,
+    /// Populated on chat messages delivered via rich change notifications.
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    /// Populated on channel messages delivered via rich change notifications.
+    #[serde(default)]
+    pub channel_identity: Option<ChannelIdentity>,
     /// `message` for what people post; system events and others are skipped.
     #[serde(default)]
     pub message_type: Option<String>,
@@ -204,6 +210,27 @@ pub struct ChatMessage {
     pub replies: Vec<ChatMessage>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+}
+
+/// Identifies the team and channel of a channel message in rich change notifications.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelIdentity {
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+}
+
+/// Answer to `POST /v1.0/subscriptions` and `PATCH /v1.0/subscriptions/{id}`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subscription {
+    pub id: String,
+    #[serde(default)]
+    pub resource: Option<String>,
+    #[serde(default)]
+    pub expiration_date_time: Option<DateTime<Utc>>,
 }
 
 /// An online meeting just made.

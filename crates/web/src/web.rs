@@ -56,7 +56,7 @@ impl Transport for Fetch {
     }
 }
 
-fn js_error(e: &wasm_bindgen::JsValue) -> String {
+pub(crate) fn js_error(e: &wasm_bindgen::JsValue) -> String {
     e.as_string().or_else(|| js_sys::JSON::stringify(e).ok().and_then(|s| s.as_string())).unwrap_or_else(|| "the browser refused the request".into())
 }
 
@@ -170,5 +170,17 @@ pub async fn finish_sign_in(config: &Config) -> Result<Tokens, String> {
 
 /// Microsoft Graph through `fetch`, with `tokens` kept in memory only.
 pub fn graph_provider(config: Config, tokens: Tokens) -> GraphProvider {
-    GraphProvider::new(config, Some(tokens), Box::new(|_| {}), Box::new(Fetch::new()), Box::new(MicrosoftOnly), Box::new(WebClock))
+    graph_provider_with_relay(config, tokens, None, None)
+}
+
+/// Microsoft Graph through `fetch`, optionally attached to a `hallway-relay` SSE stream.
+pub fn graph_provider_with_relay(config: Config, tokens: Tokens, relay_url: Option<String>, relay_token: Option<String>) -> GraphProvider {
+    let provider = GraphProvider::new(config, Some(tokens), Box::new(|_| {}), Box::new(Fetch::new()), Box::new(MicrosoftOnly), Box::new(WebClock));
+    match relay_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()) {
+        Some(url) => match random::<32>() {
+            Ok(seed) => provider.with_relay(Box::new(crate::relay::WebRelayFeed::connect(url, relay_token)), seed),
+            Err(_) => provider,
+        },
+        None => provider,
+    }
 }

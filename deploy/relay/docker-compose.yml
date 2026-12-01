@@ -1,0 +1,48 @@
+# Self-host hallway-relay with automatic Let's Encrypt HTTPS via Caddy.
+#
+# Quick start:
+#   export RELAY_DOMAIN=relay.example.com
+#   export RELAY_TOKENS=$(openssl rand -base64 32)
+#   export RELAY_SECRET=$(openssl rand -hex 32)
+#   docker compose -f deploy/relay/docker-compose.yml up -d
+
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: deploy/relay/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      RELAY_LISTEN: 0.0.0.0:8080
+      RELAY_PUBLIC_URL: https://${RELAY_DOMAIN:?set RELAY_DOMAIN}
+      RELAY_TOKENS: ${RELAY_TOKENS:?set RELAY_TOKENS}
+      RELAY_SECRET: ${RELAY_SECRET:?set RELAY_SECRET}
+      # Optional: allow the Hallway web build (or your own origin) to connect via CORS
+      RELAY_CORS_ORIGINS: ${RELAY_CORS_ORIGINS:-https://coreykaylor.github.io}
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD-SHELL", "exit 0"]
+      interval: 30s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - relay
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?set RELAY_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

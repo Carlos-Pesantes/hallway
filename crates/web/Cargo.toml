@@ -16,8 +16,10 @@ hallway-provider = { workspace = true }
 hallway-http = { workspace = true }
 hallway-auth = { workspace = true }
 hallway-graph = { workspace = true }
+hallway-relay-protocol = { workspace = true }
+serde_json = { workspace = true }
 chrono = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 js-sys = { workspace = true }
-web-sys = { workspace = true, features = ["Window", "Document", "Location", "History", "Storage", "Crypto", "Request", "RequestInit", "RequestMode", "Response", "Headers", "HtmlCanvasElement", "Element"] }
+web-sys = { workspace = true, features = ["Window", "Document", "Location", "History", "Storage", "Crypto", "Request", "RequestInit", "RequestMode", "Response", "Headers", "HtmlCanvasElement", "Element", "ReadableStream", "ReadableStreamDefaultReader"] }

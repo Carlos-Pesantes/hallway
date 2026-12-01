@@ -12,6 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod previews;
+mod relay;
 mod signin;
 
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -26,6 +27,7 @@ use hallway_model::Clock;
 use hallway_provider::{Network, Provider};
 
 pub use previews::{WEB_IMAGE_PREFIX, WebPreviewProvider, check_public_url, is_public_ip, parse_html, resolve_url};
+pub use relay::{NativeRelayFeed, RelayClientConfig, RelayKeychain, validate_relay_url};
 pub use signin::{SignIn, SignInHandle, SignInUpdate, open_browser, sign_in_browser, sign_in_device_code};
 
 /// Longest answer read, in bytes.
@@ -253,6 +255,12 @@ pub fn graph_provider_for_profile(profile_id: &str, config: Config) -> Result<Gr
 /// Build a live [`GraphProvider`] from freshly acquired `tokens`, saving renewals to the OS
 /// keychain entry for `(profile_id, config)`.
 pub fn graph_provider_with_tokens(profile_id: &str, config: Config, tokens: Tokens) -> GraphProvider {
+    graph_provider_with_relay(profile_id, config, tokens, None)
+}
+
+/// Build a live [`GraphProvider`] optionally attached to a self-hosted `hallway-relay` SSE stream
+/// for sub-second push updates with client-side E2E decryption.
+pub fn graph_provider_with_relay(profile_id: &str, config: Config, tokens: Tokens, relay: Option<RelayClientConfig>) -> GraphProvider {
     let sink = Keychain::for_profile(profile_id, &config);
     let on_tokens = Box::new(move |t: Option<&Tokens>| {
         // A failed save costs a sign-in next time, nothing now.
@@ -261,7 +269,17 @@ pub fn graph_provider_with_tokens(profile_id: &str, config: Config, tokens: Toke
             None => sink.forget(),
         };
     });
-    GraphProvider::new(config, Some(tokens), on_tokens, Box::new(Https::new()), Box::new(MicrosoftOnly), Box::new(SystemClock))
+    let provider = GraphProvider::new(config, Some(tokens), on_tokens, Box::new(Https::new()), Box::new(MicrosoftOnly), Box::new(SystemClock));
+    match relay {
+        Some(cfg) => {
+            if let Ok(seed) = random32() {
+                provider.with_relay(Box::new(NativeRelayFeed::connect(cfg)), seed)
+            } else {
+                provider
+            }
+        }
+        None => provider,
+    }
 }
 
 /// Wrap `provider` so non-Microsoft `https://` links resolve OpenGraph previews and thumbnails

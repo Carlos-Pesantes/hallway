@@ -1,0 +1,104 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hallway-relay
+  labels:
+    app: hallway-relay
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hallway-relay
+  template:
+    metadata:
+      labels:
+        app: hallway-relay
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hallway-relay
+          image: ghcr.io/coreykaylor/hallway-relay:latest
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          env:
+            - name: RELAY_LISTEN
+              value: "0.0.0.0:8080"
+            - name: RELAY_METRICS_ADDR
+              value: "0.0.0.0:9090"
+            - name: RELAY_PUBLIC_URL
+              value: "https://relay.example.com"
+            - name: RELAY_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: hallway-relay-secret
+                  key: tokens
+            - name: RELAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: hallway-relay-secret
+                  key: secret
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 1000m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hallway-relay
+spec:
+  selector:
+    app: hallway-relay
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: hallway-relay
+  annotations:
+    # Disable proxy buffering and allow long-lived SSE streams.
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  rules:
+    - host: relay.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: hallway-relay
+                port:
+                  name: http

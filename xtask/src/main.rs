@@ -14,6 +14,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("hallway-provider", 1),
     ("hallway-fixtures", 1),
     ("hallway-http", 1),
+    ("hallway-relay-protocol", 1),
     ("hallway-auth", 2),
     ("hallway-graph", 3),
     ("hallway-net", 4),
@@ -30,6 +31,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("hallway-ui-egui", 6),
     ("hallway-desktop", 7),
     ("hallway-web-app", 7),
+    ("hallway-relay", 7),
 ];
 const SAME_LAYER_OK: &[(&str, &str)] = &[
     ("hallway-fixtures", "hallway-provider"),
@@ -47,6 +49,7 @@ const WASM_CRATES: &[&str] = &[
     "hallway-provider",
     "hallway-fixtures",
     "hallway-http",
+    "hallway-relay-protocol",
     "hallway-auth",
     "hallway-graph",
     "hallway-engine",

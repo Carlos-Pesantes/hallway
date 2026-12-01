@@ -10,6 +10,7 @@ use hallway_http::Request;
 use hallway_model::{ConversationId, Message};
 use hallway_provider::{Activity, ProviderEvent};
 
+use super::relay::RELAY_CONVERSATION_SAFETY_SECONDS;
 use super::{ChatList, GraphProvider, Job, Target, seg};
 use crate::{map, wire};
 
@@ -72,19 +73,19 @@ fn presence_rank(a: Activity) -> u8 {
 pub(super) struct Live {
     /// Told what to keep current: no checks before the first `watchConversations`.
     watching: bool,
-    open: Option<ConversationId>,
+    pub(super) open: Option<ConversationId>,
     activity: Activity,
-    open_at: Option<DateTime<Utc>>,
+    pub(super) open_at: Option<DateTime<Utc>>,
     /// When a message last arrived in the open conversation (or was sent there).
-    lively_at: Option<DateTime<Utc>>,
-    chats_at: Option<DateTime<Utc>>,
-    channels_at: Option<DateTime<Utc>>,
+    pub(super) lively_at: Option<DateTime<Utc>>,
+    pub(super) chats_at: Option<DateTime<Utc>>,
+    pub(super) channels_at: Option<DateTime<Utc>>,
     /// Conversations whose newest messages were loaded: a check reports only what is new.
     loaded: HashSet<ConversationId>,
     /// Per chat, the newest change seen (`lastModifiedDateTime`): the next check asks after it.
-    since: HashMap<ConversationId, DateTime<Utc>>,
+    pub(super) since: HashMap<ConversationId, DateTime<Utc>>,
     /// Loaded channels, in the order they are checked.
-    channels: VecDeque<ConversationId>,
+    pub(super) channels: VecDeque<ConversationId>,
     /// Graph asked to slow down: checks are further apart until then.
     slow_until: Option<DateTime<Utc>>,
     /// A check failed and none has worked since (said once).
@@ -173,13 +174,24 @@ impl GraphProvider {
 
         if let Some(open) = self.live.open.clone()
             && self.live.loaded.contains(&open)
-            && due(self.live.open_at, every(open_every(activity, self.live.lively_at.map(|t| now - t))))
             && !self.checking(&open)
         {
-            self.live.open_at = Some(now);
-            self.check(&open);
+            let base = if self.relay.covers_conversation(&open) {
+                RELAY_CONVERSATION_SAFETY_SECONDS
+            } else {
+                open_every(activity, self.live.lively_at.map(|t| now - t))
+            };
+            if due(self.live.open_at, every(base)) {
+                self.live.open_at = Some(now);
+                self.check(&open);
+            }
         }
-        if due(self.live.chats_at, every(chats_every(activity))) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
+        let chats_base = if self.relay.is_live() && self.relay.covers_conversation(&ConversationId::new("chat-probe")) {
+            RELAY_CONVERSATION_SAFETY_SECONDS
+        } else {
+            chats_every(activity)
+        };
+        if due(self.live.chats_at, every(chats_base)) && !self.pending(|j| matches!(j, Job::CheckChats { .. })) {
             self.live.chats_at = Some(now);
             let list = if self.two_lists { ChatList::Previews } else { ChatList::Both };
             let url = self.url(list.path());
@@ -212,7 +224,7 @@ impl GraphProvider {
     }
 
     /// Whether this client is sending into `conversation`: its own message comes back with the send.
-    fn sending(&self, conversation: &ConversationId) -> bool {
+    pub(super) fn sending(&self, conversation: &ConversationId) -> bool {
         self.pending(|j| match j {
             Job::Send { conversation: c, .. } => c == conversation,
             Job::FilesFolder { share } | Job::Upload { share } | Job::Invite { share, .. } => &share.conversation == conversation,

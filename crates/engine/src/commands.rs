@@ -3616,6 +3616,32 @@ fn run_cache_clear(s: &mut Session, _: &Value) -> Result<Value, CommandError> {
     Ok(json!({}))
 }
 
+fn run_relay_set(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let url = crate::account::validate_optional_relay_url(opt_str(p, "url")?).map_err(CommandError)?;
+    let clear_token = opt_bool(p, "clearToken")?.unwrap_or(false);
+    let raw_token = opt_str(p, "token")?.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let token_action = if clear_token { Some(None) } else { raw_token.map(Some) };
+
+    let ui = &mut s.state_mut().ui;
+    ui.account.relay_url = url.clone();
+    if clear_token {
+        ui.account.relay_has_token = false;
+    } else if matches!(token_action, Some(Some(_))) {
+        ui.account.relay_has_token = true;
+    }
+    ui.account.relay_status = Some(match &url {
+        Some(u) => format!("Configured ({u})"),
+        None => "Periodic checks (no relay configured)".into(),
+    });
+    let has_token = ui.account.relay_has_token;
+    ui.account.actions.push(crate::account::AccountAction::SetRelay { url: url.clone(), token: token_action });
+    ui.notice = Some(match &url {
+        Some(u) => format!("Live updates relay set to {u}."),
+        None => "Live updates relay disabled; using periodic checks.".into(),
+    });
+    Ok(json!({"url": url, "hasToken": has_token}))
+}
+
 macro_rules! cmd {
     ($id:literal, $label:literal, $desc:literal, $effect:ident, $needs:expr, $journal:literal, $params:expr, $run:expr, $enabled:expr) => {
         CommandSpec {
@@ -5263,6 +5289,24 @@ pub static COMMANDS: &[CommandSpec] = &[
         always
     ),
     cmd!("cache.clear", "Clear local cache", "Delete locally cached account copies and pictures.", Edits, None, false, none, run_cache_clear, always),
+    cmd!(
+        "relay.set",
+        "Configure live updates relay",
+        "Set or clear the self-hosted Microsoft Graph webhook relay URL and optional bearer token (stored in the OS keychain, never journaled).",
+        Edits,
+        None,
+        false,
+        || props(
+            json!({
+                "url": {"type": "string", "description": "Relay base URL (https://..., or empty to disable)"},
+                "token": {"type": "string", "description": "Optional relay bearer token to save in the OS keychain"},
+                "clearToken": {"type": "boolean", "description": "Remove any saved relay bearer token"}
+            }),
+            &[]
+        ),
+        run_relay_set,
+        always
+    ),
 ];
 
 #[cfg(test)]

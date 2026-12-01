@@ -21,7 +21,7 @@ mod provider;
 pub mod search;
 pub mod wire;
 
-pub use provider::{GRAPH, GraphProvider, TokenSink, capabilities};
+pub use provider::{GRAPH, GraphProvider, RelayFeed, RelayInput, RelayStatus, TokenSink, capabilities};
 
 use hallway_provider::{Network, NetworkDenied};
 

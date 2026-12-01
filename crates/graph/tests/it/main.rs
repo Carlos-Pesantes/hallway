@@ -6,6 +6,7 @@
 
 mod changes;
 mod live;
+mod relay;
 
 use std::sync::{Arc, Mutex};
 

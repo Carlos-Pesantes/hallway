@@ -1,0 +1,6 @@
+{$RELAY_DOMAIN} {
+    reverse_proxy relay:8080 {
+        # Flush SSE frames immediately without proxy buffering.
+        flush_interval -1
+    }
+}

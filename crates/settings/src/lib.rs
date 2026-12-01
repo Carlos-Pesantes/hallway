@@ -58,6 +58,18 @@ impl Default for ChannelPrefs {
     }
 }
 
+/// `[relay]`: optional self-hosted Microsoft Graph webhook relay (`docs/relay.md`).
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct RelayPrefs {
+    /// Public base URL of a self-hosted `hallway-relay` (e.g. `https://relay.example.com`).
+    pub url: Option<String>,
+    /// Optional bearer token fallback for headless hosts without an OS keychain.
+    /// Desktop/TUI apps prefer the OS keychain (`RelayKeychain`) or `HALLWAY_RELAY_TOKEN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
 /// One configured Microsoft Teams account profile (`[[accounts.profiles]]`).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(default)]
@@ -163,6 +175,7 @@ pub struct Prefs {
     pub notifications: NotificationPrefs,
     pub previews: PreviewPrefs,
     pub channels: ChannelPrefs,
+    pub relay: RelayPrefs,
     pub accounts: AccountsPrefs,
 }
 
@@ -272,6 +285,17 @@ impl Settings {
     pub fn set_keep_saved(&mut self, keep: bool) -> Result<(), String> {
         self.saved_in = if keep { saved::folder() } else { None };
         if self.store.update(|p| p.saved.keep = keep) {
+            self.store.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Update `[relay] url` in `config.toml` and flush immediately.
+    ///
+    /// # Errors
+    /// When the settings file can't be written.
+    pub fn set_relay_url(&mut self, url: Option<String>) -> Result<(), String> {
+        if self.store.update(|p| p.relay.url = url) {
             self.store.flush().map_err(|e| e.to_string())?;
         }
         Ok(())

@@ -16,6 +16,7 @@ hallway-provider = { workspace = true }
 hallway-http = { workspace = true }
 hallway-auth = { workspace = true }
 hallway-graph = { workspace = true }
+hallway-relay-protocol = { workspace = true }
 serde_json = { workspace = true }
 craft-html = { workspace = true }
 chrono = { workspace = true, features = ["clock"] }
