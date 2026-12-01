@@ -13,6 +13,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/CoreyKaylor/hallway/actions/workflows/ci.yml">
+    <img src="https://github.com/CoreyKaylor/hallway/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI">
+  </a>
+</p>
+
+<p align="center">
   <img src="docs/assets/screenshots/hero-dark.png" alt="Hallway desktop app showing channels, unreads, inline mentions, and rich message cards" width="960">
 </p>
 

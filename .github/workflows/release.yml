@@ -1,0 +1,259 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to build (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+      create_release:
+        description: "Create/update a Draft GitHub Release (always true on tag pushes)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Validate version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and validate tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            CREATE_RELEASE="true"
+            if [ "${TAG}" != "v${VERSION}" ]; then
+              echo "::error::Tag '${TAG}' does not match Cargo.toml workspace.package.version ('${VERSION}'). Bump Cargo.toml to '${TAG#v}' before tagging."
+              exit 1
+            fi
+          else
+            TAG="${INPUT_TAG:-v${VERSION}}"
+            CREATE_RELEASE="${INPUT_CREATE_RELEASE:-false}"
+            if [ "${CREATE_RELEASE}" = "true" ] && [ "${TAG}" != "v${VERSION}" ]; then
+              echo "::error::Requested tag '${TAG}' does not match Cargo.toml workspace.package.version ('${VERSION}')."
+              exit 1
+            fi
+          fi
+
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "create_release=${CREATE_RELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "Release metadata: tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE} create_release=${CREATE_RELEASE}"
+
+  build-native:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            platform: macos
+            deb_arch: ""
+          - target: x86_64-apple-darwin
+            os: macos-14
+            platform: macos
+            deb_arch: ""
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            platform: linux
+            deb_arch: amd64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            platform: linux
+            deb_arch: arm64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform: windows
+            deb_arch: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev
+
+      - name: Install macOS icon conversion tool
+        if: matrix.platform == 'macos'
+        run: brew install librsvg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            -p hallway-desktop \
+            -p hallway-tui-app \
+            -p hallway-cli
+
+      - name: Package Linux archives and .deb
+        if: matrix.platform == 'linux'
+        run: |
+          packaging/scripts/package-linux.sh \
+            "${{ needs.preflight.outputs.tag }}" \
+            "${{ needs.preflight.outputs.version }}" \
+            "${{ matrix.target }}" \
+            "${{ matrix.deb_arch }}" \
+            "target/${{ matrix.target }}/release" \
+            dist
+
+      - name: Package macOS .dmg and tarball
+        if: matrix.platform == 'macos'
+        run: |
+          packaging/scripts/package-macos.sh \
+            "${{ needs.preflight.outputs.tag }}" \
+            "${{ needs.preflight.outputs.version }}" \
+            "${{ matrix.target }}" \
+            "target/${{ matrix.target }}/release" \
+            dist
+
+      - name: Package Windows archive
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          packaging/scripts/package-windows.ps1 `
+            -Tag "${{ needs.preflight.outputs.tag }}" `
+            -Target "${{ matrix.target }}" `
+            -BinDir "target/${{ matrix.target }}/release" `
+            -OutDir dist
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-web:
+    name: Build (hallway-web)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: taiki-e/install-action@trunk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-web
+
+      - name: Build and archive web bundle
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          BUNDLE_NAME="hallway-web-${TAG}"
+          mkdir -p dist
+          trunk build --release --public-url ./ --dist "out/${BUNDLE_NAME}" apps/hallway-web/index.html
+          tar -C out -czf "dist/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
+
+      - name: Upload web bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Create draft GitHub Release
+    needs: [preflight, build-native, build-web]
+    if: needs.preflight.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight.outputs.is_prerelease }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            cat > release-notes.md <<'EOF'
+          ### Downloads
+          - **macOS (Apple Silicon / Intel)**: Download the `.dmg` to drag **Hallway.app** into Applications, or the `.tar.gz` for `hallway`, `hallway-tui`, and `hallway-cli`.
+            > **Note (unsigned macOS build):** On first launch, macOS Gatekeeper may warn that the app is from an unidentified developer. Run `xattr -cr /Applications/Hallway.app` (or right-click → Open) to allow it.
+          - **Linux (x86_64 / ARM64)**: Install the `.deb` package (`sudo apt install ./hallway_*.deb`) or extract the `.tar.gz` archive (includes `hallway.desktop` and SVG icon).
+          - **Windows (x86_64)**: Extract the `.zip` archive containing `hallway.exe`, `hallway-tui.exe`, and `hallway-cli.exe`.
+          - **Web**: Extract `hallway-web-*.tar.gz` and serve statically over HTTPS or `localhost`.
+
+          Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+
+          ---
+          EOF
+
+            NOTES="$(cat release-notes.md)"
+            ARGS=(
+              release create "${TAG}"
+              dist/*
+              --draft
+              --title "Hallway ${TAG}"
+              --notes "${NOTES}"
+              --generate-notes
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

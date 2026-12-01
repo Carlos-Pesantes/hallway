@@ -110,6 +110,11 @@ debug = false
 opt-level = 1
 debug = "line-tables-only"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 # The egui family and winit on the reviewed storytold fork commits, the same as craft-libs.
 [patch.crates-io]
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "6d518fc799681571963842f95b55a6b68431b15a" }
