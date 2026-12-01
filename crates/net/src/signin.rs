@@ -172,8 +172,12 @@ pub fn sign_in_browser(config: &Config, ui: &mut dyn SignIn) -> Result<Tokens, S
 }
 
 fn run_browser(config: &Config, select_account: bool, cancel: Option<&AtomicBool>, mut on_url: impl FnMut(&str)) -> Result<Tokens, String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("can't listen for the sign-in answer: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let v4 = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("can't listen for the sign-in answer: {e}"))?;
+    let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+    // Also listen on IPv6 loopback on the same port when available, so browsers resolving
+    // `localhost` to `::1` first connect immediately without waiting on Happy Eyeballs fallback.
+    let v6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).ok();
+    let listeners: Vec<TcpListener> = std::iter::once(v4).chain(v6).collect();
     let redirect = format!("http://localhost:{port}");
     let pkce = Pkce::from_random(&random32()?);
     let mut s = [0u8; 16];
@@ -181,7 +185,7 @@ fn run_browser(config: &Config, select_account: bool, cancel: Option<&AtomicBool
     let state = state_from_random(&s);
     let prompt = select_account.then_some("select_account");
     on_url(&authorize_url_with_prompt(config, &redirect, &state, &pkce, prompt));
-    let (stream, query) = wait_for_redirect(&listener, &state, cancel)?;
+    let (stream, query) = wait_for_redirect(&listeners, &state, cancel)?;
     // The browser hears how it ended only once it has: a refusal or a failed exchange is not
     // "signed in".
     let outcome = parse_redirect(&query, &state)
@@ -189,8 +193,8 @@ fn run_browser(config: &Config, select_account: bool, cancel: Option<&AtomicBool
         .and_then(|code| fetch(&code_request(config, &code, &redirect, &pkce)))
         .and_then(|answer| parse_tokens(&answer, Utc::now(), None).map_err(|e| e.to_string()));
     let _ = match &outcome {
-        Ok(_) => respond(&stream, "200 OK", "Signed in. You can close this tab and go back to Hallway."),
-        Err(e) => respond(&stream, "400 Bad Request", &format!("Sign-in failed: {}. You can close this tab.", html_escape(e))),
+        Ok(_) => respond(&stream, "200 OK", "Signed in to Hallway", "You can close this tab and return to Hallway."),
+        Err(e) => respond(&stream, "400 Bad Request", "Sign-in failed", &format!("{} You can close this tab.", html_escape(e))),
     };
     outcome
 }
@@ -199,39 +203,69 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// Read the HTTP request line and drain the remaining request headers (capped at 16 KiB) so the
+/// kernel receive buffer is empty before we close the socket — otherwise closing a socket with
+/// unread bytes sends a TCP RST (RFC 1122 §4.2.2.13) and browsers show "This site can't be reached".
+fn read_request_target(stream: &std::net::TcpStream) -> String {
+    let Ok(cloned) = stream.try_clone() else { return String::new() };
+    let mut reader = BufReader::new(cloned);
+    let mut first = String::new();
+    let _ = reader.by_ref().take(8192).read_line(&mut first);
+    let mut drained = first.len();
+    let mut header = String::new();
+    while drained < 16_384 {
+        header.clear();
+        match reader.by_ref().take(4096).read_line(&mut header) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                drained += n;
+                if header == "\r\n" || header == "\n" {
+                    break;
+                }
+            }
+        }
+    }
+    first.split_whitespace().nth(1).unwrap_or_default().to_string()
+}
+
 /// The first request to the loopback address that is the sign-in answer (it carries this
 /// request's `state`, or an error), with its query string. Anything else is turned away and the
 /// wait goes on, so a stray local request cannot end the sign-in.
-fn wait_for_redirect(listener: &TcpListener, state: &str, cancel: Option<&AtomicBool>) -> Result<(std::net::TcpStream, String), String> {
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+fn wait_for_redirect(listeners: &[TcpListener], state: &str, cancel: Option<&AtomicBool>) -> Result<(std::net::TcpStream, String), String> {
+    for l in listeners {
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+    }
     let deadline = Utc::now() + BROWSER_WAIT;
     while Utc::now() < deadline {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err("sign-in cancelled".into());
         }
-        let (stream, _) = match listener.accept() {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
+        let mut accepted = None;
+        for l in listeners {
+            match l.accept() {
+                Ok((s, _)) => {
+                    accepted = Some(s);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.to_string()),
             }
-            Err(e) => return Err(e.to_string()),
+        }
+        let Some(stream) = accepted else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
         };
         stream.set_nonblocking(false).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-        // Only the request line matters; it is short.
-        let _ = reader.by_ref().take(8192).read_line(&mut line);
-        let target = line.split_whitespace().nth(1).unwrap_or_default();
+        let target = read_request_target(&stream);
         let Some((_, query)) = target.split_once('?') else {
-            let _ = respond(&stream, "404 Not Found", "Nothing here.");
+            let _ = respond(&stream, "404 Not Found", "Hallway", "Nothing here.");
             continue;
         };
         let pairs = parse_form(query);
         let ours = pairs.iter().any(|(k, v)| k == "state" && v == state) || pairs.iter().any(|(k, _)| k == "error");
         if !ours {
-            let _ = respond(&stream, "400 Bad Request", "Not a sign-in answer for Hallway.");
+            let _ = respond(&stream, "400 Bad Request", "Hallway", "Not a sign-in answer for Hallway.");
             continue;
         }
         return Ok((stream, query.to_string()));
@@ -239,7 +273,63 @@ fn wait_for_redirect(listener: &TcpListener, state: &str, cancel: Option<&Atomic
     Err("the sign-in page did not answer in time; try again or use device code".into())
 }
 
-fn respond(mut stream: &std::net::TcpStream, status: &str, text: &str) -> std::io::Result<()> {
-    let body = format!("<!doctype html><meta charset=utf-8><title>Hallway</title><p>{text}</p>");
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+fn respond(mut stream: &std::net::TcpStream, status: &str, title: &str, text: &str) -> std::io::Result<()> {
+    let body = format!(
+        "<!doctype html><meta charset=utf-8><link rel=icon href=\"data:,\"><title>{title}</title>\
+         <style>body{{font:16px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;display:grid;place-items:center;\
+         min-height:100vh;margin:0;background:#121618;color:#e6ecef}}\
+         main{{max-width:440px;padding:28px 32px;border-radius:12px;background:#1a2124;border:1px solid #2c383d}}\
+         h1{{font-size:18px;margin:0 0 8px}}p{{margin:0;color:#a8b6bd}}</style>\
+         <main><h1>{title}</h1><p>{text}</p></main>"
+    );
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    stream.flush()?;
+    // Half-close write side and wait briefly for the browser to finish reading before closing
+    // the socket so it renders the confirmation page cleanly rather than seeing a reset.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let mut drain = [0u8; 256];
+    while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::{respond, wait_for_redirect};
+
+    #[test]
+    fn loopback_redirect_drains_headers_and_returns_clean_html_without_tcp_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, query) = wait_for_redirect(&[listener], "st123", None).unwrap();
+            assert_eq!(query, "code=abc&state=st123");
+            respond(&stream, "200 OK", "Signed in to Hallway", "You can close this tab.").unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let req = concat!(
+            "GET /?code=abc&state=st123 HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "User-Agent: Mozilla/5.0\r\n",
+            "Accept: text/html,application/xhtml+xml\r\n",
+            "Cookie: session=long_cookie_value_to_fill_kernel_recv_buffer\r\n",
+            "\r\n",
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        client.flush().unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("Signed in to Hallway"), "{response}");
+        server.join().unwrap();
+    }
 }
