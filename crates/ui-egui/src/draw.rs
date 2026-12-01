@@ -2545,12 +2545,21 @@ fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, the
                 .inner_margin(Margin::symmetric(4, 2))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        // Quiet until the pointer is over a button, which then gets a soft rounded fill.
+                        let w = &mut ui.visuals_mut().widgets;
+                        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+                            state.bg_stroke = Stroke::NONE;
+                            state.corner_radius = 5.into();
+                        }
+                        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        w.hovered.weak_bg_fill = theme.chip;
+                        w.active.weak_bg_fill = theme.selection;
                         // Add reaction and reply are icons, as in Slack; the rest wait under "⋯".
                         let (quick, more): (Vec<_>, Vec<_>) = m.actions.iter().partition(|a| icon_for(&a.command).is_some());
                         for a in quick {
                             let icon = icon_for(&a.command).unwrap_or("•");
-                            let b = egui::Button::new(RichText::new(icon).size(16.0).color(theme.text)).frame(false).min_size(egui::vec2(26.0, 22.0));
-                            let mut r = ui.add(b);
+                            let b = egui::Button::new(RichText::new(icon).size(16.0).color(theme.text)).frame(true).min_size(egui::vec2(26.0, 22.0));
+                            let mut r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand);
                             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &a.label));
                             r = match &a.key {
                                 Some(k) => r.on_hover_text(format!("{}  ({k})", a.label)),
@@ -2562,8 +2571,8 @@ fn action_bar(ui: &mut Ui, m: &MessageRow, id: egui::Id, corner: egui::Pos2, the
                         }
                         if !more.is_empty() {
                             // Three painted dots: no font carries a horizontal ellipsis glyph.
-                            let b = egui::Button::new("").frame(false).min_size(egui::vec2(26.0, 22.0));
-                            let r = ui.add(b).on_hover_text("More actions");
+                            let b = egui::Button::new("").frame(true).min_size(egui::vec2(26.0, 22.0));
+                            let r = ui.add(b).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("More actions");
                             let c = r.rect.center();
                             for dx in [-5.0, 0.0, 5.0] {
                                 ui.painter().circle_filled(c + egui::vec2(dx, 0.0), 1.6, theme.text);
