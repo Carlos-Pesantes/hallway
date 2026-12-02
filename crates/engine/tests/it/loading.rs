@@ -39,6 +39,7 @@ fn people_learned_later_are_named_not_shown_as_ids() {
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     };
     h.session.apply(ProviderEvent::MessagePosted { message, client_ref: None });
     assert!(serde_json::to_string(&h.view()).unwrap().contains("someone-new"), "before: only the id is known");
@@ -50,6 +51,7 @@ fn people_learned_later_are_named_not_shown_as_ids() {
         status_text: None,
         status_expires_at: None,
         photo: None,
+        email: None,
     };
     h.session.apply(ProviderEvent::People { people: vec![person] });
     let after = serde_json::to_string(&h.view()).unwrap();

@@ -103,7 +103,7 @@ mod tests {
     use crate::Note;
 
     fn note(title: &str, body: &str) -> Note {
-        Note { key: "c1".into(), title: title.into(), body: body.into(), sound: true }
+        Note { key: "c1".into(), title: title.into(), body: body.into(), sound: true, action_label: None, action_url: None }
     }
 
     #[test]

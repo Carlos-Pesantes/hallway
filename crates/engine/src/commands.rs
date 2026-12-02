@@ -318,6 +318,7 @@ fn send_with_images(
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     };
     let state = s.state_mut();
     state.data.pending.push(Pending {
@@ -414,7 +415,9 @@ fn own_message(s: &Session, p: &Value, newest: bool) -> Result<(ConversationId, 
         None if newest => {
             // In the thread box, the newest of the thread; elsewhere, of the conversation.
             let thread = (state.ui.focus == Focus::Thread).then(|| state.ui.thread.clone()).flatten();
-            msgs.iter().rev().find(|m| m.author == me && !m.deleted && (thread.is_none() || m.reply_to == thread || Some(&m.id) == thread.as_ref()))
+            msgs.iter().rev().find(|m| {
+                m.author == me && !m.deleted && !m.is_call_event() && (thread.is_none() || m.reply_to == thread || Some(&m.id) == thread.as_ref())
+            })
         }
         None => None,
     };
@@ -424,6 +427,9 @@ fn own_message(s: &Session, p: &Value, newest: bool) -> Result<(ConversationId, 
     }
     if m.deleted {
         return Err(CommandError("that message was deleted".into()));
+    }
+    if m.is_call_event() {
+        return Err(CommandError("call events can't be edited or deleted".into()));
     }
     Ok((conv, m.clone()))
 }
@@ -2407,6 +2413,7 @@ fn queue_file(
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     };
     state.queue.push_back(ProviderRequest::SendFile {
         conversation: conv,
@@ -3297,23 +3304,197 @@ fn run_meeting_join(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     };
     let url = from_message
         .or_else(|| s.state().data.conversation(&conv).and_then(|c| c.meeting_url.clone()))
+        .or_else(|| s.state().ui.calls.active.get(&conv).and_then(|a| a.join_url.clone()))
         .ok_or_else(|| CommandError("no meeting to join here".into()))?;
     let url = openable(&url)?;
-    s.state_mut().ui.opened.push(url.clone());
-    Ok(json!({"url": url}))
+    let launched = crate::calls::launch_url(&url, s.state().ui.calls.prefs.launcher, s.state().ui.calls.has_teams_app);
+    s.state_mut().ui.opened.push(launched.clone());
+    Ok(json!({"url": launched}))
 }
 
 fn run_meeting_create(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let conv = conversation_arg(s, p)?;
-    let subject = opt_str(p, "subject")?.map(str::trim).filter(|x| !x.is_empty()).unwrap_or("Meeting").chars().take(200).collect();
-    s.state_mut().queue.push_back(ProviderRequest::CreateMeeting { conversation: conv, subject });
+    let default_subject = s
+        .state()
+        .data
+        .conversation(&conv)
+        .map(|c| crate::calls::default_meeting_subject(s.state(), c))
+        .unwrap_or_else(|| "Meeting".into());
+    let subject = opt_str(p, "subject")?.map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).unwrap_or(default_subject);
+    let subject: String = subject.chars().take(200).collect();
+    let reply_to = match opt_str(p, "replyTo")? {
+        Some(r) if !r.trim().is_empty() => Some(MessageId::new(r.trim())),
+        Some(_) => None,
+        None if s.state().ui.focus == Focus::Thread => s.state().ui.thread.clone(),
+        None => None,
+    };
+    let auto_join = opt_bool(p, "autoJoin")?.unwrap_or(false);
+    s.state_mut().queue.push_back(ProviderRequest::CreateMeeting { conversation: conv, subject, reply_to, auto_join });
     Ok(Value::Null)
 }
 
-fn run_call(_: &mut Session, _: &Value) -> Result<Value, CommandError> {
-    // Reached only when a provider offers calls; the provider protocol's call requests come with
-    // provider contract v1 (ROADMAP.md).
-    Err(CommandError("calls are not implemented in this build yet".into()))
+fn run_call(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let video = opt_bool(p, "video")?.unwrap_or(s.state().ui.calls.prefs.video);
+    // Explicit `people` list (Profile Card, Quick Switcher, `/call @name`) rings those people directly.
+    if let Some(arr) = p.get("people").and_then(Value::as_array) {
+        let me = s.state().data.me.clone();
+        let mut targets: Vec<PersonId> = Vec::new();
+        for item in arr {
+            let Some(id) = item.as_str().map(str::trim).filter(|x| !x.is_empty()) else {
+                return Err(CommandError("each person must be a non-empty id".into()));
+            };
+            let pid = PersonId::new(id);
+            if me.as_ref() != Some(&pid) && !targets.contains(&pid) {
+                targets.push(pid);
+            }
+        }
+        if targets.is_empty() {
+            return Err(CommandError("choose at least one other person to call".into()));
+        }
+        return start_ring_call(s, targets, video);
+    }
+
+    let conv = conversation_arg(s, p)?;
+    let conv_data = s.state().data.conversation(&conv).cloned().ok_or_else(|| CommandError("conversation not found".into()))?;
+
+    // Meeting chat: jump straight into its Teams meeting.
+    if conv_data.meeting
+        && let Some(url) = conv_data.meeting_url
+    {
+        let url = openable(&url)?;
+        let launched = crate::calls::launch_url(&url, s.state().ui.calls.prefs.launcher, s.state().ui.calls.has_teams_app);
+        s.state_mut().ui.opened.push(launched.clone());
+        return Ok(json!({"mode": "meeting", "url": launched}));
+    }
+
+    // Channel: Microsoft Teams cannot ring an entire channel; create a Teams meeting, post the Join
+    // card into the channel/thread, and launch Teams immediately for the initiator.
+    if conv_data.is_channel() {
+        let default_subject = crate::calls::default_meeting_subject(s.state(), &conv_data);
+        let subject = opt_str(p, "subject")?.map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).unwrap_or(default_subject);
+        let subject: String = subject.chars().take(200).collect();
+        let reply_to = match opt_str(p, "replyTo")? {
+            Some(r) if !r.trim().is_empty() => Some(MessageId::new(r.trim())),
+            Some(_) => None,
+            None if s.state().ui.focus == Focus::Thread => s.state().ui.thread.clone(),
+            None => None,
+        };
+        s.state_mut().queue.push_back(ProviderRequest::CreateMeeting {
+            conversation: conv,
+            subject,
+            reply_to,
+            auto_join: true,
+        });
+        return Ok(json!({"mode": "channelMeeting"}));
+    }
+
+    // 1:1 DM or Group chat: ring every other member natively in Teams via `/l/call/0/0?users=...`.
+    let me = s.state().data.me.clone();
+    let targets: Vec<PersonId> = conv_data.members.into_iter().filter(|m| me.as_ref() != Some(m)).collect();
+    if targets.is_empty() {
+        return Err(CommandError("no other participants in this chat to call".into()));
+    }
+    start_ring_call(s, targets, video)
+}
+
+fn start_ring_call(s: &mut Session, targets: Vec<PersonId>, video: bool) -> Result<Value, CommandError> {
+    let mut missing = std::collections::HashSet::new();
+    for id in &targets {
+        let has_email = s
+            .state()
+            .data
+            .people
+            .get(id)
+            .and_then(|p| p.email.as_deref())
+            .or_else(|| s.state().data.profiles.get(id).and_then(|pr| pr.user_principal_name.as_deref().or(pr.mail.as_deref())))
+            .and_then(crate::calls::valid_call_address)
+            .is_some();
+        if !has_email {
+            missing.insert(id.clone());
+        }
+    }
+    if missing.is_empty() {
+        crate::calls::finish_direct_call(s.state_mut(), &targets, video);
+        let url = s.state().ui.opened.last().cloned();
+        return Ok(json!({"mode": "ring", "video": video, "url": url}));
+    }
+    let state = s.state_mut();
+    for id in &missing {
+        if state.data.loading_profile.insert(id.clone()) {
+            state.queue.push_back(ProviderRequest::LoadProfile { person: id.clone() });
+        }
+    }
+    state.ui.calls.pending = Some(crate::calls::PendingCall { targets: targets.clone(), waiting: missing, video });
+    state.ui.notice = Some("Looking up contact details for call…".into());
+    Ok(json!({"mode": "ring", "video": video, "resolving": true}))
+}
+
+fn run_call_join(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    if let Some(alert_id) = opt_str(p, "alert")? {
+        let alert = s
+            .state()
+            .ui
+            .calls
+            .alerts
+            .iter()
+            .find(|a| a.id == alert_id)
+            .cloned()
+            .ok_or_else(|| CommandError("that call alert is no longer active".into()))?;
+        return join_alert(s, alert);
+    }
+    if opt_bool(p, "fromAlert")?.unwrap_or(false) {
+        let alert = s.state().ui.calls.alerts.first().cloned().ok_or_else(|| CommandError("no active call alert".into()))?;
+        return join_alert(s, alert);
+    }
+    run_meeting_join(s, p)
+}
+
+fn join_alert(s: &mut Session, alert: crate::calls::CallAlert) -> Result<Value, CommandError> {
+    let url = alert.join_url.as_deref().ok_or_else(|| CommandError("this call alert has no join link".into()))?;
+    let url = openable(url)?;
+    let launched = crate::calls::launch_url(&url, s.state().ui.calls.prefs.launcher, s.state().ui.calls.has_teams_app);
+    let state = s.state_mut();
+    state.ui.calls.dismissed.insert(alert.id.clone());
+    state.ui.calls.alerts.retain(|a| a.id != alert.id);
+    state.ui.opened.push(launched.clone());
+    Ok(json!({"url": launched, "alert": alert.id}))
+}
+
+fn run_call_dismiss(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let target = match opt_str(p, "alert")? {
+        Some(id) => Some(id.to_string()),
+        None => s.state().ui.calls.alerts.first().map(|a| a.id.clone()),
+    };
+    let Some(id) = target else { return Ok(Value::Null) };
+    let state = s.state_mut();
+    state.ui.calls.dismissed.insert(id.clone());
+    state.ui.calls.alerts.retain(|a| a.id != id);
+    Ok(json!({"dismissed": id}))
+}
+
+fn run_call_answer(_: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    // Reached only when a provider offers native call signaling (provider contract v1, ROADMAP.md).
+    Err(CommandError("answering native calls requires a call provider plug-in".into()))
+}
+
+fn run_calls_set(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
+    let mut prefs = s.state().ui.calls.prefs.clone();
+    if let Some(raw) = opt_str(p, "launcher")? {
+        prefs.launcher = crate::calls::CallLauncher::parse(raw)
+            .ok_or_else(|| CommandError("launcher must be auto, app, or web".into()))?;
+    }
+    if let Some(v) = opt_bool(p, "video")? {
+        prefs.video = v;
+    }
+    if let Some(v) = opt_bool(p, "callNotifications")? {
+        prefs.call_notifications = v;
+    }
+    if let Some(v) = opt_bool(p, "meetingReminders")? {
+        prefs.meeting_reminders = v;
+    }
+    s.state_mut().ui.calls.prefs = prefs.clone();
+    crate::calls::refresh_calendar_alerts(s.state_mut());
+    Ok(serde_json::to_value(prefs).unwrap_or(Value::Null))
 }
 
 // ---- settings, multi-account & authentication ----
@@ -4045,11 +4226,19 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "meeting.create",
         "New meeting",
-        "Make a meeting starting now, join it, and put its link in the message box to share.",
+        "Create a Teams meeting and post a Join card in this conversation (or open thread) without auto-joining.",
         Edits,
         Some(Capability::Meetings),
         true,
-        || props(json!({"conversation": {"type": "string"}, "subject": {"type": "string"}}), &[]),
+        || props(
+            json!({
+                "conversation": {"type": "string"},
+                "subject": {"type": "string"},
+                "replyTo": {"type": "string"},
+                "autoJoin": {"type": "boolean"}
+            }),
+            &[]
+        ),
         run_meeting_create,
         always
     ),
@@ -5095,13 +5284,82 @@ pub static COMMANDS: &[CommandSpec] = &[
     cmd!(
         "call.start",
         "Start a call",
-        "Call the people in the open conversation.",
+        "Ring people directly in Microsoft Teams (1:1/group chats or named people), or start and join a meeting in a channel.",
+        Edits,
+        Some(Capability::Meetings),
+        true,
+        || props(
+            json!({
+                "conversation": {"type": "string"},
+                "people": {"type": "array", "items": {"type": "string"}},
+                "video": {"type": "boolean"},
+                "subject": {"type": "string"},
+                "replyTo": {"type": "string"}
+            }),
+            &[]
+        ),
+        run_call,
+        always
+    ),
+    cmd!(
+        "call.join",
+        "Join call or meeting",
+        "Join an active call alert, an ongoing call, or a meeting link in the configured Teams client or browser.",
+        Edits,
+        None,
+        true,
+        || props(
+            json!({
+                "alert": {"type": "string"},
+                "fromAlert": {"type": "boolean"},
+                "conversation": {"type": "string"},
+                "message": {"type": "string"}
+            }),
+            &[]
+        ),
+        run_call_join,
+        always
+    ),
+    cmd!(
+        "call.dismiss",
+        "Dismiss call alert",
+        "Dismiss an active floating call or meeting alert (by `alert` id, or the top alert).",
+        Edits,
+        None,
+        false,
+        || props(json!({"alert": {"type": "string"}}), &[]),
+        run_call_dismiss,
+        always
+    ),
+    cmd!(
+        "call.answer",
+        "Answer incoming call",
+        "Answer a native incoming call inside Hallway (requires a call provider plug-in).",
         Edits,
         Some(Capability::Calls),
         true,
         optional_conversation,
-        run_call,
+        run_call_answer,
         has_conversation
+    ),
+    cmd!(
+        "calls.set",
+        "Call settings",
+        "Configure how Hallway launches Teams calls and meetings (`launcher`: auto|app|web, `video`, `callNotifications`, `meetingReminders`).",
+        Edits,
+        None,
+        true,
+        || props(
+            json!({
+                "launcher": {"type": "string", "enum": ["auto", "app", "web"]},
+                "video": {"type": "boolean"},
+                "callNotifications": {"type": "boolean"},
+                "meetingReminders": {"type": "boolean"}
+            }),
+            &[]
+        ),
+        run_calls_set,
+        always
     ),
     cmd!(
         "settings.open",

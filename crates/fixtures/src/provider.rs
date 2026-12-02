@@ -269,6 +269,7 @@ impl Provider for FixtureProvider {
                     edited: false,
                     deleted: false,
                     web_url: None,
+                    call_event: None,
                 };
                 self.scenario.messages.push(message.clone());
                 vec![ProviderEvent::MessagePosted { message, client_ref: Some(client_ref.clone()) }]
@@ -317,12 +318,14 @@ impl Provider for FixtureProvider {
                     detail: format!("Reminder set: {text} ({})", at.format("%Y-%m-%d %H:%M UTC")),
                 }]
             }
-            ProviderRequest::CreateMeeting { conversation, subject } => {
+            ProviderRequest::CreateMeeting { conversation, subject, reply_to, auto_join } => {
                 self.sent += 1;
                 vec![ProviderEvent::MeetingCreated {
                     conversation: conversation.clone(),
                     subject: subject.clone(),
-                    url: format!("https://meet.example/l/meetup-join/fixtures-{}", self.sent),
+                    url: format!("https://teams.microsoft.com/l/meetup-join/fixtures-{}", self.sent),
+                    reply_to: reply_to.clone(),
+                    auto_join: *auto_join,
                 }]
             }
             ProviderRequest::FindPeople { query } => {
@@ -454,6 +457,7 @@ impl Provider for FixtureProvider {
                     edited: false,
                     deleted: false,
                     web_url: None,
+                    call_event: None,
                 };
                 self.scenario.messages.push(message.clone());
                 vec![ProviderEvent::MessagePosted { message, client_ref: Some(client_ref.clone()) }]

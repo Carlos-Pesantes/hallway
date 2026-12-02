@@ -142,6 +142,9 @@ fn draw_dialogs(f: &mut Frame, area: Rect, body: Rect, view: &View, t: &Tokens, 
     if let Some(sv) = &view.settings {
         dialogs.push(settings_overlay(f, area, view, sv, t, pics));
     }
+    if !view.call_alerts.is_empty() && area.width >= NARROW {
+        dialogs.extend(call_alerts_overlay(f, area, &view.call_alerts, view.call_alerts_more, t, pics));
+    }
     if !dialogs.is_empty() {
         *pics.placements.borrow_mut() = under.into_iter().filter(|p| !dialogs.iter().any(|d| covered(p, *d))).collect();
     }
@@ -149,6 +152,82 @@ fn draw_dialogs(f: &mut Frame, area: Rect, body: Rect, view: &View, t: &Tokens, 
         pics.placements.borrow_mut().clear();
         viewer(f, body, image, t, pics);
     }
+}
+
+/// Calm floating top-right call and meeting alert cards in the terminal (zero layout shift,
+/// drawn over overlays, clickable via mouse and actionable via Alt+J / Alt+D).
+fn call_alerts_overlay(
+    f: &mut Frame,
+    area: Rect,
+    alerts: &[hallway_engine::CallAlertView],
+    more: usize,
+    t: &Tokens,
+    pics: &Pictures,
+) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    let w = area.width.saturating_sub(4).min(48);
+    if w < 24 || area.height < 6 {
+        return rects;
+    }
+    let mut y = area.y + 1;
+    let x = area.x + area.width.saturating_sub(w + 1);
+    for (idx, alert) in alerts.iter().enumerate() {
+        let h = 4u16;
+        if y + h > area.y + area.height.saturating_sub(1) {
+            break;
+        }
+        let rect = Rect { x, y, width: w, height: h };
+        f.render_widget(Clear, rect);
+        pics.mouse.cover(rect);
+        let heading = match alert.kind {
+            hallway_engine::CallAlertKind::CalendarReminder => "Meeting reminder",
+            hallway_engine::CallAlertKind::CallStarted => "Active call",
+            hallway_engine::CallAlertKind::MeetingInvite => "Meeting invite",
+        };
+        let title = if idx + 1 == alerts.len() && more > 0 { format!("{heading} (+{more} more)") } else { heading.to_string() };
+        let block = frame_block(&title, true, t);
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let iw = usize::from(inner.width);
+        let join_txt = if alert.can_join { " Join (Alt+J) " } else { " Open " };
+        let dismiss_txt = " Dismiss (Alt+D) ";
+        let line1 = Line::from(vec![
+            Span::styled(truncate(&alert.title, iw), t.bold()),
+        ]);
+        let detail_room = iw.saturating_sub(join_txt.width() + dismiss_txt.width() + 2);
+        let mut line2_spans = Vec::new();
+        if detail_room > 4 {
+            line2_spans.push(Span::styled(format!("{} ", truncate(&alert.detail, detail_room)), t.dim()));
+        }
+        let join_x = inner.x + u16::try_from(line2_spans.iter().map(Span::width).sum::<usize>()).unwrap_or(0);
+        line2_spans.push(Span::styled(join_txt, Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD)));
+        line2_spans.push(Span::raw(" "));
+        let dismiss_x = join_x + u16::try_from(join_txt.width() + 1).unwrap_or(0);
+        line2_spans.push(Span::styled(dismiss_txt, t.dim()));
+        let btn_y = inner.y + 1;
+        if alert.can_join {
+            pics.mouse.run(
+                Rect { x: join_x, y: btn_y, width: u16::try_from(join_txt.width()).unwrap_or(6), height: 1 },
+                "call.join",
+                serde_json::json!({"alert": alert.id}),
+            );
+        } else {
+            pics.mouse.run(
+                Rect { x: join_x, y: btn_y, width: u16::try_from(join_txt.width()).unwrap_or(6), height: 1 },
+                "nav.select",
+                serde_json::json!({"conversation": alert.conversation}),
+            );
+        }
+        pics.mouse.run(
+            Rect { x: dismiss_x, y: btn_y, width: u16::try_from(dismiss_txt.width()).unwrap_or(9), height: 1 },
+            "call.dismiss",
+            serde_json::json!({"alert": alert.id}),
+        );
+        f.render_widget(Paragraph::new(vec![line1, Line::from(line2_spans)]), inner);
+        rects.push(rect);
+        y += h;
+    }
+    rects
 }
 
 /// Cells an emoji takes in the picker's grid, with the space after it.
@@ -415,18 +494,31 @@ fn profile_overlay(f: &mut Frame, area: Rect, p: &hallway_engine::ProfileView, t
         lines.push(Line::raw(""));
     }
     let foot_y = inner.y + u16::try_from(lines.len()).unwrap_or(0);
+    let mut foot_spans = Vec::new();
+    let mut x = inner.x;
     if p.can_message {
-        lines.push(Line::from(vec![
-            Span::styled(" Message ", Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD)),
-            Span::raw("   "),
-            Span::styled(" Close (Esc) ", t.dim()),
-        ]));
-        pics.mouse.run(Rect { x: inner.x, y: foot_y, width: 9, height: 1 }, "chat.start", serde_json::json!({"people": [p.person]}));
-        pics.mouse.run(Rect { x: inner.x + 12, y: foot_y, width: 13, height: 1 }, "profile.close", serde_json::json!({}));
-    } else {
-        lines.push(Line::styled(" Close (Esc) ", t.dim()));
-        pics.mouse.run(Rect { x: inner.x, y: foot_y, width: 13, height: 1 }, "profile.close", serde_json::json!({}));
+        let lbl = " Message ";
+        let w = u16::try_from(lbl.width()).unwrap_or(9);
+        foot_spans.push(Span::styled(lbl, Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD)));
+        pics.mouse.run(Rect { x, y: foot_y, width: w, height: 1 }, "chat.start", serde_json::json!({"people": [p.person]}));
+        x += w;
+        foot_spans.push(Span::raw("  "));
+        x += 2;
     }
+    if p.can_call {
+        let lbl = " Call ";
+        let w = u16::try_from(lbl.width()).unwrap_or(6);
+        foot_spans.push(Span::styled(lbl, Style::new().fg(t.accent).add_modifier(Modifier::BOLD)));
+        pics.mouse.run(Rect { x, y: foot_y, width: w, height: 1 }, "call.start", serde_json::json!({"people": [p.person]}));
+        x += w;
+        foot_spans.push(Span::raw("  "));
+        x += 2;
+    }
+    let close_lbl = " Close (Esc) ";
+    let close_w = u16::try_from(close_lbl.width()).unwrap_or(13);
+    foot_spans.push(Span::styled(close_lbl, t.dim()));
+    pics.mouse.run(Rect { x, y: foot_y, width: close_w, height: 1 }, "profile.close", serde_json::json!({}));
+    lines.push(Line::from(foot_spans));
     f.render_widget(Paragraph::new(lines), inner);
     rect
 }
@@ -731,6 +823,17 @@ fn top_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens, pics: &Pictures) 
         pics.mouse.run(Rect { x: delete, width: 6, ..area }, &q.yes, serde_json::json!({"message": q.message, "confirm": true}));
         pics.mouse.run(Rect { x: delete + 8, width: 4, ..area }, &q.no, serde_json::json!({}));
         f.render_widget(Paragraph::new(line).alignment(Alignment::Right), area);
+    } else if area.width < NARROW
+        && let Some(alert) = view.call_alerts.first()
+    {
+        let text = format!(" {} · Alt+J Join ", truncate(&alert.title, usize::from(area.width / 2)));
+        let w = u16::try_from(text.width()).unwrap_or(0);
+        let x = area.x + area.width.saturating_sub(w);
+        pics.mouse.run(Rect { x, width: w, ..area }, "call.join", serde_json::json!({"alert": alert.id}));
+        f.render_widget(
+            Paragraph::new(Line::styled(text, Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD))).alignment(Alignment::Right),
+            area,
+        );
     } else if let Some(n) = &view.notice {
         let w = usize::from(area.width / 2);
         let text = format!("{}  ✕ ", truncate(n, w));
@@ -899,6 +1002,20 @@ fn row_mark(r: &SidebarRow, style: Style, t: &Tokens, covered: bool) -> Vec<Span
     }
 }
 
+fn sidebar_badge(r: &SidebarRow) -> String {
+    if r.active_call {
+        " [Call]".to_string()
+    } else if r.mentions > 0 {
+        format!(" {} ", r.mentions)
+    } else if r.unread > 0 && !r.muted {
+        " •".to_string()
+    } else if r.has_draft {
+        " ✎".to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Tokens, pics: &Pictures) {
     let mut block = Block::new().borders(Borders::RIGHT).border_style(Style::new().fg(if focused { t.border_focused } else { t.border }));
     if let Some(bg) = t.sidebar {
@@ -961,15 +1078,7 @@ fn sidebar(f: &mut Frame, area: Rect, sb: &SidebarView, focused: bool, t: &Token
         }
         for r in &s.rows {
             // Unread and selection also show as marks, not only as bold or colour (AGENTS.md rule 21).
-            let badge = if r.mentions > 0 {
-                format!(" {} ", r.mentions)
-            } else if r.unread > 0 && !r.muted {
-                " •".to_string()
-            } else if r.has_draft {
-                " ✎".to_string()
-            } else {
-                String::new()
-            };
+            let badge = sidebar_badge(r);
             let status_emoji = r.status_emoji.as_deref().map(|e| format!(" {e}")).unwrap_or_default();
             let room = w.saturating_sub(5 + badge.width() + status_emoji.width());
             let label = truncate(&r.label, room);
@@ -1425,6 +1534,23 @@ fn push_previews(m: &MessageRow, w: usize, t: &Tokens, pics: &Pictures, dst: &mu
 
 fn message_lines(m: &MessageRow, width: usize, t: &Tokens, pics: &Pictures, marks: &mut Vec<Mark>, taps: &mut Taps) -> Vec<Line<'static>> {
     use serde_json::json;
+    if let Some(ev) = &m.call_event {
+        let mut spans = vec![
+            Span::raw("  "),
+            Span::styled("▶ ", Style::new().fg(t.accent)),
+            Span::styled(ev.text.clone(), t.bold()),
+        ];
+        if let Some(detail) = &ev.detail {
+            spans.push(Span::styled(format!(" · {detail}"), t.dim()));
+        }
+        spans.push(Span::styled(format!("  {}", m.time), t.dim()));
+        if let (Some(label), Some(url)) = (&ev.action_label, &ev.action_url) {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(format!("[{label}]"), Style::new().fg(t.accent).add_modifier(Modifier::UNDERLINED)));
+            taps.push((0, whole("link.open", json!({"url": url}))));
+        }
+        return vec![Line::from(spans)];
+    }
     let mut out: Vec<Vec<Span<'static>>> = Vec::new();
     // Text starts right of the avatar (two rows tall, beside the name and the first line).
     let w = width.saturating_sub(2 + usize::from(AVATAR_INDENT));
@@ -1454,7 +1580,14 @@ fn message_lines(m: &MessageRow, width: usize, t: &Tokens, pics: &Pictures, mark
     for image in m.images.iter().filter(|i| !i.preview) {
         push_picture(image, w, t, pics, &mut out, marks, taps);
     }
-    if m.meeting.is_some() {
+    if let Some(card) = &m.meeting_card {
+        taps.push((out.len(), whole("meeting.join", json!({"message": m.id}))));
+        let key = if m.selected { "  [Join meeting · j]" } else { "  [Join meeting]" };
+        out.push(vec![
+            Span::styled(format!("▶ {} ", truncate(&card.subject, w.saturating_sub(24))), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)),
+            Span::styled(key, Style::new().fg(t.accent)),
+        ]);
+    } else if m.meeting.is_some() {
         taps.push((out.len(), whole("meeting.join", json!({"message": m.id}))));
         let key = if m.selected { "  j joins" } else { "" };
         out.push(vec![Span::styled("▶ Meeting", Style::new().fg(t.accent).add_modifier(Modifier::BOLD)), Span::styled(key, t.dim())]);
@@ -1827,10 +1960,11 @@ fn header(f: &mut Frame, area: Rect, title: &str, subtitle: Option<&str>, t: &To
 fn conversation(f: &mut Frame, area: Rect, tl: &TimelineView, c: &ComposerView, t: &Tokens, pics: &Pictures) {
     let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
     let [head, msgs, comp] = Layout::vertical([Constraint::Length(3), Constraint::Min(1), Constraint::Length(composer_height(c))]).areas(area);
-    let mut subtitle = match (&tl.subtitle, &tl.meeting) {
-        (Some(s), Some(_)) => Some(format!("{s} · meeting chat: j joins")),
-        (None, Some(_)) => Some("Meeting chat: j joins".to_string()),
-        (s, None) => s.clone(),
+    let mut subtitle = match (&tl.subtitle, &tl.meeting, &tl.active_call) {
+        (_, _, Some(ac)) => Some(if ac.can_join { format!("{} · j joins", ac.label) } else { ac.label.clone() }),
+        (Some(s), Some(_), None) => Some(format!("{s} · meeting chat: j joins")),
+        (None, Some(_), None) => Some("Meeting chat: j joins".to_string()),
+        (s, None, None) => s.clone(),
     };
     if tl.muted {
         subtitle = Some(match subtitle {
@@ -1845,13 +1979,45 @@ fn conversation(f: &mut Frame, area: Rect, tl: &TimelineView, c: &ComposerView, 
             None => pin,
         });
     }
-    header(f, head, &tl.title, subtitle.as_deref(), t);
-    if tl.meeting.is_some() {
+    let call_lbl = (head.width > 36 && !tl.call_label.is_empty() && tl.can_call).then(|| format!("[{}]", tl.call_label));
+    let meet_lbl = (head.width > 36 && tl.can_meet).then(|| "[Meet]".to_string());
+    let mut right_spans = Vec::new();
+    let mut total_w: u16 = 0;
+    if let Some(ref c) = call_lbl {
+        total_w += u16::try_from(c.width()).unwrap_or(0);
+        right_spans.push(Span::styled(c.clone(), Style::new().fg(t.accent).add_modifier(Modifier::BOLD)));
+    }
+    if let Some(ref m) = meet_lbl {
+        if !right_spans.is_empty() {
+            right_spans.push(Span::raw(" "));
+            total_w += 1;
+        }
+        total_w += u16::try_from(m.width()).unwrap_or(0);
+        right_spans.push(Span::styled(m.clone(), t.dim()));
+    }
+    let title = if total_w > 0 { truncate(&tl.title, usize::from(head.width.saturating_sub(total_w + 2))) } else { tl.title.clone() };
+    header(f, head, &title, subtitle.as_deref(), t);
+    // Right-aligned clickable Call / Meet buttons in the header row when room allows.
+    if !right_spans.is_empty() {
+        let start_x = head.x + head.width.saturating_sub(total_w);
+        f.render_widget(Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right), Rect { y: head.y, height: 1, ..head });
+        let mut bx = start_x;
+        if let Some(ref c) = call_lbl {
+            let cw = u16::try_from(c.width()).unwrap_or(0);
+            pics.mouse.run(Rect { x: bx, y: head.y, width: cw, height: 1 }, "call.start", serde_json::json!({"conversation": tl.conversation}));
+            bx += cw + 1;
+        }
+        if let Some(ref m) = meet_lbl {
+            let mw = u16::try_from(m.width()).unwrap_or(0);
+            pics.mouse.run(Rect { x: bx, y: head.y, width: mw, height: 1 }, "meeting.create", serde_json::json!({"conversation": tl.conversation}));
+        }
+    }
+    if tl.meeting.is_some() || tl.active_call.as_ref().is_some_and(|a| a.can_join) {
         pics.mouse.run(Rect { y: head.y + 1, height: 1, ..head }, "meeting.join", serde_json::json!({"conversation": tl.conversation}));
     } else if tl.pinned_count > 0 {
         pics.mouse.run(Rect { y: head.y + 1, height: 1, ..head }, "pinned.open", serde_json::json!({"conversation": tl.conversation}));
     } else if !tl.is_chat {
-        pics.mouse.run(Rect { y: head.y, height: 2, ..head }, "channel.details", serde_json::json!({"conversation": tl.conversation}));
+        pics.mouse.run(Rect { y: head.y + 1, height: 1, ..head }, "channel.details", serde_json::json!({"conversation": tl.conversation}));
     }
     if tl.loading {
         f.render_widget(Paragraph::new(Line::styled("Loading…", t.dim())).alignment(Alignment::Center), msgs);

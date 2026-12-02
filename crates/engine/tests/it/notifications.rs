@@ -45,6 +45,7 @@ fn arrive(h: &mut Harness, id: &str, conversation: &str, author: &PersonId, text
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     });
     m.id = MessageId::new(id);
     m.author = author.clone();

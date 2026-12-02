@@ -126,6 +126,13 @@ impl Builder {
 
     fn person(&mut self, id: &str, name: &str, presence: Presence) -> PersonId {
         let id = PersonId::new(id);
+        let handle: String = name
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '.' })
+            .collect::<String>()
+            .trim_matches('.')
+            .to_string();
         self.s.people.push(Person {
             id: id.clone(),
             display_name: name.into(),
@@ -134,6 +141,7 @@ impl Builder {
             status_text: None,
             status_expires_at: None,
             photo: None,
+            email: (!handle.is_empty()).then(|| format!("{handle}@example.test")),
         });
         id
     }
@@ -183,6 +191,7 @@ impl Builder {
             edited: false,
             deleted: false,
             web_url: None,
+            call_event: None,
         });
         id
     }

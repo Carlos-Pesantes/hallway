@@ -435,16 +435,32 @@ impl Alerts {
         let waiting = host.session.take_notifications();
         if let Some(n) = self.notifier.as_mut() {
             for w in waiting {
-                let note = hallway_notify::Note { key: w.conversation.to_string(), title: w.title, body: w.body, sound: w.sound };
+                let note = hallway_notify::Note {
+                    key: w.conversation.to_string(),
+                    title: w.title,
+                    body: w.body,
+                    sound: w.sound,
+                    action_label: w.action_label,
+                    action_url: w.action_url,
+                };
                 let outcome = n.show(&note);
                 if self.delivered != Some(outcome.is_ok()) {
                     self.delivered = Some(outcome.is_ok());
                     host.session.set_notification_delivery(outcome.map(|()| n.name()));
                 }
             }
-            // The desktop's notifications report clicks; open what was clicked.
-            for conversation in n.clicked() {
-                let _ = host.execute("nav.select", &serde_json::json!({"conversation": conversation}));
+            // The desktop's notifications report clicks; open what was clicked or launch Join URL.
+            for click in n.clicked_actions() {
+                match click {
+                    hallway_notify::Click::Conversation(conversation) => {
+                        let _ = host.execute("nav.select", &serde_json::json!({"conversation": conversation}));
+                    }
+                    hallway_notify::Click::OpenUrl(url) => {
+                        if let Err(e) = open_link(&url) {
+                            let _ = host.execute("notice.show", &serde_json::json!({"text": format!("couldn't open {url}: {e}")}));
+                        }
+                    }
+                }
             }
         }
         let badge = host.session.view().badge;
@@ -515,8 +531,8 @@ fn draw_once(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, host: &
     Ok(())
 }
 
-/// Hand an https link to the system's opener (the browser, or the app that owns the link). No
-/// shell is involved: the address is one argument.
+/// Hand an `https://` or `msteams://` link to the system's opener (the browser, or the installed
+/// Teams app). If `msteams://` fails to spawn, falls back to `https://`. No shell is involved.
 fn open_link(url: &str) -> Result<(), String> {
     let opener = if cfg!(target_os = "macos") {
         "open"
@@ -525,15 +541,27 @@ fn open_link(url: &str) -> Result<(), String> {
     } else {
         "xdg-open"
     };
-    let mut child = std::process::Command::new(opener)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{opener}: {e}"))?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    let try_open = |target: &str| -> Result<(), String> {
+        let mut child = std::process::Command::new(opener)
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{opener}: {e}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    };
+    match try_open(url) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(rest) = url.strip_prefix("msteams://") {
+                try_open(&format!("https://{rest}")).map_err(|e| format!("{err}; browser fallback failed: {e}"))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Copy `text` to the terminal's clipboard via OSC 52 (works locally and over SSH without

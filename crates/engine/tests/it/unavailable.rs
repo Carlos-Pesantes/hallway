@@ -8,9 +8,9 @@ fn features_no_provider_offers_are_listed_with_a_reason_and_refused() {
     let v = h.view();
     let calls = v.unavailable.iter().find(|u| u.capability == "calls").expect("calls listed as unavailable");
     assert!(!calls.reason.is_empty());
-    let info = h.session.commands().into_iter().find(|c| c.id == "call.start").unwrap();
+    let info = h.session.commands().into_iter().find(|c| c.id == "call.answer").unwrap();
     assert!(!info.enabled && info.reason.is_some());
-    let err = h.try_run("call.start", json!({})).unwrap_err();
+    let err = h.try_run("call.answer", json!({})).unwrap_err();
     assert!(err.contains("unavailable"));
 }
 

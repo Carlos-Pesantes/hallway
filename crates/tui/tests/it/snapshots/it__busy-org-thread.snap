@@ -3,7 +3,7 @@ source: crates/tui/tests/it/main.rs
 expression: "render_text(&host.session.view(), 120, 32)"
 ---
  Fixtures: busy-org  ·  Sam Rivera (Available)  [Set status]
-  Jump to…  Ctrl+K           │ #standup                                   │ Thread                              Close ✕
+  Jump to…  Ctrl+K           │ #standup                 [Meet now] [Meet] │ Thread                              Close ✕
   Unreads  10                │ Platform › standup · 13 members            │ #standup
   Threads                    │                                            │
                              │ ───────────────── Today ─────────────────  │    GK  Greta Kestrel  05:13

@@ -29,6 +29,19 @@ pub struct Note {
     pub title: String,
     pub body: String,
     pub sound: bool,
+    /// Optional primary action button label (e.g. `"Join"` on call alerts).
+    pub action_label: Option<String>,
+    /// Optional URL to open directly when the user invokes the action button.
+    pub action_url: Option<String>,
+}
+
+/// What the person clicked on a notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Click {
+    /// Open this conversation (`Note::key`).
+    Conversation(String),
+    /// Open this call/meeting URL directly from the notification's action button.
+    OpenUrl(String),
 }
 
 /// Somewhere notifications show.
@@ -48,6 +61,12 @@ pub trait Notifier {
     /// Keys of the notifications the person clicked since the last call, oldest first.
     fn clicked(&mut self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Rich clicks (including direct action buttons like `"Join"`), oldest first.
+    /// Default implementation wraps [`Notifier::clicked`] as conversation opens.
+    fn clicked_actions(&mut self) -> Vec<Click> {
+        self.clicked().into_iter().map(Click::Conversation).collect()
     }
 }
 

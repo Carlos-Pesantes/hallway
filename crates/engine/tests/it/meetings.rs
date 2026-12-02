@@ -1,24 +1,248 @@
-use hallway_engine::TimelineRow;
+use hallway_engine::{CallAlertKind, TimelineRow};
 use hallway_fixtures::Scenario;
-use hallway_model::ConversationId;
+use hallway_model::{CallEvent, ConversationId, Message, MessageId};
+use hallway_provider::ProviderEvent;
 use serde_json::json;
 
 use crate::support::{Harness, message_bodies};
 
 #[test]
-fn a_new_meeting_opens_and_its_link_waits_in_the_box_to_be_shared() {
+fn slash_meet_posts_a_join_card_without_auto_joining() {
     let mut h = Harness::new("new-user");
     h.run("composer.setText", json!({"text": "/meet Kiln review"}));
     h.run("composer.send", json!({}));
-    let opened = h.session.take_opened();
-    assert_eq!(opened.len(), 1, "joining starts at once");
-    let draft = h.view().composer.unwrap().draft;
-    assert!(draft.starts_with("Kiln review: https://"), "{draft}");
-    h.run("composer.send", json!({}));
-    let shared = h.view().timeline.unwrap().rows.into_iter().any(|r| matches!(r, TimelineRow::Message(m) if m.meeting.is_some()));
-    assert!(shared, "the posted link reads as a meeting");
+    assert!(h.session.take_opened().is_empty(), "/meet does not auto-join");
+    let rows = h.view().timeline.unwrap().rows;
+    let card = rows.iter().find_map(|r| match r {
+        TimelineRow::Message(m) => m.meeting_card.clone().map(|c| (m.id.clone(), c)),
+        _ => None,
+    });
+    let (msg_id, card) = card.expect("a structured meeting card was posted");
+    assert_eq!(card.subject, "Kiln review");
+    assert!(card.url.contains("meetup-join"));
     let bodies = message_bodies(&h.view());
     assert!(bodies.iter().any(|b| b.contains("Kiln review")));
+    // Explicit Join opens the meeting URL.
+    h.run("meeting.join", json!({"message": msg_id}));
+    let opened = h.session.take_opened();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].contains("meetup-join"));
+}
+
+#[test]
+fn slash_call_in_dm_rings_in_teams_and_respects_launcher_setting() {
+    let mut h = Harness::new("busy-org");
+    let dm = h
+        .provider
+        .scenario()
+        .conversations
+        .iter()
+        .find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting)
+        .unwrap()
+        .id
+        .clone();
+    h.open(dm.as_str());
+    h.run("composer.setText", json!({"text": "/call"}));
+    h.run("composer.send", json!({}));
+    let opened = h.session.take_opened();
+    assert_eq!(opened.len(), 1, "direct call launches Teams");
+    assert!(opened[0].starts_with("https://teams.microsoft.com/l/call/0/0?users="), "{}", opened[0]);
+    assert!(!opened[0].contains("withVideo=true"));
+
+    // With an OS Teams app handler detected, Auto rewrites to msteams://.
+    h.session.set_has_teams_app(true);
+    h.run("composer.setText", json!({"text": "/call video"}));
+    h.run("composer.send", json!({}));
+    let opened = h.session.take_opened();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].starts_with("msteams://teams.microsoft.com/l/call/0/0?users="), "{}", opened[0]);
+    assert!(opened[0].contains("withVideo=true"));
+
+    // Switching launcher to web keeps https:// even when desktop app is detected.
+    h.run("calls.set", json!({"launcher": "web"}));
+    h.run("call.start", json!({}));
+    let opened = h.session.take_opened();
+    assert!(opened[0].starts_with("https://teams.microsoft.com/l/call/0/0?users="), "{}", opened[0]);
+}
+
+#[test]
+fn slash_call_in_channel_posts_meeting_card_and_auto_joins() {
+    let mut h = Harness::new("busy-org");
+    let chan = h.provider.scenario().conversations.iter().find(|c| c.is_channel()).unwrap().id.clone();
+    h.open(chan.as_str());
+    h.run("composer.setText", json!({"text": "/call Standup"}));
+    h.run("composer.send", json!({}));
+    let opened = h.session.take_opened();
+    assert_eq!(opened.len(), 1, "channel /call auto-joins the initiator");
+    assert!(opened[0].contains("meetup-join"));
+    let has_card = h
+        .view()
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .any(|r| matches!(r, TimelineRow::Message(m) if m.meeting_card.as_ref().is_some_and(|c| c.subject == "Standup")));
+    assert!(has_card, "channel /call also posts a Join Meeting card");
+}
+
+#[test]
+fn call_with_missing_email_resolves_profile_then_rings() {
+    let mut s = Scenario::load("busy-org").unwrap();
+    let dm = s.conversations.iter().find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting).unwrap().clone();
+    let target = dm.members.iter().find(|id| *id != &s.me).unwrap().clone();
+    for p in &mut s.people {
+        if p.id == target {
+            p.email = None;
+        }
+    }
+    let mut h = Harness::with(s);
+    h.open(dm.id.as_str());
+    h.run("call.start", json!({}));
+    let opened = h.session.take_opened();
+    assert_eq!(opened.len(), 1, "LoadProfile resolved email and launched the ring call");
+    assert!(opened[0].contains("teams.microsoft.com/l/call/0/0?users="));
+    assert!(opened[0].contains("@example.test"));
+}
+
+#[test]
+fn call_events_track_active_call_without_false_unreads_and_clear_on_end() {
+    let mut h = Harness::new("busy-org");
+    let dm = h
+        .provider
+        .scenario()
+        .conversations
+        .iter()
+        .find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting)
+        .unwrap()
+        .clone();
+    let other = dm.members.iter().find(|m| *m != &h.provider.scenario().me).unwrap().clone();
+    h.open(dm.id.as_str());
+    let now = h.provider.scenario().now;
+    let started = Message {
+        id: MessageId::new("sys-call-start"),
+        conversation: dm.id.clone(),
+        author: other.clone(),
+        sent: now + chrono::Duration::minutes(2),
+        body: String::new(),
+        reply_to: None,
+        quotes: None,
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: false,
+        web_url: Some("https://teams.microsoft.com/l/meetup-join/19%3alive/0".into()),
+        call_event: Some(CallEvent::Started {
+            call_id: Some("call-1".into()),
+            call_type: Some("call".into()),
+            initiator: Some(other.clone()),
+        }),
+    };
+    h.session.apply(ProviderEvent::MessagePosted { message: started, client_ref: None });
+    let v = h.view();
+    assert!(v.timeline.as_ref().unwrap().active_call.is_some(), "timeline shows active call");
+    assert!(!v.call_alerts.is_empty(), "live started call raises a calm alert");
+    assert_eq!(v.call_alerts[0].kind, CallAlertKind::CallStarted);
+
+    // Call ends -> clears active call and CallStarted alert.
+    let ended = Message {
+        id: MessageId::new("sys-call-end"),
+        conversation: dm.id.clone(),
+        author: other.clone(),
+        sent: now + chrono::Duration::minutes(5),
+        body: String::new(),
+        reply_to: None,
+        quotes: None,
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: false,
+        web_url: None,
+        call_event: Some(CallEvent::Ended {
+            call_id: Some("call-1".into()),
+            call_type: Some("call".into()),
+            duration_seconds: Some(185),
+            participants: vec![other, h.provider.scenario().me.clone()],
+        }),
+    };
+    h.session.apply(ProviderEvent::MessagePosted { message: ended, client_ref: None });
+    let v = h.view();
+    assert!(v.timeline.as_ref().unwrap().active_call.is_none(), "active call clears on end");
+    assert!(v.call_alerts.is_empty(), "CallStarted alert clears on end");
+    let has_end_row = v
+        .timeline
+        .unwrap()
+        .rows
+        .into_iter()
+        .any(|r| matches!(r, TimelineRow::Message(m) if m.call_event.as_ref().is_some_and(|e| e.detail.as_deref() == Some("3m 05s · 2 participants"))));
+    assert!(has_end_row, "call ended row formats duration and participants");
+}
+
+#[test]
+fn starting_calendar_meeting_raises_alert_and_os_notification_only_when_unfocused() {
+    let mut s = Scenario::load("new-user").unwrap();
+    let cal_id = ConversationId::new("19:meeting_soon@thread.v2");
+    s.conversations.push(hallway_model::Conversation {
+        id: cal_id.clone(),
+        kind: hallway_model::ConversationKind::Group,
+        name: Some("Sprint planning".into()),
+        members: vec![s.me.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some("https://teams.microsoft.com/l/meetup-join/19%3asprint/0".into()),
+        meeting_at: Some(s.now + chrono::Duration::minutes(1)),
+        primary: false,
+        meeting: true,
+        last_message: None,
+    });
+    let mut h = Harness::with(s);
+    let v = h.view();
+    assert_eq!(v.call_alerts.len(), 1);
+    assert_eq!(v.call_alerts[0].title, "Sprint planning");
+    assert_eq!(v.call_alerts[0].kind, CallAlertKind::CalendarReminder);
+    // Window is focused -> no duplicate OS notification.
+    assert!(h.session.take_notifications().is_empty(), "focused window does not double-notify OS");
+
+    // Joining from the alert opens the meeting and dismisses the alert.
+    h.run("call.join", json!({"fromAlert": true}));
+    assert_eq!(h.session.take_opened().len(), 1);
+    assert!(h.view().call_alerts.is_empty());
+
+    // When unfocused, an incoming meeting invite raises both an alert and an OS notification with Join action.
+    h.run("app.window", json!({"focused": false, "visible": true}));
+    let conv = h.provider.scenario().conversations[0].id.clone();
+    let other = h.provider.scenario().people.iter().find(|p| p.id != h.provider.scenario().me).unwrap().id.clone();
+    let invite = Message {
+        id: MessageId::new("m-invite"),
+        conversation: conv.clone(),
+        author: other,
+        sent: h.provider.scenario().now + chrono::Duration::minutes(1),
+        body: "Quick sync: https://teams.microsoft.com/l/meetup-join/19%3async/0".into(),
+        reply_to: None,
+        quotes: None,
+        mentions: vec![h.provider.scenario().me.clone()],
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: false,
+        web_url: None,
+        call_event: None,
+    };
+    h.session.apply(ProviderEvent::MessagePosted { message: invite, client_ref: None });
+    assert_eq!(h.view().call_alerts.len(), 1);
+    let notes = h.session.take_notifications();
+    assert!(notes.iter().any(|n| n.action_label.as_deref() == Some("Join") && n.action_url.as_deref().is_some_and(|u| u.contains("meetup-join"))));
+    h.run("call.dismiss", json!({}));
+    assert!(h.view().call_alerts.is_empty());
 }
 
 #[test]

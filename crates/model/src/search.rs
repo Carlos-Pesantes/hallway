@@ -155,6 +155,7 @@ mod tests {
             edited: false,
             deleted: false,
             web_url: None,
+            call_event: None,
         }
     }
 

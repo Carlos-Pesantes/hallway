@@ -59,6 +59,7 @@ fn backspace_after_a_full_name_mention_shortens_to_first_name_and_keeps_the_ment
         status_text: None,
         status_expires_at: None,
         photo: None,
+        email: None,
     };
     s.people.push(three_word.clone());
     s.conversations[0].members.push(three_word.id.clone());
@@ -153,6 +154,7 @@ fn channel_mentions_render_with_slug_names_and_hash_autocomplete_notifies_curren
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     });
     let mut h = Harness::with(s);
     h.open("c-tech-lead");

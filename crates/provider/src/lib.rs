@@ -240,8 +240,18 @@ pub enum ProviderRequest {
     /// the next `watchPresence` replaces the list. A provider with live updates subscribes; one
     /// without checks now and then.
     WatchPresence { people: Vec<PersonId> },
-    /// A meeting starting now, to share in `conversation`. Answered by `meetingCreated`.
-    CreateMeeting { conversation: ConversationId, subject: String },
+    /// A meeting starting now, to share in `conversation` (optionally in thread `reply_to`).
+    /// When `auto_join` is true, the initiator also launches the meeting immediately.
+    /// Answered by `meetingCreated`.
+    #[serde(rename_all = "camelCase")]
+    CreateMeeting {
+        conversation: ConversationId,
+        subject: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
+        #[serde(default)]
+        auto_join: bool,
+    },
     /// Keep what the person sees current: `open` (the conversation on screen) above all, the
     /// rest of their conversations less often, more slowly the less present they are
     /// (`activity`). New and changed messages come as `messagePosted` and `messageChanged`,
@@ -399,8 +409,17 @@ pub enum ProviderEvent {
     Image { id: ImageId, media_type: Option<String>, bytes: Vec<u8> },
     /// Messages matching search `id`; their people come in a `people` event first.
     SearchResults { id: u64, messages: Vec<Message> },
-    /// A meeting was made: its join link, to share in `conversation`.
-    MeetingCreated { conversation: ConversationId, subject: String, url: String },
+    /// A meeting was made: its join link, to share in `conversation` (optionally in `reply_to`).
+    #[serde(rename_all = "camelCase")]
+    MeetingCreated {
+        conversation: ConversationId,
+        subject: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<MessageId>,
+        #[serde(default)]
+        auto_join: bool,
+    },
     /// Whether chats older than those listed remain, for `moreChats`.
     ChatHistory { more: bool },
     /// The chat `startChat` asked for (`client_ref`), already reported in `conversations`.

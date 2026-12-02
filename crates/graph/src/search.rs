@@ -123,6 +123,7 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
         let email = r.from.and_then(|f| f.email_address);
         let name = email.as_ref().and_then(|e| e.name.clone()).filter(|n| !n.trim().is_empty());
         let address = email.and_then(|e| e.address).unwrap_or_default().trim().to_lowercase();
+        let email_val = (!address.is_empty()).then(|| address.clone());
         let key = if !address.is_empty() {
             address
         } else if let Some(n) = &name {
@@ -142,6 +143,7 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
                 status_text: None,
                 status_expires_at: None,
                 photo: None,
+                email: email_val,
             });
         }
         // Prefer a full body when Graph includes it; otherwise clean Microsoft Search's summary
@@ -174,6 +176,7 @@ pub fn hits(answer: Answer) -> (Vec<Message>, Vec<Person>) {
             edited: false,
             deleted: false,
             web_url,
+            call_event: None,
         });
     }
     (messages, people)

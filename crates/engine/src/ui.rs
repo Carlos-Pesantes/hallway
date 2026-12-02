@@ -317,6 +317,8 @@ pub(crate) struct Ui {
     /// What notifies, and the notifications waiting for the front-end.
     pub(crate) notify: crate::notify::NotifyPrefs,
     pub(crate) outbox: crate::notify::Outbox,
+    /// Calls and meetings preferences, active calls, pending UPN resolution, and calm floating alerts.
+    pub(crate) calls: crate::calls::CallState,
 }
 
 /// Text typing turned into an emoji or live Markdown: in which box, the draft and cursor before

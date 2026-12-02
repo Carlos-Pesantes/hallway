@@ -209,16 +209,30 @@ impl ChatApp {
                 n.on_input();
             }
             for w in waiting {
-                let note = hallway_notify::Note { key: w.conversation.to_string(), title: w.title, body: w.body, sound: w.sound };
+                let note = hallway_notify::Note {
+                    key: w.conversation.to_string(),
+                    title: w.title,
+                    body: w.body,
+                    sound: w.sound,
+                    action_label: w.action_label,
+                    action_url: w.action_url,
+                };
                 let outcome = n.show(&note);
                 if self.delivered != Some(outcome.is_ok()) {
                     self.delivered = Some(outcome.is_ok());
                     self.host.session.set_notification_delivery(outcome.map(|()| n.name()));
                 }
             }
-            for conversation in n.clicked() {
-                let _ = self.host.execute("nav.select", &json!({"conversation": conversation}));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            for click in n.clicked_actions() {
+                match click {
+                    hallway_notify::Click::Conversation(conversation) => {
+                        let _ = self.host.execute("nav.select", &json!({"conversation": conversation}));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                    hallway_notify::Click::OpenUrl(url) => {
+                        ctx.open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
             }
         }
         let badge = self.host.session.view().badge;

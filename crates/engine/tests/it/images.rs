@@ -162,6 +162,7 @@ fn a_document_preview_is_not_treated_as_a_sent_picture_for_open_or_notifications
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     };
     h.session.apply(hallway_provider::ProviderEvent::MessagePosted { message: posted, client_ref: None });
     h.session.settle(&mut h.provider);

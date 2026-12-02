@@ -1131,17 +1131,28 @@ fn the_sidebar_is_kept_in_the_apps_own_onedrive_folder() {
 }
 
 #[test]
-fn a_meeting_is_made_through_online_meetings_and_its_link_offered() {
+fn a_meeting_is_made_through_online_meetings_and_posted_without_auto_joining() {
     let made = json!({"id": "om1", "joinWebUrl": "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"});
-    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/me/onlineMeetings", 201, &made.to_string());
+    let posted = json!({
+        "id": "m-meet-1",
+        "messageType": "message",
+        "createdDateTime": "2026-11-24T15:30:05Z",
+        "from": {"user": {"id": "u-me", "displayName": "Me"}},
+        "body": {"contentType": "html", "content": "Glaze test: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"}
+    });
+    let transport = tenant()
+        .on(Method::Post, "markChatReadForUser", 204, "")
+        .on(Method::Post, "/me/onlineMeetings", 201, &made.to_string())
+        .on(Method::Post, "/chats/c-group/messages", 201, &posted.to_string());
     let mut r = Run::new(transport, Some(tokens(60)));
     r.run("nav.select", json!({"conversation": "c-group"}));
     r.run("meeting.create", json!({"subject": "Glaze test"}));
     let body: serde_json::Value = serde_json::from_str(&r.requests_to("/me/onlineMeetings")[0].body_text()).unwrap();
     assert_eq!(body["subject"], "Glaze test");
+    assert_eq!(body["lobbyBypassSettings"]["scope"], "organization");
     assert!(body["startDateTime"].as_str().is_some_and(|s| s.starts_with("2026-11-24T15:30")));
-    assert!(r.view().composer.unwrap().draft.contains("meetup-join"));
-    assert_eq!(r.session.take_opened().len(), 1);
+    assert!(r.session.take_opened().is_empty(), "/meet posts the card without auto-joining");
+    assert!(!r.requests_to("/chats/c-group/messages").is_empty(), "meeting link is posted automatically");
 }
 
 #[test]
@@ -1822,4 +1833,88 @@ fn calendar_403_does_not_fail_listing() {
     let v = r.view();
     assert!(v.notice.is_none(), "missing Calendars.Read stays quiet: {:?}", v.notice);
     assert!(row(&v, "c-dm").is_some(), "chats still load");
+}
+
+#[test]
+fn graph_call_system_events_and_member_email_direct_ring_work() {
+    let chats = json!({"value": [
+        {
+            "id": "c-dm",
+            "chatType": "oneOnOne",
+            "members": [
+                {"userId": "u-me", "displayName": "Me", "email": "me@contoso.test"},
+                {"userId": "u-bo", "displayName": "Bo Lindqvist", "email": "bo@contoso.test"}
+            ],
+            "viewpoint": {"lastMessageReadDateTime": "2026-11-24T15:00:00Z"}
+        }
+    ]});
+    let dm_msgs = json!({"value": [
+        {
+            "id": "ev-start",
+            "messageType": "systemEventMessage",
+            "createdDateTime": "2026-11-24T15:20:00Z",
+            "eventDetail": {
+                "@odata.type": "#microsoft.graph.callStartedEventMessageDetail",
+                "callId": "call-42",
+                "callEventType": "call",
+                "initiator": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}}
+            }
+        },
+        {
+            "id": "ev-end",
+            "messageType": "systemEventMessage",
+            "createdDateTime": "2026-11-24T15:25:00Z",
+            "eventDetail": {
+                "@odata.type": "#microsoft.graph.callEndedEventMessageDetail",
+                "callId": "call-42",
+                "callEventType": "call",
+                "callDuration": "PT5M12S",
+                "callParticipants": [
+                    {"participant": {"user": {"id": "u-bo", "displayName": "Bo Lindqvist"}}},
+                    {"participant": {"user": {"id": "u-me", "displayName": "Me"}}}
+                ]
+            }
+        },
+        {
+            "id": "ev-rec",
+            "messageType": "systemEventMessage",
+            "createdDateTime": "2026-11-24T15:26:00Z",
+            "eventDetail": {
+                "@odata.type": "#microsoft.graph.callRecordingEventMessageDetail",
+                "callId": "call-42",
+                "callRecordingDisplayName": "Kiln sync recording",
+                "callRecordingDuration": "PT5M12S",
+                "callRecordingStatus": "success",
+                "callRecordingUrl": "https://contoso.sharepoint.com/recordings/kiln.mp4"
+            }
+        }
+    ]});
+    let transport = tenant()
+        .once(Method::Get, "/me/chats?$expand=members,lastMessagePreview", Ok(Response::new(200, chats.to_string())))
+        .once(Method::Get, "/chats/c-dm/messages", Ok(Response::new(200, dm_msgs.to_string())))
+        .on(Method::Post, "markChatReadForUser", 204, "");
+    let mut r = Run::new(transport, Some(tokens(60)));
+    r.run("nav.select", json!({"conversation": "c-dm"}));
+
+    // Call system events appear in the timeline and never cause false unread counts.
+    assert_eq!(row(&r.view(), "c-dm").map(|x| x.unread), Some(0));
+    let tl = r.view().timeline.unwrap();
+    let events: Vec<_> = tl
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            hallway_engine::TimelineRow::Message(m) => m.call_event.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 3, "started, ended, and recording events rendered");
+    assert_eq!(events[0].text, "Bo Lindqvist started a call");
+    assert_eq!(events[1].detail.as_deref(), Some("5m 12s · 2 participants"));
+    assert_eq!(events[2].action_url.as_deref(), Some("https://contoso.sharepoint.com/recordings/kiln.mp4"));
+
+    // Calling in the DM uses Member.email directly without extra /users lookups.
+    r.run("call.start", json!({}));
+    let opened = r.session.take_opened();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0], "https://teams.microsoft.com/l/call/0/0?users=bo@contoso.test&source=hallway");
 }

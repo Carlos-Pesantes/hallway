@@ -1,7 +1,7 @@
 //! Graph's resources to the engine's model.
 
 use chrono::{DateTime, Utc};
-use hallway_model::{ConversationId, Message, MessageId, Person, PersonId, Presence, Reaction};
+use hallway_model::{CallEvent, ConversationId, Message, MessageId, Person, PersonId, Presence, Reaction};
 
 use crate::body;
 use crate::wire;
@@ -24,6 +24,7 @@ pub fn author(from: &wire::From) -> Option<Person> {
         status_text: None,
         status_expires_at: None,
         photo,
+        email: None,
     })
 }
 
@@ -58,11 +59,11 @@ fn custom_reaction(r: &wire::Reaction, by: PersonId) -> Reaction {
     Reaction { emoji: format!(":{name}:"), by: vec![by], custom: true, image }
 }
 
-/// A message, and the people named on it. `None` for what is not a person's message (system
-/// events) or has no author or time.
+/// A message, and the people named on it. `None` for non-call system events or messages without
+/// an author or timestamp.
 pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Option<&str>) -> Option<(Message, Vec<Person>)> {
     if m.message_type.as_deref().is_some_and(|t| t != "message") {
-        return None;
+        return call_event_message(conversation, m, root);
     }
     let sent: DateTime<Utc> = m.created_date_time?;
     let author = author(m.from.as_ref()?)?;
@@ -90,6 +91,7 @@ pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Optio
                     status_text: None,
                     status_expires_at: None,
                     photo,
+                    email: None,
                 });
             }
         } else if let Some(conv) = mentioned.conversation.as_ref() {
@@ -160,8 +162,132 @@ pub fn message(conversation: &ConversationId, m: &wire::ChatMessage, root: Optio
         edited: m.last_edited_date_time.is_some() && !deleted,
         deleted,
         web_url: m.web_url.clone().filter(|u| u.starts_with("https://")),
+        call_event: None,
     };
     Some((message, people))
+}
+
+/// Map a Graph `systemEventMessage` carrying a call/meeting `eventDetail` into a structured
+/// `Message` with `call_event` set; all other system events return `None`.
+fn call_event_message(conversation: &ConversationId, m: &wire::ChatMessage, root: Option<&str>) -> Option<(Message, Vec<Person>)> {
+    let detail = m.event_detail.as_ref()?;
+    let odata = detail.odata_type.as_deref()?;
+    let sent: DateTime<Utc> = m.created_date_time?;
+    let mut people = Vec::new();
+    let initiator = detail.initiator.as_ref().and_then(author);
+    if let Some(ref p) = initiator {
+        people.push(p.clone());
+    }
+    let author_id = initiator.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| PersonId::new("system"));
+    let call_id = detail.call_id.clone().filter(|s| !s.trim().is_empty());
+    let call_type = detail.call_event_type.clone().filter(|s| !s.trim().is_empty());
+    let call_event = match odata {
+        "#microsoft.graph.callStartedEventMessageDetail" => {
+            CallEvent::Started { call_id, call_type, initiator: initiator.map(|p| p.id) }
+        }
+        "#microsoft.graph.callEndedEventMessageDetail" => {
+            let mut participants = Vec::new();
+            for entry in &detail.call_participants {
+                if let Some(p) = entry.participant.as_ref().and_then(author) {
+                    if !participants.contains(&p.id) {
+                        participants.push(p.id.clone());
+                    }
+                    if !people.iter().any(|existing| existing.id == p.id) {
+                        people.push(p);
+                    }
+                }
+            }
+            CallEvent::Ended {
+                call_id,
+                call_type,
+                duration_seconds: detail.call_duration.as_deref().and_then(parse_iso_duration_seconds),
+                participants,
+            }
+        }
+        "#microsoft.graph.callRecordingEventMessageDetail" => {
+            if detail.call_recording_status.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("failure") || s.eq_ignore_ascii_case("initial")) {
+                return None;
+            }
+            CallEvent::Recording {
+                call_id,
+                name: detail.call_recording_display_name.clone().filter(|s| !s.trim().is_empty()),
+                duration_seconds: detail.call_recording_duration.as_deref().and_then(parse_iso_duration_seconds),
+                url: detail.call_recording_url.clone().filter(|u| u.starts_with("https://")),
+            }
+        }
+        "#microsoft.graph.callTranscriptEventMessageDetail" => CallEvent::Transcript {
+            call_id,
+            url: detail.call_transcript_url.clone().filter(|u| u.starts_with("https://")),
+        },
+        _ => return None,
+    };
+    let message = Message {
+        id: MessageId::new(m.id.clone()),
+        conversation: conversation.clone(),
+        author: author_id,
+        sent,
+        body: String::new(),
+        reply_to: root.or(m.reply_to_id.as_deref()).filter(|r| *r != m.id).map(MessageId::new),
+        quotes: None,
+        mentions: Vec::new(),
+        channel_mentions: Vec::new(),
+        reactions: Vec::new(),
+        images: Vec::new(),
+        attachments: Vec::new(),
+        edited: false,
+        deleted: m.deleted_date_time.is_some(),
+        web_url: m.web_url.clone().filter(|u| u.starts_with("https://")),
+        call_event: Some(call_event),
+    };
+    Some((message, people))
+}
+
+/// Parse an ISO-8601 duration such as `"PT12M34S"`, `"PT1H2M3.5S"`, or `"P1DT2H"` into whole seconds.
+pub fn parse_iso_duration_seconds(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let rest = s.strip_prefix('P')?;
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    let mut total: u64 = 0;
+    let mut any = false;
+    let mut num = String::new();
+    for ch in date_part.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else {
+            let v: u64 = num.parse().ok()?;
+            num.clear();
+            let mult = match ch {
+                'D' => 86_400,
+                'W' => 604_800,
+                _ => return None,
+            };
+            total = total.checked_add(v.checked_mul(mult)?)?;
+            any = true;
+        }
+    }
+    if let Some(tp) = time_part {
+        for ch in tp.chars() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+            } else {
+                let whole_str = num.split('.').next().unwrap_or("");
+                let v: u64 = whole_str.parse().ok()?;
+                num.clear();
+                let mult = match ch {
+                    'H' => 3_600,
+                    'M' => 60,
+                    'S' => 1,
+                    _ => return None,
+                };
+                total = total.checked_add(v.checked_mul(mult)?)?;
+                any = true;
+            }
+        }
+    }
+    any.then_some(total)
 }
 
 pub fn presence(availability: Option<&str>) -> Presence {

@@ -751,6 +751,92 @@ pub fn draw(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
     if let Some(p) = &view.pinned {
         pinned_modal(ui, p, theme, actions);
     }
+    if !view.call_alerts.is_empty() {
+        call_alerts_overlay(ui, &view.call_alerts, view.call_alerts_more, theme, actions);
+    }
+}
+
+/// Calm floating top-right call and meeting alerts (`Order::Foreground`): zero layout shift,
+/// never steals keyboard focus, visible regardless of which view or modal is open.
+fn call_alerts_overlay(ui: &mut Ui, alerts: &[hallway_engine::CallAlertView], more: usize, theme: &Theme, actions: &mut Actions) {
+    let max_w = (ui.ctx().content_rect().width() - 32.0).clamp(240.0, 340.0);
+    egui::Area::new(egui::Id::unique("call-alerts"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 12.0))
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(max_w);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                for alert in alerts {
+                    let frame = Frame::new()
+                        .fill(theme.surface)
+                        .stroke(Stroke::new(1.0, theme.rule))
+                        .corner_radius(8)
+                        .shadow(egui::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(48) })
+                        .inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 });
+                    let resp = frame.show(ui, |ui| {
+                        ui.set_width((max_w - 22.0).max(200.0));
+                        ui.horizontal_top(|ui| {
+                            let icon_kind = match alert.kind {
+                                hallway_engine::CallAlertKind::CalendarReminder => "meeting",
+                                hallway_engine::CallAlertKind::CallStarted | hallway_engine::CallAlertKind::MeetingInvite => "call",
+                            };
+                            let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 18.0), Sense::hover());
+                            paint_status_icon(ui.painter(), icon_rect.center(), icon_kind, theme.accent);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let summary = format!("{}: {}", alert.title, alert.detail);
+                                let title_r = ui.add(egui::Label::new(strong(ui, RichText::new(&alert.title).size(BODY)).color(theme.text)).wrap());
+                                title_r.widget_info(|| WidgetInfo::labeled(Role::Alert, true, &summary));
+                                ui.add(egui::Label::new(RichText::new(&alert.detail).size(SMALL).color(theme.muted)).wrap());
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if alert.can_join {
+                                        let join = ui.add(
+                                            egui::Button::new(RichText::new("Join").size(SMALL).color(theme.on_accent))
+                                                .fill(theme.accent)
+                                                .corner_radius(4),
+                                        );
+                                        let join_label = format!("Join {}", alert.title);
+                                        join.widget_info(|| WidgetInfo::labeled(Role::Button, true, &join_label));
+                                        if join.on_hover_text("Join in Microsoft Teams (Alt+J)").clicked() {
+                                            act(actions, "call.join", json!({"alert": alert.id}));
+                                        }
+                                    } else {
+                                        let open = ui.add(
+                                            egui::Button::new(RichText::new("Open").size(SMALL).color(theme.on_accent))
+                                                .fill(theme.accent)
+                                                .corner_radius(4),
+                                        );
+                                        if open.clicked() {
+                                            act(actions, "nav.select", json!({"conversation": alert.conversation}));
+                                            act(actions, "call.dismiss", json!({"alert": alert.id}));
+                                        }
+                                    }
+                                    let dismiss = ui.add(egui::Button::new(RichText::new("Dismiss").size(SMALL).color(theme.muted)).frame(false));
+                                    let dismiss_label = format!("Dismiss {}", alert.title);
+                                    dismiss.widget_info(|| WidgetInfo::labeled(Role::Button, true, &dismiss_label));
+                                    if dismiss.on_hover_text("Dismiss alert (Alt+D)").clicked() {
+                                        act(actions, "call.dismiss", json!({"alert": alert.id}));
+                                    }
+                                });
+                            });
+                        });
+                    });
+                    // Left accent bar (4px) inside the card edge.
+                    let card_rect = resp.response.rect;
+                    let bar = egui::Rect::from_min_max(card_rect.left_top(), egui::pos2(card_rect.left() + 4.0, card_rect.bottom()));
+                    ui.painter().rect_filled(bar, egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, theme.accent);
+                }
+                if more > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if more == 1 { "+1 more alert".to_string() } else { format!("+{more} more alerts") };
+                        ui.label(RichText::new(label).size(SMALL).color(theme.muted));
+                    });
+                }
+            });
+        });
 }
 
 fn status_modal(ui: &mut Ui, ed: &hallway_engine::StatusEditorView, focused: bool, theme: &Theme, actions: &mut Actions) {
@@ -1062,6 +1148,15 @@ fn profile_card(ui: &mut Ui, p: &hallway_engine::ProfileView, can_set_status: bo
                 if ui.add(b).clicked() {
                     act(actions, "profile.close", json!({}));
                     act(actions, "status.open", json!({}));
+                }
+            }
+            if p.can_call {
+                let call_btn = ui.add(egui::Button::new(RichText::new("Call").size(BODY).color(theme.text)));
+                let call_a11y = format!("Call {}", p.name);
+                call_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &call_a11y));
+                if call_btn.on_hover_text("Ring in Microsoft Teams").clicked() {
+                    act(actions, "profile.close", json!({}));
+                    act(actions, "call.start", json!({"people": [p.person]}));
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1623,6 +1718,8 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
                     if pointed(ui, &rm) {
                         act(actions, "sidebar.remove", json!({"conversation": row.conversation}));
                     }
+                } else if row.active_call {
+                    pill(ui, "Call", theme.on_accent, theme.accent);
                 } else if row.mentions > 0 {
                     pill(ui, &format!("@{}", row.mentions), theme.mention, theme.mention_bg);
                 } else if unread {
@@ -1655,6 +1752,9 @@ fn sidebar_section(ui: &mut Ui, s: &SidebarSection, focused: bool, theme: &Theme
         }
         if row.has_draft {
             label.push_str(", has draft");
+        }
+        if row.active_call {
+            label.push_str(", call in progress");
         }
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, row.selected, &label));
         // The whole name where the row shortens it ("#Leadership" is Leadership › General).
@@ -2054,13 +2154,50 @@ fn timeline(
                     act(actions, "pinned.open", json!({"conversation": t.conversation}));
                 }
             }
+            if t.can_meet {
+                let b = egui::Button::new(RichText::new("Meet").size(SMALL).color(theme.muted)).frame(false);
+                let r = ui.add(b).on_hover_text("Post a Teams meeting card here (/meet)");
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Meet"));
+                if r.clicked() {
+                    act(actions, "meeting.create", json!({"conversation": t.conversation}));
+                }
+            }
+            if t.can_call && !t.call_label.is_empty() {
+                let b = egui::Button::new(RichText::new(&t.call_label).size(SMALL).color(theme.accent)).frame(false);
+                let tip = if t.is_chat { "Ring in Microsoft Teams (Alt+Shift+C)" } else { "Start and join a Teams meeting (Alt+Shift+C)" };
+                let r = ui.add(b).on_hover_text(tip);
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &t.call_label));
+                if r.clicked() {
+                    act(actions, "call.start", json!({"conversation": t.conversation}));
+                }
+            }
         });
     });
     ui.add_space(4.0);
     let rect = ui.available_rect_before_wrap();
     ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, theme.rule));
     ui.add_space(6.0);
-    if t.meeting.is_some() && ui.add(egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent)).clicked()
+    if let Some(ac) = &t.active_call {
+        Frame::new().fill(theme.chip).corner_radius(6).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+                paint_status_icon(ui.painter(), ir.center(), "call", theme.accent);
+                ui.label(RichText::new(&ac.label).size(SMALL).color(theme.text));
+                if ac.can_join {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = ui.add(
+                            egui::Button::new(RichText::new("Join call").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
+                        );
+                        if btn.clicked() {
+                            act(actions, "call.join", json!({"conversation": t.conversation}));
+                        }
+                    });
+                }
+            });
+        });
+        ui.add_space(4.0);
+    } else if t.meeting.is_some()
+        && ui.add(egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent)).clicked()
     {
         act(actions, "meeting.join", json!({"conversation": t.conversation}));
     }
@@ -2347,7 +2484,77 @@ fn split_body_tables(text: &str) -> Vec<(bool, String)> {
     out
 }
 
+/// Compact inline system row for a call lifecycle event (started, ended, recording, transcript).
+fn call_event_row(ui: &mut Ui, m: &MessageRow, ev: &hallway_engine::CallEventView, theme: &Theme, actions: &mut Actions) {
+    let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
+    let row_w = ui.available_width().min(ui.clip_rect().width()).max(120.0);
+    Frame::new().fill(fill).corner_radius(4).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_max_width((row_w - 16.0).max(100.0));
+        ui.horizontal_wrapped(|ui| {
+            let icon = if ev.kind == "recording" || ev.kind == "transcript" { "meeting" } else { "call" };
+            let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), Sense::hover());
+            paint_status_icon(ui.painter(), ir.center(), icon, theme.muted);
+            ui.label(RichText::new(&ev.text).size(SMALL).color(theme.text));
+            if let Some(detail) = &ev.detail {
+                ui.label(RichText::new(format!("· {detail}")).size(SMALL).color(theme.muted));
+            }
+            ui.label(RichText::new(&m.time).size(SMALL).color(theme.muted)).on_hover_text(&m.full_time);
+            if let (Some(label), Some(url)) = (&ev.action_label, &ev.action_url) {
+                let btn = ui.add(egui::Button::new(RichText::new(label).size(SMALL).color(theme.accent)).frame(false));
+                btn.widget_info(|| WidgetInfo::labeled(Role::Link, true, label));
+                if btn.on_hover_text(url).clicked() {
+                    act(actions, "link.open", json!({"url": url}));
+                }
+            }
+        });
+    });
+}
+
+/// Structured meeting card shown on messages carrying a Teams meeting join link.
+fn meeting_card_widget(
+    ui: &mut Ui,
+    message_id: &hallway_model::MessageId,
+    card: &hallway_engine::MeetingCardView,
+    theme: &Theme,
+    actions: &mut Actions,
+) {
+    ui.add_space(4.0);
+    let resp = Frame::new()
+        .fill(theme.chip)
+        .stroke(Stroke::new(1.0, theme.rule))
+        .corner_radius(6)
+        .inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
+                paint_status_icon(ui.painter(), ir.center(), "meeting", theme.accent);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(strong(ui, RichText::new(&card.subject).size(BODY)).color(theme.text));
+                    ui.label(RichText::new("Microsoft Teams meeting").size(SMALL).color(theme.muted));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let join = ui.add(
+                        egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
+                    );
+                    let join_label = format!("Join meeting {}", card.subject);
+                    join.widget_info(|| WidgetInfo::labeled(Role::Button, true, &join_label));
+                    if join.on_hover_text("Join in Teams or browser (j)").clicked() {
+                        act(actions, "meeting.join", json!({"message": message_id}));
+                    }
+                });
+            });
+        });
+    let r = resp.response.rect;
+    let bar = egui::Rect::from_min_max(r.left_top(), egui::pos2(r.left() + 3.5, r.bottom()));
+    ui.painter().rect_filled(bar, egui::CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 }, theme.accent);
+}
+
 fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &mut Actions) {
+    if let Some(ev) = &m.call_event {
+        call_event_row(ui, m, ev, theme, actions);
+        return;
+    }
     let fill = if m.selected { theme.selection } else { Color32::TRANSPARENT };
     let top = if m.continuation { 1 } else { 6 };
     // Never let wide message content inflate the row past the visible timeline width, so text,
@@ -2409,7 +2616,9 @@ fn message(ui: &mut Ui, m: &MessageRow, mode: RowMode, theme: &Theme, actions: &
                         for image in m.images.iter().filter(|i| !i.preview) {
                             picture(ui, image, PICTURE_MAX, theme, actions);
                         }
-                        if m.meeting.is_some() {
+                        if let Some(card) = &m.meeting_card {
+                            meeting_card_widget(ui, &m.id, card, theme, actions);
+                        } else if m.meeting.is_some() {
                             let r = ui.add(egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent));
                             if r.clicked() {
                                 act(actions, "meeting.join", json!({"message": m.id}));
@@ -2555,7 +2764,27 @@ fn composer(ui: &mut Ui, c: &ComposerView, pane: &str, focused: bool, theme: &Th
 }
 
 fn thread_panel(ui: &mut Ui, t: &ThreadView, focused: bool, theme: &Theme, actions: &mut Actions) {
-    header(ui, &t.title, Some(&t.subtitle), theme, Some(actions));
+    ui.horizontal(|ui| {
+        let heading = ui.label(RichText::new(&t.title).strong().size(17.0).color(theme.text));
+        heading.widget_info(|| WidgetInfo::labeled(Role::Heading, true, &t.title));
+        ui.label(RichText::new(&t.subtitle).size(SMALL).color(theme.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                act(actions, "thread.close", json!({}));
+            }
+            if t.can_meet {
+                let meet = ui.add(egui::Button::new(RichText::new("Meet").size(SMALL).color(theme.muted)).frame(false));
+                meet.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Post meeting in thread"));
+                if meet.on_hover_text("Post a Teams meeting card in this thread").clicked() {
+                    act(actions, "meeting.create", json!({"replyTo": t.root.id}));
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, theme.rule));
+    ui.add_space(6.0);
     egui::Panel::bottom("thread-composer").frame(Frame::new().fill(theme.surface).inner_margin(Margin::symmetric(0, 8))).show(ui, |ui| {
         composer(ui, &t.composer, "thread", focused, theme, actions);
     });
@@ -2719,6 +2948,13 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
                 if start_btn.clicked() {
                     act(actions, "quickSwitch.startChat", json!({}));
                 }
+                let call_btn = ui.add(egui::Button::new(RichText::new("Call").size(SMALL).color(theme.text)).corner_radius(6));
+                call_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Call selected people"));
+                if call_btn.on_hover_text("Ring selected people in Microsoft Teams").clicked() {
+                    let people: Vec<String> = sw.picked.iter().map(|p| p.id.to_string()).collect();
+                    act(actions, "quickSwitch.close", json!({}));
+                    act(actions, "call.start", json!({"people": people}));
+                }
             });
             ui.add_space(6.0);
         }
@@ -2749,11 +2985,24 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
                 let rt = RichText::new(&res.label).size(BODY).color(theme.text);
                 let rt = if res.unread > 0 { strong(ui, rt) } else { rt };
                 let show_add = sw.can_group_chat && sw.picked.is_empty() && res.pickable.is_some();
+                let call_person = res.person.as_ref().or(res.pickable.as_ref());
+                let show_call = sw.picked.is_empty() && call_person.is_some();
                 let b = ui
                     .horizontal(|ui| {
-                        let add_w = if show_add { 30.0 } else { 0.0 };
-                        let w = (ui.available_width() - add_w).max(60.0);
+                        let extra_w = if show_add { 30.0 } else { 0.0 } + if show_call { 42.0 } else { 0.0 };
+                        let w = (ui.available_width() - extra_w).max(60.0);
                         let row = row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme);
+                        if let Some(pid) = call_person.filter(|_| show_call) {
+                            let call_btn = ui
+                                .add_sized(egui::vec2(38.0, 24.0), egui::Button::new(RichText::new("Call").size(SMALL).color(theme.accent)).frame(false))
+                                .on_hover_text("Ring in Microsoft Teams");
+                            let call_label = format!("Call {}", res.label);
+                            call_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &call_label));
+                            if call_btn.clicked() {
+                                act(actions, "quickSwitch.close", json!({}));
+                                act(actions, "call.start", json!({"people": [pid]}));
+                            }
+                        }
                         if show_add {
                             let add_btn = ui
                                 .add_sized(egui::vec2(24.0, 24.0), egui::Button::new(RichText::new("+").size(BODY).color(theme.muted)).frame(false))

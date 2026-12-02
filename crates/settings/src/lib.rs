@@ -177,6 +177,7 @@ pub struct Prefs {
     pub channels: ChannelPrefs,
     pub relay: RelayPrefs,
     pub accounts: AccountsPrefs,
+    pub calls: hallway_engine::CallPrefs,
 }
 
 /// `[notifications]`: what notifies (`notifications.set`), and in the terminal app how
@@ -355,6 +356,8 @@ impl Settings {
         host.session.set_time_choices(self.prefs().time.clone());
         host.session.set_appearance(hallway_engine::appearance::Appearance { theme: self.prefs().appearance.theme.clone() });
         host.session.set_notify_prefs(self.prefs().notifications.engine());
+        host.session.set_call_prefs(self.prefs().calls.clone());
+        host.session.set_has_teams_app(has_teams_app_handler());
         host.session.set_external_previews(self.prefs().previews.external);
         host.session.set_channel_slugs(self.prefs().channels.slug_names);
         host.keymap.set_overrides(self.prefs().shortcuts.clone());
@@ -373,25 +376,28 @@ impl Settings {
         let time = host.session.time_choices();
         let theme = &host.session.appearance().theme;
         let notify = host.session.notify_prefs();
+        let calls = host.session.call_prefs();
         let external_previews = host.session.external_previews();
         let slug_names = host.session.channel_slugs();
         if !host.keys_changed
             && *time == self.prefs().time
             && *theme == self.prefs().appearance.theme
             && *notify == self.prefs().notifications.engine()
+            && *calls == self.prefs().calls
             && external_previews == self.prefs().previews.external
             && slug_names == self.prefs().channels.slug_names
         {
             return;
         }
         host.keys_changed = false;
-        let (shortcuts, time, theme) = (host.keymap.overrides().clone(), time.clone(), theme.clone());
+        let (shortcuts, time, theme, calls) = (host.keymap.overrides().clone(), time.clone(), theme.clone(), calls.clone());
         let notifications = NotificationPrefs::from_engine(notify, self.prefs().notifications.via.clone());
         if self.store.update(|p| {
             p.shortcuts = shortcuts;
             p.time = time;
             p.appearance.theme = theme;
             p.notifications = notifications;
+            p.calls = calls;
             p.previews.external = external_previews;
             p.channels.slug_names = slug_names;
         }) && let Err(e) = self.store.flush()
@@ -454,4 +460,35 @@ pub fn system_time() -> Local {
         .unwrap_or_else(|| Zone::from_offset_minutes(chrono::Local::now().offset().local_minus_utc() / 60));
     let locale = ["LC_ALL", "LC_TIME", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
     Local::for_locale(&locale, zone)
+}
+
+/// Best-effort check for whether this computer has an OS URL handler registered for `msteams://`
+/// (e.g. Microsoft Teams on Windows/macOS, or `teams-for-linux` / a `.desktop` handler on Linux).
+pub fn has_teams_app_handler() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-mime")
+            .args(["query", "default", "x-scheme-handler/msteams"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::path::Path::new("/Applications/Microsoft Teams.app").exists()
+            || std::path::Path::new("/Applications/Microsoft Teams (work or school).app").exists()
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("reg")
+            .args(["query", r"HKEY_CLASSES_ROOT\msteams"])
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }

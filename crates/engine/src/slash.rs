@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{CommandError, Session};
 
 /// Every slash command: name, how to use it, what it does.
-pub(crate) const SLASH: [(&str, &str, &str); 19] = [
+pub(crate) const SLASH: [(&str, &str, &str); 20] = [
     ("status", "/status [emoji/text] [for 30m|2h|until 5pm|today|clear]", "Set your status, open the status editor, or clear it"),
     ("away", "/away [for 1h]", "Show as away"),
     ("brb", "/brb [for 30m]", "Show as be right back"),
@@ -21,7 +21,8 @@ pub(crate) const SLASH: [(&str, &str, &str); 19] = [
     ("rename", "/rename [name|reset]", "Rename the current channel locally, or reset to its Teams name"),
     ("remind", "/remind me [to] what in 20m|at 15:30|tomorrow", "A reminder in your tasks"),
     ("upload", "/upload path", "Share a file from this computer"),
-    ("meet", "/meet [subject]", "Start a meeting now and share its link"),
+    ("call", "/call [@person | video | subject]", "Ring people in Teams, or start & join a channel meeting"),
+    ("meet", "/meet [subject]", "Post a Teams meeting card here (click Join when ready)"),
     ("settings", "/settings [account|appearance|notifications|time|privacy]", "Open Settings"),
     ("logout", "/logout", "Open Account settings to sign out"),
     ("shrug", "/shrug [text]", "Send text with ¯\\_(ツ)_/¯"),
@@ -91,6 +92,10 @@ pub(crate) fn run(s: &mut Session, text: &str) -> Result<Outcome, CommandError> 
             exec(s, "presence.set", json!({"availability": availability, "minutes": minutes}))
         }
         "search" => exec(s, "search.open", json!({"query": args})),
+        "call" => {
+            let params = parse_call_args(s, args)?;
+            exec(s, "call.start", params)
+        }
         "meet" => exec(s, "meeting.create", json!({"subject": args})),
         "open" => {
             let best = crate::switcher::rank(s.state(), args)
@@ -141,6 +146,69 @@ pub(crate) fn run(s: &mut Session, text: &str) -> Result<Outcome, CommandError> 
         "clear" => Ok(Outcome::Ran(Value::Null)),
         _ => Err(CommandError(format!("no command /{name}; /help lists them, and // sends text that begins with /"))),
     }
+}
+
+/// Parse `/call [@person...] [video] [subject]`.
+fn parse_call_args(s: &Session, args: &str) -> Result<Value, CommandError> {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return Ok(json!({}));
+    }
+    let mut video: Option<bool> = None;
+    let mut mentions: Vec<String> = Vec::new();
+    let mut rest_words: Vec<&str> = Vec::new();
+    for tok in trimmed.split_whitespace() {
+        if tok.eq_ignore_ascii_case("video") || tok.eq_ignore_ascii_case("--video") {
+            video = Some(true);
+        } else if tok.eq_ignore_ascii_case("audio") || tok.eq_ignore_ascii_case("--audio") {
+            video = Some(false);
+        } else if let Some(name) = tok.strip_prefix('@').filter(|n| !n.is_empty()) {
+            mentions.push(name.trim_end_matches([',', ':']).to_string());
+        } else {
+            rest_words.push(tok);
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    if let Some(v) = video {
+        obj.insert("video".into(), json!(v));
+    }
+    if !mentions.is_empty() {
+        let mut people = Vec::new();
+        for query in mentions {
+            let q = query.to_lowercase();
+            let found = s
+                .state()
+                .data
+                .people
+                .values()
+                .filter(|p| !s.state().data.is_me(&p.id))
+                .find(|p| p.display_name.to_lowercase() == q)
+                .or_else(|| {
+                    s.state()
+                        .data
+                        .people
+                        .values()
+                        .filter(|p| !s.state().data.is_me(&p.id))
+                        .find(|p| p.display_name.to_lowercase().starts_with(&q))
+                })
+                .or_else(|| {
+                    s.state()
+                        .data
+                        .people
+                        .values()
+                        .filter(|p| !s.state().data.is_me(&p.id))
+                        .find(|p| p.display_name.to_lowercase().contains(&q))
+                })
+                .ok_or_else(|| CommandError(format!("no person matches \"@{query}\"")))?;
+            if !people.iter().any(|id| id == found.id.as_str()) {
+                people.push(found.id.to_string());
+            }
+        }
+        obj.insert("people".into(), json!(people));
+    } else if !rest_words.is_empty() {
+        obj.insert("subject".into(), json!(rest_words.join(" ")));
+    }
+    Ok(Value::Object(obj))
 }
 
 /// Parse `/status <text> [for 2h | until 3:30pm | until tomorrow | today | this week]`.

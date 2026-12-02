@@ -181,6 +181,7 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
             edited: false,
             deleted: false,
             web_url: None,
+            call_event: None,
         });
         for r in 0..3 {
             channel_messages.push(Message {
@@ -199,6 +200,7 @@ fn saved_copy_keeps_channel_roots_with_replies_and_restores_link_previews() {
                 edited: false,
                 deleted: false,
                 web_url: None,
+                call_event: None,
             });
         }
     }

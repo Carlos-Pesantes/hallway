@@ -1051,7 +1051,51 @@ fn draw_notifications_tab(ui: &mut Ui, view: &View, form: &mut SettingsFormState
     ui.separator();
     ui.add_space(10.0);
 
+    draw_calls_section(ui, view, theme, actions);
+
+    ui.add_space(12.0);
+    ui.separator();
+    ui.add_space(10.0);
+
     draw_relay_section(ui, view, form, theme, actions);
+}
+
+fn draw_calls_section(ui: &mut Ui, view: &View, theme: &Theme, actions: &mut Actions) {
+    let c = &view.calls;
+    ui.label(RichText::new("Calls & meetings").strong().size(15.0).color(theme.text));
+    ui.add_space(4.0);
+    let detect_note = if c.has_teams_app {
+        "Microsoft Teams app handler detected — Auto opens calls in the desktop app."
+    } else {
+        "No Teams desktop handler detected — Auto opens calls in your web browser."
+    };
+    ui.add(egui::Label::new(RichText::new(detect_note).size(SMALL).color(theme.muted)).wrap());
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Open calls in:").size(BODY).color(theme.text));
+        for (id, label) in [("auto", "Auto"), ("app", "Teams app"), ("web", "Web browser")] {
+            let selected = c.prefs.launcher.id() == id;
+            let btn = egui::Button::new(RichText::new(label).size(SMALL).color(if selected { theme.on_accent } else { theme.text }))
+                .fill(if selected { theme.accent } else { theme.chip })
+                .corner_radius(4);
+            if ui.add(btn).clicked() && !selected {
+                act(actions, "calls.set", json!({"launcher": id}));
+            }
+        }
+    });
+    ui.add_space(4.0);
+    let mut video = c.prefs.video;
+    if ui.checkbox(&mut video, "Start /call with camera on (video call)").changed() {
+        act(actions, "calls.set", json!({"video": video}));
+    }
+    let mut call_notifs = c.prefs.call_notifications;
+    if ui.checkbox(&mut call_notifs, "Show floating alerts for incoming meeting links & started calls").changed() {
+        act(actions, "calls.set", json!({"callNotifications": call_notifs}));
+    }
+    let mut reminders = c.prefs.meeting_reminders;
+    if ui.checkbox(&mut reminders, "Remind 2 minutes before calendar Teams meetings start").changed() {
+        act(actions, "calls.set", json!({"meetingReminders": reminders}));
+    }
 }
 
 fn draw_relay_section(ui: &mut Ui, view: &View, form: &mut SettingsFormState, theme: &Theme, actions: &mut Actions) {

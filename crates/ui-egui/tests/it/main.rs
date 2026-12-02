@@ -415,6 +415,7 @@ fn retina_loading_placeholder_matches_loaded_picture_height_and_first_open_settl
             edited: false,
             deleted: false,
             web_url: None,
+            call_event: None,
         });
     }
     let host = Host::from_scenario(scenario);
@@ -1099,4 +1100,53 @@ fn grouped_quick_switcher_scrolls_inside_viewport_and_exposes_group_tabs() {
     h.run_steps(3);
     let sw = h.state().host.session.view().quick_switcher.expect("switcher stays open");
     assert!(sw.groups.iter().any(|g| g.label == "Channels" && g.current), "Channels group is now active: {:?}", sw.groups);
+}
+
+#[test]
+fn call_controls_and_floating_top_right_alert_render_accessibly_without_stealing_focus() {
+    let mut s = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let cal_id = hallway_model::ConversationId::new("19:meeting_alert@thread.v2");
+    s.conversations.push(hallway_model::Conversation {
+        id: cal_id,
+        kind: hallway_model::ConversationKind::Group,
+        name: Some("Studio sync".into()),
+        members: vec![s.me.clone()],
+        last_read: None,
+        muted: false,
+        last_activity: None,
+        last_read_at: None,
+        meeting_url: Some("https://teams.microsoft.com/l/meetup-join/19%3astudio_sync/0".into()),
+        meeting_at: Some(s.now),
+        primary: false,
+        meeting: true,
+        last_message: None,
+    });
+    let app = ChatApp::new(Host::from_scenario(s));
+    let mut h = Harness::builder().with_size(egui::vec2(1260.0, 800.0)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    h.state_mut().host.execute("focus.set", &serde_json::json!({"pane": "composer"})).unwrap();
+    h.run_steps(4);
+
+    let screen = h.ctx.content_rect();
+    // Floating alert sits top-right inside viewport and exposes Alert role + Join & Dismiss buttons.
+    let alert_node = h.get_by(|n| n.role() == Role::Alert && n.label().as_deref().is_some_and(|l| l.contains("Studio sync")));
+    let alert_rect = alert_node.rect();
+    assert!(alert_rect.left() > screen.center().x, "floating alert anchors to top-right: {alert_rect:?}");
+    assert!(alert_rect.top() < screen.top() + 120.0, "floating alert stays near top edge: {alert_rect:?}");
+
+    // Header exposes Meet button and Call/Meet now button; composer retains keyboard focus.
+    assert!(h.query_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Meet")).is_some(), "header Meet button present");
+    assert_eq!(h.state().host.session.view().focus, hallway_engine::Focus::Composer, "floating alert does not steal focus");
+
+    // Clicking Dismiss clears the floating alert cleanly.
+    h.get_by(|n| n.role() == Role::Button && n.label().as_deref() == Some("Dismiss Studio sync")).click();
+    h.run_steps(3);
+    assert!(h.state().host.session.view().call_alerts.is_empty(), "Dismiss clears floating alert");
 }

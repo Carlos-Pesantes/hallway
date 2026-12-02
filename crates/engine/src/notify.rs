@@ -51,6 +51,12 @@ pub struct Notification {
     pub count: usize,
     pub sound: bool,
     pub at: DateTime<Utc>,
+    /// Optional primary action button label on OS notifications (e.g. `"Join"` for call alerts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    /// Optional URL to open immediately if the user clicks the OS notification's action button.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
 }
 
 /// Notifications waiting for the front-end, and the recent ones the view lists.
@@ -85,6 +91,7 @@ fn wanted(state: &State, m: &Message) -> bool {
         && m.sent > since
         && &m.author != me
         && !m.deleted
+        && !m.is_call_event()
         && !state.is_muted(c)
         && !looking
         && !busy
@@ -116,9 +123,50 @@ fn notify(state: &mut State, m: &Message) {
         .map_or(0, |n| n.count);
     let count = before + 1;
     let (title, body) = words(state, m, count);
-    let n = Notification { conversation: m.conversation.clone(), message: m.id.clone(), title, body, count, sound: state.ui.notify.sound, at: now };
+    let n = Notification {
+        conversation: m.conversation.clone(),
+        message: m.id.clone(),
+        title,
+        body,
+        count,
+        sound: state.ui.notify.sound,
+        at: now,
+        action_label: None,
+        action_url: None,
+    };
     let outbox = &mut state.ui.outbox;
     outbox.waiting.retain(|w| w.conversation != n.conversation);
+    outbox.waiting.push(n.clone());
+    outbox.recent.push_back(n);
+    while outbox.recent.len() > RECENT {
+        outbox.recent.pop_front();
+    }
+}
+
+/// Queue an OS notification for a call or meeting alert (with an optional direct `Join` action URL).
+pub(crate) fn notify_call(
+    state: &mut State,
+    conversation: &ConversationId,
+    alert_id: &str,
+    title: &str,
+    body: &str,
+    action_url: Option<String>,
+) {
+    let now = state.now;
+    let action_label = action_url.as_ref().map(|_| "Join".to_string());
+    let n = Notification {
+        conversation: conversation.clone(),
+        message: MessageId::new(alert_id),
+        title: title.to_string(),
+        body: body.to_string(),
+        count: 1,
+        sound: state.ui.notify.sound,
+        at: now,
+        action_label,
+        action_url,
+    };
+    let outbox = &mut state.ui.outbox;
+    outbox.waiting.retain(|w| w.message != n.message);
     outbox.waiting.push(n.clone());
     outbox.recent.push_back(n);
     while outbox.recent.len() > RECENT {

@@ -46,6 +46,10 @@ pub struct User {
     pub id: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub mail: Option<String>,
+    #[serde(default)]
+    pub user_principal_name: Option<String>,
 }
 
 /// Directory profile returned by `GET /users/{id}?$select=…`.
@@ -141,6 +145,8 @@ pub struct Member {
     pub user_id: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -210,6 +216,43 @@ pub struct ChatMessage {
     pub replies: Vec<ChatMessage>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    /// Populated on `systemEventMessage` items (call started/ended/recording/transcript, etc.).
+    #[serde(default)]
+    pub event_detail: Option<EventDetail>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDetail {
+    #[serde(rename = "@odata.type", default)]
+    pub odata_type: Option<String>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub call_event_type: Option<String>,
+    #[serde(default)]
+    pub call_duration: Option<String>,
+    #[serde(default)]
+    pub initiator: Option<From>,
+    #[serde(default)]
+    pub call_participants: Vec<CallParticipantInfo>,
+    #[serde(default)]
+    pub call_recording_display_name: Option<String>,
+    #[serde(default)]
+    pub call_recording_duration: Option<String>,
+    #[serde(default)]
+    pub call_recording_url: Option<String>,
+    #[serde(default)]
+    pub call_recording_status: Option<String>,
+    #[serde(default)]
+    pub call_transcript_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallParticipantInfo {
+    #[serde(default)]
+    pub participant: Option<From>,
 }
 
 /// Identifies the team and channel of a channel message in rich change notifications.

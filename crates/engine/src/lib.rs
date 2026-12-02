@@ -11,6 +11,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod account;
+pub mod calls;
 mod commands;
 mod composer;
 mod data;
@@ -41,6 +42,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 pub use account::{AccountAction, AccountMode, AccountProfileState, AccountState, AccountView, ScopeView, SettingsTab, SettingsView};
+pub use calls::{CallAlertKind, CallLauncher, CallPrefs};
 pub use commands::{COMMANDS, CommandInfo, CommandSpec, Effect, command};
 pub use composer::ActiveFormats;
 pub use hallway_model::Presence;
@@ -48,12 +50,12 @@ pub use notify::{Notification, NotifyPrefs};
 pub use status::{StatusExpiry, StatusPreset};
 pub use ui::{BrowseKind, Focus, ReaderKind};
 pub use view::{
-    Avatar, BrowserRow, BrowserView, ChannelDetailsView, ChannelMemberRow, ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView,
-    DocumentPreviewView, DocumentView, EmojiSuggestion, ImageState, ImageView, LinkPreviewView, MentionSuggestion, MessageAction, MessageRow,
-    PickedPerson, PickerItem, PickerView, PinnedView, ProfileView, QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup,
-    SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection, SidebarShortcut, SidebarView, StagedAttachmentView, StatusEditorView,
-    StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow, SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable,
-    View,
+    ActiveCallView, Avatar, BrowserRow, BrowserView, CallAlertView, CallEventView, CallsView, ChannelDetailsView, ChannelMemberRow,
+    ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView, DocumentPreviewView, DocumentView, EmojiSuggestion, ImageState, ImageView,
+    LinkPreviewView, MeetingCardView, MentionSuggestion, MessageAction, MessageRow, PickedPerson, PickerItem, PickerView, PinnedView, ProfileView,
+    QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup, SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection,
+    SidebarShortcut, SidebarView, StagedAttachmentView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow,
+    SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
 };
 
 use data::Data;
@@ -224,6 +226,11 @@ impl Session {
         }
         let mut applied = 0;
         self.state.now = self.clock.now();
+        let before_alerts = self.state.ui.calls.alerts.clone();
+        calls::refresh_calendar_alerts(&mut self.state);
+        if self.state.ui.calls.alerts != before_alerts {
+            self.revision += 1;
+        }
         for _ in 0..MAX_SETTLE_ROUNDS {
             data::request_previews(&mut self.state);
             data::request_images(&mut self.state);
@@ -252,6 +259,11 @@ impl Session {
                 self.apply(event);
                 applied += 1;
             }
+        }
+        let before_alerts = self.state.ui.calls.alerts.clone();
+        calls::refresh_calendar_alerts(&mut self.state);
+        if self.state.ui.calls.alerts != before_alerts {
+            self.revision += 1;
         }
         applied
     }
@@ -323,6 +335,26 @@ impl Session {
     pub fn set_notify_prefs(&mut self, prefs: NotifyPrefs) {
         self.state.ui.notify = prefs;
         self.revision += 1;
+    }
+
+    /// Calls and meetings preferences (`calls.set`; kept in `config.toml`).
+    pub fn call_prefs(&self) -> &CallPrefs {
+        &self.state.ui.calls.prefs
+    }
+
+    /// Start with these calls preferences, as the settings file holds them.
+    pub fn set_call_prefs(&mut self, prefs: CallPrefs) {
+        self.state.ui.calls.prefs = prefs;
+        calls::refresh_calendar_alerts(&mut self.state);
+        self.revision += 1;
+    }
+
+    /// Tell the engine whether this computer has an OS handler registered for `msteams://` links.
+    pub fn set_has_teams_app(&mut self, available: bool) {
+        if self.state.ui.calls.has_teams_app != available {
+            self.state.ui.calls.has_teams_app = available;
+            self.revision += 1;
+        }
     }
 
     /// Whether external (non-Microsoft) `https://` links fetch OpenGraph previews (`previews.external`).

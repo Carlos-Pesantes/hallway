@@ -389,6 +389,7 @@ mod tests {
             reactions: Vec::new(),
             replies: Vec::new(),
             attachments: Vec::new(),
+            event_detail: None,
         };
         let mp = from_message("https://teams.microsoft.com/l/message/19:c/m1", &msg).expect("message preview");
         assert_eq!(mp.title, "Elin: Release");

@@ -126,6 +126,62 @@ pub struct View {
     /// The open Settings modal (`settings.open`; Esc closes it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::account::SettingsView>,
+    /// Calls and meetings preferences and OS launcher status.
+    pub calls: CallsView,
+    /// Calm floating call/meeting alerts (at most 2 visible, newest/highest-priority first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_alerts: Vec<CallAlertView>,
+    /// Additional active call alerts beyond the 2 shown in `call_alerts`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub call_alerts_more: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallsView {
+    #[serde(flatten)]
+    pub prefs: crate::calls::CallPrefs,
+    /// Whether the host OS reported a registered `msteams://` protocol handler.
+    pub has_teams_app: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallAlertView {
+    pub id: String,
+    pub kind: crate::calls::CallAlertKind,
+    pub conversation: ConversationId,
+    pub title: String,
+    pub detail: String,
+    pub can_join: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveCallView {
+    pub label: String,
+    pub can_join: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingCardView {
+    pub subject: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallEventView {
+    /// `"started"`, `"ended"`, `"recording"`, or `"transcript"`.
+    pub kind: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -396,6 +452,9 @@ pub struct SidebarRow {
     /// Full active status text (with expiry when set) for hover tooltip and screen readers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_text: Option<String>,
+    /// True when an active call is observed in this conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_call: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -431,6 +490,18 @@ pub struct TimelineView {
     /// For a meeting's chat: the link that joins the meeting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meeting: Option<String>,
+    /// Live call currently observed in this conversation (when `callStarted` arrived without `callEnded`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_call: Option<ActiveCallView>,
+    /// Whether the header offers a Call action (rings DM/group in Teams, or starts & joins a channel meeting).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_call: bool,
+    /// Whether the header offers a Meet action (posts a Join Meeting card without auto-joining).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_meet: bool,
+    /// Label for the header call button (`"Call"` for chats, `"Meet now"` for channels).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub call_label: String,
     /// Whether this conversation is muted (no notifications, not bold).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
@@ -474,6 +545,7 @@ pub struct ProfileView {
     pub loading: bool,
     pub is_me: bool,
     pub can_message: bool,
+    pub can_call: bool,
 }
 
 /// One member shown inside [`ChannelDetailsView`].
@@ -643,6 +715,12 @@ pub struct MessageRow {
     /// A link in the text that joins a meeting (`meeting.join`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub meeting: Option<String>,
+    /// Structured meeting card when the message carries a Teams meeting link.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_card: Option<MeetingCardView>,
+    /// Structured inline system call event (started / ended / recording / transcript).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_event: Option<CallEventView>,
     /// Files and cards, after the pictures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<hallway_model::Attachment>,
@@ -1208,6 +1286,8 @@ pub struct ThreadView {
     pub root: MessageRow,
     pub replies: Vec<TimelineRow>,
     pub composer: ComposerView,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_meet: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1702,6 +1782,7 @@ fn sidebar(state: &State) -> SidebarView {
                         status_icon: other_badge.as_ref().and_then(|b| b.icon.clone()),
                         status_emoji: other_badge.as_ref().map(|b| b.emoji.clone()),
                         status_text: other_badge.map(|b| b.text),
+                        active_call: state.ui.calls.active.contains_key(&c.id),
                     }
                 })
                 .collect();
@@ -2078,7 +2159,8 @@ fn reader_block(ctx: &Ctx<'_>, id: &ConversationId, root: Option<&MessageId>, se
     let (shown, detail): (Vec<&Message>, String) = match root {
         None => {
             let start = crate::data::read_start(c, msgs);
-            let mut new: Vec<&Message> = msgs.iter().skip(start).filter(|m| !m.deleted && (m.reply_to.is_none() || !c.is_channel())).collect();
+            let mut new: Vec<&Message> =
+                msgs.iter().skip(start).filter(|m| !m.deleted && !m.is_call_event() && (m.reply_to.is_none() || !c.is_channel())).collect();
             new = new.split_off(new.len().saturating_sub(READER_ROWS));
             let (unread, mentions) = data.unread(c);
             let detail = match (unread, mentions) {
@@ -2163,7 +2245,7 @@ fn person_row(data: &Data, p: &PersonId, group: Option<String>, selected: bool) 
 /// A chat's newest message in brief, "You: see you then": from its messages when they have
 /// loaded, else from the provider's summary.
 fn last_message_text(data: &Data, c: &Conversation) -> Option<String> {
-    let (author, text) = match data.messages(&c.id).iter().rev().find(|m| !m.deleted && m.reply_to.is_none()) {
+    let (author, text) = match data.messages(&c.id).iter().rev().find(|m| !m.deleted && !m.is_call_event() && m.reply_to.is_none()) {
         Some(m) => (Some(m.author.clone()), crate::markup::plain(&m.body)),
         None => {
             let last = c.last_message.as_ref()?;
@@ -2256,6 +2338,12 @@ impl Ctx<'_> {
             documents: if m.deleted { Vec::new() } else { attachment_documents(data, m) },
             previews: if m.deleted { Vec::new() } else { link_previews(self.state, m) },
             meeting: if m.deleted { None } else { crate::commands::meeting_link(&m.body) },
+            meeting_card: if m.deleted {
+                None
+            } else {
+                crate::calls::parse_meeting_card(&m.body).map(|(subject, url)| MeetingCardView { subject, url })
+            },
+            call_event: if m.deleted { None } else { m.call_event.as_ref().map(|ev| call_event_view(data, ev)) },
             images: if m.deleted {
                 Vec::new()
             } else {
@@ -2278,7 +2366,7 @@ impl Ctx<'_> {
     fn actions(&self, conv: &Conversation, m: &Message, pending: bool) -> Vec<MessageAction> {
         let state = self.state;
         let data = &state.data;
-        if pending || m.deleted || state.ui.reader.is_some() || state.ui.selected.as_ref() != Some(&conv.id) {
+        if pending || m.deleted || m.is_call_event() || state.ui.reader.is_some() || state.ui.selected.as_ref() != Some(&conv.id) {
             return Vec::new();
         }
         let params = json!({"conversation": conv.id, "message": m.id});
@@ -2773,6 +2861,23 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
     });
     let more = !loading && !data.complete.contains(&conv.id) && data.older_from.contains_key(&conv.id);
     let loading_older = data.loading_older.contains(&conv.id);
+    let has_meetings = data.has(Capability::Meetings);
+    let active_call = ctx.state.ui.calls.active.get(&conv.id).map(|a| {
+        let label = match &a.initiator {
+            Some(who) => format!("Call in progress · started by {}", data.person_name(who)),
+            None => "Call in progress".into(),
+        };
+        ActiveCallView { label, can_join: a.join_url.is_some() }
+    });
+    let can_call = has_meetings && (conv.is_channel() || conv.meeting_url.is_some() || conv.members.iter().any(|m| !data.is_me(m)));
+    let can_meet = has_meetings && !conv.meeting;
+    let call_label = if conv.meeting {
+        String::new()
+    } else if conv.is_channel() {
+        "Meet now".into()
+    } else {
+        "Call".into()
+    };
     TimelineView {
         conversation: conv.id.clone(),
         title,
@@ -2789,6 +2894,10 @@ fn timeline(ctx: &Ctx<'_>, conv: &Conversation) -> TimelineView {
         more,
         loading_older,
         meeting: conv.meeting_url.clone(),
+        active_call,
+        can_call,
+        can_meet,
+        call_label,
         muted: ctx.state.is_muted(conv),
         is_chat: !conv.is_channel(),
         pinned_count: ctx.state.data.pinned.get(&conv.id).map_or(0, Vec::len),
@@ -2828,6 +2937,7 @@ fn thread(ctx: &Ctx<'_>, conv: &Conversation, root_id: &MessageId) -> Option<Thr
         root: ctx.row(conv, root, None),
         replies: ctx.rows(conv, &replies),
         composer: composer(ctx.state, conv, true),
+        can_meet: data.has(Capability::Meetings),
     })
 }
 
@@ -3071,6 +3181,23 @@ pub(crate) fn build(state: &State, now: DateTime<Utc>) -> View {
         },
         account: account_view(state),
         settings: settings_view(state),
+        calls: CallsView { prefs: state.ui.calls.prefs.clone(), has_teams_app: state.ui.calls.has_teams_app },
+        call_alerts: state
+            .ui
+            .calls
+            .alerts
+            .iter()
+            .take(2)
+            .map(|a| CallAlertView {
+                id: a.id.clone(),
+                kind: a.kind,
+                conversation: a.conversation.clone(),
+                title: a.title.clone(),
+                detail: a.detail.clone(),
+                can_join: a.join_url.is_some(),
+            })
+            .collect(),
+        call_alerts_more: state.ui.calls.alerts.len().saturating_sub(2),
     }
 }
 
@@ -3143,7 +3270,64 @@ fn profile_view(ctx: &Ctx<'_>) -> Option<ProfileView> {
         loading: data.loading_profile.contains(id),
         is_me,
         can_message: !is_me && !id.as_str().contains(':') && data.has(Capability::StartChats),
+        can_call: !is_me && !id.as_str().contains(':') && data.has(Capability::Meetings),
     })
+}
+
+fn call_event_view(data: &Data, ev: &hallway_model::CallEvent) -> CallEventView {
+    use hallway_model::CallEvent;
+    match ev {
+        CallEvent::Started { call_type, initiator, .. } => {
+            let noun = match call_type.as_deref() {
+                Some("meeting") => "a meeting",
+                Some("screenShare") => "screen sharing",
+                _ => "a call",
+            };
+            let text = match initiator {
+                Some(id) => format!("{} started {noun}", data.person_name(id)),
+                None => format!("Started {noun}"),
+            };
+            CallEventView { kind: "started".into(), text, detail: None, action_label: None, action_url: None }
+        }
+        CallEvent::Ended { call_type, duration_seconds, participants, .. } => {
+            let noun = match call_type.as_deref() {
+                Some("meeting") => "Meeting ended",
+                Some("screenShare") => "Screen sharing ended",
+                _ => "Call ended",
+            };
+            let mut bits = Vec::new();
+            if let Some(secs) = duration_seconds {
+                bits.push(crate::calls::format_duration(*secs));
+            }
+            if !participants.is_empty() {
+                let n = participants.len();
+                bits.push(if n == 1 { "1 participant".into() } else { format!("{n} participants") });
+            }
+            let detail = (!bits.is_empty()).then(|| bits.join(" · "));
+            CallEventView { kind: "ended".into(), text: noun.into(), detail, action_label: None, action_url: None }
+        }
+        CallEvent::Recording { name, duration_seconds, url, .. } => {
+            let text = match name.as_deref() {
+                Some(n) => format!("Recording ready: {n}"),
+                None => "Recording ready".into(),
+            };
+            let detail = duration_seconds.map(crate::calls::format_duration);
+            CallEventView {
+                kind: "recording".into(),
+                text,
+                detail,
+                action_label: url.as_ref().map(|_| "Open recording".into()),
+                action_url: url.clone(),
+            }
+        }
+        CallEvent::Transcript { url, .. } => CallEventView {
+            kind: "transcript".into(),
+            text: "Transcript ready".into(),
+            detail: None,
+            action_label: url.as_ref().map(|_| "Open transcript".into()),
+            action_url: url.clone(),
+        },
+    }
 }
 
 fn channel_rename_view(state: &State) -> Option<ChannelRenameView> {

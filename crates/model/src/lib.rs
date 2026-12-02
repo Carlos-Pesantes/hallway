@@ -78,6 +78,9 @@ pub struct Person {
     /// Their profile photo, if the provider can fetch one (a `loadImage` id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo: Option<ImageId>,
+    /// Email / Microsoft Entra UserPrincipalName when known (used for direct call handoff).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// Extended directory details for a person, fetched on demand for the profile card.
@@ -368,6 +371,52 @@ pub struct ChannelMention {
     pub kind: Option<String>,
 }
 
+/// A call or meeting lifecycle event posted by the service (e.g. Microsoft Graph
+/// `systemEventMessage` with `callStartedEventMessageDetail` / `callEndedEventMessageDetail`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum CallEvent {
+    #[serde(rename_all = "camelCase")]
+    Started {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        /// `"call"`, `"meeting"`, or `"screenShare"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<PersonId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Ended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        participants: Vec<PersonId>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Recording {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Transcript {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: MessageId,
@@ -403,6 +452,16 @@ pub struct Message {
     /// Deep link to this message in Teams (when reported by the provider, e.g. channel messages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// When set, this message is a service-emitted call/meeting system event rather than a user post.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_event: Option<CallEvent>,
+}
+
+impl Message {
+    /// True when this entry is a service-generated call/meeting event (does not count as unread).
+    pub fn is_call_event(&self) -> bool {
+        self.call_event.is_some()
+    }
 }
 
 impl Conversation {

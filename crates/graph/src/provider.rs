@@ -222,6 +222,8 @@ enum Job {
     Meeting {
         conversation: ConversationId,
         subject: String,
+        reply_to: Option<MessageId>,
+        auto_join: bool,
     },
     /// Editing one of the person's messages (`text`: its new words, in the shared markup).
     Edit {
@@ -991,9 +993,9 @@ impl GraphProvider {
                 self.out.push(ProviderEvent::Settings { settings: Some(v) });
             }),
             Job::SaveSettings => Ok(()),
-            Job::Meeting { conversation, subject } => parse::<wire::OnlineMeeting>(text).and_then(|m| {
+            Job::Meeting { conversation, subject, reply_to, auto_join } => parse::<wire::OnlineMeeting>(text).and_then(|m| {
                 let url = m.join_web_url.filter(|u| u.starts_with("https://")).ok_or("the meeting came back without a join link")?;
-                self.out.push(ProviderEvent::MeetingCreated { conversation, subject, url });
+                self.out.push(ProviderEvent::MeetingCreated { conversation, subject, url, reply_to, auto_join });
                 Ok(())
             }),
             Job::Task { text: what, at } => {
@@ -1263,6 +1265,7 @@ impl GraphProvider {
             let pid = PersonId::new(uid.clone());
             let name = m.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let prev = self.people.get(&pid);
+            let email = m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid.clone(),
                 display_name: name,
@@ -1271,6 +1274,7 @@ impl GraphProvider {
                 status_text: prev.and_then(|p| p.status_text.clone()),
                 status_expires_at: prev.and_then(|p| p.status_expires_at),
                 photo: body::profile_photo(&uid),
+                email,
             });
             members.push(pid);
         }
@@ -1315,6 +1319,7 @@ impl GraphProvider {
                 status_text: prev.and_then(|p| p.status_text.clone()),
                 status_expires_at: prev.and_then(|p| p.status_expires_at),
                 photo: body::profile_photo(&uid),
+                email: prev.and_then(|p| p.email.clone()),
             });
         }
         let member_ids = chat.members.iter().filter_map(|m| m.user_id.clone()).collect();
@@ -1349,6 +1354,14 @@ impl GraphProvider {
         self.me = Some(me_id.clone());
         let mut people: BTreeMap<PersonId, Person> = BTreeMap::new();
         let prev_me = self.people.get(&me_id);
+        let me_email = me
+            .user_principal_name
+            .as_deref()
+            .or(me.mail.as_deref())
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string)
+            .or_else(|| prev_me.and_then(|p| p.email.clone()));
         people.insert(
             me_id.clone(),
             Person {
@@ -1359,6 +1372,7 @@ impl GraphProvider {
                 status_text: prev_me.and_then(|p| p.status_text.clone()),
                 status_expires_at: prev_me.and_then(|p| p.status_expires_at),
                 photo: body::profile_photo(&me.id),
+                email: me_email,
             },
         );
         let mut conversations = Vec::new();
@@ -1615,13 +1629,25 @@ impl GraphProvider {
         }
     }
 
-    /// Remember people; report the new ones and new names.
+    /// Remember people; report the new ones, new names, and newly learned emails.
     fn learn(&mut self, people: Vec<Person>) {
         let mut changed: Vec<Person> = Vec::new();
         for mut p in people {
             match self.people.get(&p.id) {
-                Some(old) if old.display_name == p.display_name => continue,
-                Some(old) => p.presence = old.presence,
+                Some(old) if old.display_name == p.display_name && (p.email.is_none() || old.email == p.email) => continue,
+                Some(old) => {
+                    p.presence = old.presence;
+                    if p.activity.is_none() {
+                        p.activity.clone_from(&old.activity);
+                    }
+                    if p.status_text.is_none() {
+                        p.status_text.clone_from(&old.status_text);
+                        p.status_expires_at = old.status_expires_at;
+                    }
+                    if p.email.is_none() {
+                        p.email.clone_from(&old.email);
+                    }
+                }
                 None => {}
             }
             if changed.iter().any(|c| c.id == p.id) {
@@ -2002,7 +2028,7 @@ impl GraphProvider {
             return;
         }
         let search = hallway_http::percent(&format!("\"displayName:{q}\""));
-        let url = self.url(&format!("/users?$search={search}&$select=id,displayName&$top={FIND_PEOPLE}"));
+        let url = self.url(&format!("/users?$search={search}&$select=id,displayName,mail,userPrincipalName&$top={FIND_PEOPLE}"));
         // Graph searches the directory only when told to count eventually.
         self.start(Job::FindPeople, Request::get(url).header("ConsistencyLevel", "eventual"));
     }
@@ -2015,6 +2041,14 @@ impl GraphProvider {
                 let name = u.display_name.filter(|n| !n.trim().is_empty())?;
                 let id = PersonId::new(u.id.clone());
                 let prev = self.people.get(&id);
+                let email = u
+                    .user_principal_name
+                    .as_deref()
+                    .or(u.mail.as_deref())
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| prev.and_then(|p| p.email.clone()));
                 Some(Person {
                     id,
                     display_name: name,
@@ -2023,6 +2057,7 @@ impl GraphProvider {
                     status_text: prev.and_then(|p| p.status_text.clone()),
                     status_expires_at: prev.and_then(|p| p.status_expires_at),
                     photo: body::profile_photo(&u.id),
+                    email,
                 })
             })
             .collect();
@@ -2058,7 +2093,7 @@ impl GraphProvider {
         let display_name =
             non_empty(u.display_name).or_else(|| self.people.get(&person).map(|p| p.display_name.clone())).unwrap_or_else(|| person.to_string());
         let profile = hallway_model::PersonProfile {
-            id: person,
+            id: person.clone(),
             display_name,
             job_title: non_empty(u.job_title),
             department: non_empty(u.department),
@@ -2066,6 +2101,11 @@ impl GraphProvider {
             mail: non_empty(u.mail),
             user_principal_name: non_empty(u.user_principal_name),
         };
+        if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref())
+            && let Some(p) = self.people.get_mut(&person)
+        {
+            p.email = Some(email.clone());
+        }
         self.out.push(ProviderEvent::Profile { profile });
     }
 
@@ -2133,6 +2173,7 @@ impl GraphProvider {
             let name = m.display_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let pid = PersonId::new(id.clone());
             let prev = self.people.get(&pid);
+            let email = m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid,
                 display_name: name,
@@ -2141,6 +2182,7 @@ impl GraphProvider {
                 status_text: prev.and_then(|p| p.status_text.clone()),
                 status_expires_at: prev.and_then(|p| p.status_expires_at),
                 photo: body::profile_photo(&id),
+                email,
             });
         }
         people.sort_by_key(|a| a.display_name.to_lowercase());
@@ -2389,12 +2431,25 @@ impl Provider for GraphProvider {
                 let request = Request::post_json(self.url("/me/presence/setStatusMessage"), &json!({"statusMessage": status}));
                 self.start(Job::SetStatus { text: text.clone(), until: *until }, request);
             }
-            ProviderRequest::CreateMeeting { conversation, subject } => {
+            ProviderRequest::CreateMeeting { conversation, subject, reply_to, auto_join } => {
                 let start = self.clock.now();
                 let fmt = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-                let body = json!({"startDateTime": fmt(start), "endDateTime": fmt(start + Duration::hours(1)), "subject": subject});
+                let body = json!({
+                    "startDateTime": fmt(start),
+                    "endDateTime": fmt(start + Duration::hours(1)),
+                    "subject": subject,
+                    "lobbyBypassSettings": {"scope": "organization"}
+                });
                 let request = Request::post_json(self.url("/me/onlineMeetings"), &body);
-                self.start(Job::Meeting { conversation: conversation.clone(), subject: subject.clone() }, request);
+                self.start(
+                    Job::Meeting {
+                        conversation: conversation.clone(),
+                        subject: subject.clone(),
+                        reply_to: reply_to.clone(),
+                        auto_join: *auto_join,
+                    },
+                    request,
+                );
             }
             ProviderRequest::FindPeople { query } => self.find_people(query),
             ProviderRequest::StartChat { people, client_ref } => self.start_chat(people, client_ref),

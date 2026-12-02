@@ -458,16 +458,19 @@ fn forget_pictures(data: &mut Data, wanted: &[ImageId]) {
 /// doesn't carry presence (a chat list names people, not whether they're around or what their
 /// status is), so neither flickers away until the next presence poll.
 fn keep_presence(known: Option<&Person>, mut p: Person) -> Person {
-    if p.presence == Presence::Unknown
-        && let Some(k) = known
-    {
-        p.presence = k.presence;
-        if p.activity.is_none() {
-            p.activity.clone_from(&k.activity);
+    if let Some(k) = known {
+        if p.presence == Presence::Unknown {
+            p.presence = k.presence;
+            if p.activity.is_none() {
+                p.activity.clone_from(&k.activity);
+            }
+            if p.status_text.is_none() {
+                p.status_text.clone_from(&k.status_text);
+                p.status_expires_at = k.status_expires_at;
+            }
         }
-        if p.status_text.is_none() {
-            p.status_text.clone_from(&k.status_text);
-            p.status_expires_at = k.status_expires_at;
+        if p.email.is_none() {
+            p.email.clone_from(&k.email);
         }
     }
     p
@@ -689,7 +692,7 @@ impl Data {
         let mut unread = 0;
         let mut mentions = 0;
         for m in msgs.iter().skip(start) {
-            if m.deleted || self.is_me(&m.author) {
+            if m.deleted || m.is_call_event() || self.is_me(&m.author) {
                 continue;
             }
             if m.reply_to.is_none() || !conv.is_channel() {
@@ -726,7 +729,7 @@ impl Data {
 
     /// When the conversation last saw a message, or when its meeting is scheduled (for ordering chats).
     pub(crate) fn last_activity(&self, id: &ConversationId) -> Option<chrono::DateTime<chrono::Utc>> {
-        let loaded = self.messages(id).last().map(|m| m.sent);
+        let loaded = self.messages(id).iter().rev().find(|m| !m.is_call_event()).map(|m| m.sent);
         let conv = self.conversation(id);
         let summary = conv.and_then(|c| c.last_activity);
         let meeting_at = conv.and_then(|c| c.meeting_at);
@@ -982,15 +985,57 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
             state.data.listing.more = more;
             state.data.listing.fetching = false;
         }
-        ProviderEvent::MeetingCreated { conversation, subject, url } => {
-            // Join at once, and put the link in the message box to share (the person sends it).
-            state.ui.opened.push(url.clone());
-            let draft = state.ui.drafts.entry((conversation, None)).or_default();
-            if !draft.is_empty() {
-                draft.push('\n');
+        ProviderEvent::MeetingCreated { conversation, subject, url, reply_to, auto_join } => {
+            // Auto-post the meeting card into the conversation (or thread); only launch Teams
+            // immediately when `auto_join` is true (e.g. channel `/call`). `/meet` stays explicit.
+            let body = format!("{subject}: {url}");
+            state.ui.next_ref += 1;
+            let client_ref = format!("local-{}", state.ui.next_ref);
+            let me = state.data.me.clone().unwrap_or_else(|| PersonId::new("me"));
+            let pending = Message {
+                id: MessageId::new(format!("pending:{client_ref}")),
+                conversation: conversation.clone(),
+                author: me,
+                sent: state.now,
+                body: body.clone(),
+                reply_to: reply_to.clone(),
+                quotes: None,
+                mentions: Vec::new(),
+                channel_mentions: Vec::new(),
+                reactions: Vec::new(),
+                images: Vec::new(),
+                attachments: Vec::new(),
+                edited: false,
+                deleted: false,
+                web_url: None,
+                call_event: None,
+            };
+            state.data.pending.push(Pending {
+                client_ref: client_ref.clone(),
+                message: pending,
+                failed: None,
+                file: None,
+                mentions: Vec::new(),
+                channel_mentions: Vec::new(),
+                images: Vec::new(),
+            });
+            state.queue.push_back(ProviderRequest::Send {
+                conversation,
+                body,
+                mentions: Vec::new(),
+                channel_mentions: Vec::new(),
+                images: Vec::new(),
+                reply_to,
+                quotes: None,
+                client_ref,
+            });
+            if auto_join {
+                let launched = crate::calls::launch_url(&url, state.ui.calls.prefs.launcher, state.ui.calls.has_teams_app);
+                state.ui.opened.push(launched);
+                state.ui.notice = Some("Meeting started in Teams and posted here.".into());
+            } else {
+                state.ui.notice = Some("Meeting card posted — click Join when ready.".into());
             }
-            draft.push_str(&format!("{subject}: {url}"));
-            state.ui.notice = Some("Meeting ready: its link is in your message box; Enter shares it.".into());
         }
         ProviderEvent::Settings { settings } => {
             if let Some(v) = settings {
@@ -1013,8 +1058,15 @@ pub(crate) fn apply(state: &mut State, event: ProviderEvent) -> bool {
         }
         ProviderEvent::LinkPreviewFailed { url } => preview_failed(state, url),
         ProviderEvent::Profile { profile } => {
-            state.data.loading_profile.remove(&profile.id);
-            state.data.profiles.insert(profile.id.clone(), profile);
+            let pid = profile.id.clone();
+            state.data.loading_profile.remove(&pid);
+            if let Some(email) = profile.user_principal_name.as_ref().or(profile.mail.as_ref())
+                && let Some(person) = state.data.people.get_mut(&pid)
+            {
+                person.email = Some(email.clone());
+            }
+            state.data.profiles.insert(pid.clone(), profile);
+            crate::calls::maybe_finish_pending_call(state, Some(&pid));
         }
         ProviderEvent::Pinned { conversation, messages } => {
             state.data.pinned_asked.insert(conversation.clone());
@@ -1089,14 +1141,19 @@ fn message_posted(state: &mut State, message: Message, client_ref: Option<&str>)
     }
     let conv = message.conversation.clone();
     let mine = state.data.is_me(&message.author);
+    let call_event = message.is_call_event();
     if client_ref.is_none() {
         crate::notify::arrived(state, std::slice::from_ref(&message));
     }
+    let observed = message.clone();
     state.data.insert(message);
-    if mine {
-        set_read_marker(state, &conv, false);
-    } else if reading_conversation(state, &conv) {
-        set_read_marker(state, &conv, true);
+    crate::calls::observe_messages(state, std::slice::from_ref(&observed), client_ref.is_none());
+    if !call_event {
+        if mine {
+            set_read_marker(state, &conv, false);
+        } else if reading_conversation(state, &conv) {
+            set_read_marker(state, &conv, true);
+        }
     }
 }
 
@@ -1118,6 +1175,13 @@ fn failed(state: &mut State, request: &str, client_ref: Option<String>, error: &
         }
         // A directory search that failed leaves the results as they are.
         "findPeople" => return,
+        "loadProfile" => {
+            state.data.loading_profile.clear();
+            if let Some(pending) = state.ui.calls.pending.take() {
+                crate::calls::finish_direct_call(state, &pending.targets, pending.video);
+            }
+            return;
+        }
         _ => {}
     }
     // Which load failed is not said; let any of them be asked for again.
@@ -1298,9 +1362,11 @@ fn messages_loaded(state: &mut State, conversation: ConversationId, messages: Ve
     }
     crate::notify::arrived(state, &messages);
     let retarget = replace_search_stubs(state, &conversation, &messages);
+    let observed = messages.clone();
     for m in messages {
         state.data.insert(m);
     }
+    crate::calls::observe_messages(state, &observed, !older_page);
     if let Some((real_id, reply_to)) = retarget {
         state.ui.cursor = Some(real_id);
         if let Some(root) = reply_to {

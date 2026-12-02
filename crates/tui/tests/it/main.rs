@@ -476,6 +476,7 @@ fn loading_pictures_reserve_their_rows_in_graphical_modes_without_shifting_when_
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     });
     scenario.messages.push(Message {
         id: MessageId::new("m-pic"),
@@ -500,6 +501,7 @@ fn loading_pictures_reserve_their_rows_in_graphical_modes_without_shifting_when_
         edited: false,
         deleted: false,
         web_url: None,
+        call_event: None,
     });
     let host = Host::from_scenario(scenario);
     let ready_view = host.session.view();
