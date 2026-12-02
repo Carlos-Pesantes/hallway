@@ -30,6 +30,9 @@ pub use draw::{Actions, draw};
 pub use keys::key_of;
 pub use theme::{Theme, contrast};
 
+#[cfg(not(target_arch = "wasm32"))]
+type UrlOpener = Box<dyn FnMut(&str) -> Result<(), String>>;
+
 /// The app: a host, and how it looks.
 pub struct ChatApp {
     pub host: Host,
@@ -61,6 +64,10 @@ pub struct ChatApp {
     /// Optional native OS file picker invoked by the composer's Attach button (desktop binary only).
     #[cfg(not(target_arch = "wasm32"))]
     file_picker: Option<Box<dyn FnMut() -> Vec<std::path::PathBuf>>>,
+    /// Optional native OS URL launcher (desktop binary uses xdg-open / open / rundll32 so both
+    /// `https://` and `msteams://` work without needing eframe's `webbrowser` feature).
+    #[cfg(not(target_arch = "wasm32"))]
+    url_opener: Option<UrlOpener>,
     /// Sequence counter for naming clipboard-pasted screenshots (`pasted-image-1.png`, …).
     paste_seq: u64,
 }
@@ -84,6 +91,8 @@ impl ChatApp {
             badge: None,
             #[cfg(not(target_arch = "wasm32"))]
             file_picker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            url_opener: None,
             paste_seq: 0,
         }
     }
@@ -98,6 +107,24 @@ impl ChatApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_file_picker(&mut self, picker: impl FnMut() -> Vec<std::path::PathBuf> + 'static) {
         self.file_picker = Some(Box::new(picker));
+    }
+
+    /// Install a native URL launcher (`https://` and `msteams://`) used by the desktop binary.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_url_opener(&mut self, opener: impl FnMut(&str) -> Result<(), String> + 'static) {
+        self.url_opener = Some(Box::new(opener));
+    }
+
+    /// Open `url` through the installed native launcher (desktop) or `ctx.open_url` (web/tests).
+    fn open_external_url(&mut self, ctx: &egui::Context, url: String) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(opener) = self.url_opener.as_mut() {
+            if let Err(e) = opener(&url) {
+                let _ = self.host.execute("notice.show", &json!({"text": format!("Couldn't open {url}: {e}")}));
+            }
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::new_tab(url));
     }
 
     /// The colours: the theme the person chose, or ours, light or dark as `dark` says (the
@@ -185,7 +212,7 @@ impl ChatApp {
         }
         self.host.settle();
         for url in self.host.session.take_opened() {
-            ctx.open_url(egui::OpenUrl::new_tab(url));
+            self.open_external_url(ctx, url);
         }
         for text in self.host.session.take_copied() {
             ctx.copy_text(text);
@@ -204,6 +231,7 @@ impl ChatApp {
     /// the unread badge in the window title.
     fn deliver(&mut self, ctx: &egui::Context) {
         let waiting = self.host.session.take_notifications();
+        let mut clicks = Vec::new();
         if let Some(n) = self.notifier.as_mut() {
             if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::PointerButton { .. }))) {
                 n.on_input();
@@ -223,15 +251,16 @@ impl ChatApp {
                     self.host.session.set_notification_delivery(outcome.map(|()| n.name()));
                 }
             }
-            for click in n.clicked_actions() {
-                match click {
-                    hallway_notify::Click::Conversation(conversation) => {
-                        let _ = self.host.execute("nav.select", &json!({"conversation": conversation}));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    hallway_notify::Click::OpenUrl(url) => {
-                        ctx.open_url(egui::OpenUrl::new_tab(url));
-                    }
+            clicks = n.clicked_actions();
+        }
+        for click in clicks {
+            match click {
+                hallway_notify::Click::Conversation(conversation) => {
+                    let _ = self.host.execute("nav.select", &json!({"conversation": conversation}));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                hallway_notify::Click::OpenUrl(url) => {
+                    self.open_external_url(ctx, url);
                 }
             }
         }
@@ -454,8 +483,9 @@ impl ChatApp {
             }
         }
         // Open links right on the click frame so browsers treat them as user gestures.
+        let ui_ctx = ui.ctx().clone();
         for url in self.host.session.take_opened() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            self.open_external_url(&ui_ctx, url);
         }
         for text in self.host.session.take_copied() {
             ui.ctx().copy_text(text);

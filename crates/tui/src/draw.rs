@@ -156,14 +156,7 @@ fn draw_dialogs(f: &mut Frame, area: Rect, body: Rect, view: &View, t: &Tokens, 
 
 /// Calm floating top-right call and meeting alert cards in the terminal (zero layout shift,
 /// drawn over overlays, clickable via mouse and actionable via Alt+J / Alt+D).
-fn call_alerts_overlay(
-    f: &mut Frame,
-    area: Rect,
-    alerts: &[hallway_engine::CallAlertView],
-    more: usize,
-    t: &Tokens,
-    pics: &Pictures,
-) -> Vec<Rect> {
+fn call_alerts_overlay(f: &mut Frame, area: Rect, alerts: &[hallway_engine::CallAlertView], more: usize, t: &Tokens, pics: &Pictures) -> Vec<Rect> {
     let mut rects = Vec::new();
     let w = area.width.saturating_sub(4).min(48);
     if w < 24 || area.height < 6 {
@@ -191,9 +184,7 @@ fn call_alerts_overlay(
         let iw = usize::from(inner.width);
         let join_txt = if alert.can_join { " Join (Alt+J) " } else { " Open " };
         let dismiss_txt = " Dismiss (Alt+D) ";
-        let line1 = Line::from(vec![
-            Span::styled(truncate(&alert.title, iw), t.bold()),
-        ]);
+        let line1 = Line::from(vec![Span::styled(truncate(&alert.title, iw), t.bold())]);
         let detail_room = iw.saturating_sub(join_txt.width() + dismiss_txt.width() + 2);
         let mut line2_spans = Vec::new();
         if detail_room > 4 {
@@ -831,7 +822,8 @@ fn top_bar(f: &mut Frame, area: Rect, view: &View, t: &Tokens, pics: &Pictures) 
         let x = area.x + area.width.saturating_sub(w);
         pics.mouse.run(Rect { x, width: w, ..area }, "call.join", serde_json::json!({"alert": alert.id}));
         f.render_widget(
-            Paragraph::new(Line::styled(text, Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD))).alignment(Alignment::Right),
+            Paragraph::new(Line::styled(text, Style::new().fg(t.accent).add_modifier(Modifier::REVERSED | Modifier::BOLD)))
+                .alignment(Alignment::Right),
             area,
         );
     } else if let Some(n) = &view.notice {
@@ -1535,11 +1527,7 @@ fn push_previews(m: &MessageRow, w: usize, t: &Tokens, pics: &Pictures, dst: &mu
 fn message_lines(m: &MessageRow, width: usize, t: &Tokens, pics: &Pictures, marks: &mut Vec<Mark>, taps: &mut Taps) -> Vec<Line<'static>> {
     use serde_json::json;
     if let Some(ev) = &m.call_event {
-        let mut spans = vec![
-            Span::raw("  "),
-            Span::styled("▶ ", Style::new().fg(t.accent)),
-            Span::styled(ev.text.clone(), t.bold()),
-        ];
+        let mut spans = vec![Span::raw("  "), Span::styled("▶ ", Style::new().fg(t.accent)), Span::styled(ev.text.clone(), t.bold())];
         if let Some(detail) = &ev.detail {
             spans.push(Span::styled(format!(" · {detail}"), t.dim()));
         }

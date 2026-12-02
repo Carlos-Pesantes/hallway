@@ -54,8 +54,8 @@ pub use view::{
     ChannelRenameView, ChannelSuggestion, ComposerView, ConfirmView, DocumentPreviewView, DocumentView, EmojiSuggestion, ImageState, ImageView,
     LinkPreviewView, MeetingCardView, MentionSuggestion, MessageAction, MessageRow, PickedPerson, PickerItem, PickerView, PinnedView, ProfileView,
     QuickSwitcherView, ReactionView, ReaderBlock, ReaderView, ResultGroup, SearchResult, SearchView, SectionAction, SidebarRow, SidebarSection,
-    SidebarShortcut, SidebarView, StagedAttachmentView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow,
-    SwitcherResult, ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
+    SidebarShortcut, SidebarView, StagedAttachmentView, StatusEditorView, StatusExpiryChoice, StatusPresenceChoice, StatusPresetRow, SwitcherResult,
+    ThreadSummary, ThreadView, TimelineRow, TimelineView, Unavailable, View,
 };
 
 use data::Data;

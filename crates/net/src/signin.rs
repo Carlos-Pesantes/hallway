@@ -23,16 +23,59 @@ const BROWSER_WAIT: chrono::Duration = chrono::Duration::minutes(5);
 
 /// Open an `https://` URL in the operating system's default browser without invoking a shell.
 pub fn open_browser(url: &str) {
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    } else {
-        std::process::Command::new("xdg-open")
+    let _ = open_url(url);
+}
+
+/// Open an `https://` or `msteams://` URL using the OS launcher without invoking a shell.
+/// If an `msteams://` launch fails to spawn or exits non-zero (no registered handler),
+/// automatically falls back to opening the `https://` equivalent in the browser.
+///
+/// # Errors
+/// When the OS launcher command itself cannot be spawned.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let spawn = |target: &str| -> Result<std::process::Child, String> {
+        let mut cmd = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else if cfg!(windows) {
+            let mut c = std::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        cmd.arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())
     };
-    let _ = cmd.arg(url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let fallback = url.strip_prefix("msteams://").map(|rest| format!("https://{rest}"));
+    match spawn(url) {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let ok = child.wait().is_ok_and(|s| s.success());
+                if !ok
+                    && let Some(https) = fallback
+                    && let Ok(mut fb) = spawn(&https)
+                {
+                    let _ = fb.wait();
+                }
+            });
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(https) = fallback {
+                let mut child = spawn(&https).map_err(|e| format!("{err}; browser fallback failed: {e}"))?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Progress updates emitted by a background [`SignInHandle`].

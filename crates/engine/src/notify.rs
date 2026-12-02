@@ -144,14 +144,7 @@ fn notify(state: &mut State, m: &Message) {
 }
 
 /// Queue an OS notification for a call or meeting alert (with an optional direct `Join` action URL).
-pub(crate) fn notify_call(
-    state: &mut State,
-    conversation: &ConversationId,
-    alert_id: &str,
-    title: &str,
-    body: &str,
-    action_url: Option<String>,
-) {
+pub(crate) fn notify_call(state: &mut State, conversation: &ConversationId, alert_id: &str, title: &str, body: &str, action_url: Option<String>) {
     let now = state.now;
     let action_label = action_url.as_ref().map(|_| "Join".to_string());
     let n = Notification {

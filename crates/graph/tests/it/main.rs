@@ -1140,10 +1140,12 @@ fn a_meeting_is_made_through_online_meetings_and_posted_without_auto_joining() {
         "from": {"user": {"id": "u-me", "displayName": "Me"}},
         "body": {"contentType": "html", "content": "Glaze test: https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"}
     });
-    let transport = tenant()
-        .on(Method::Post, "markChatReadForUser", 204, "")
-        .on(Method::Post, "/me/onlineMeetings", 201, &made.to_string())
-        .on(Method::Post, "/chats/c-group/messages", 201, &posted.to_string());
+    let transport = tenant().on(Method::Post, "markChatReadForUser", 204, "").on(Method::Post, "/me/onlineMeetings", 201, &made.to_string()).on(
+        Method::Post,
+        "/chats/c-group/messages",
+        201,
+        &posted.to_string(),
+    );
     let mut r = Run::new(transport, Some(tokens(60)));
     r.run("nav.select", json!({"conversation": "c-group"}));
     r.run("meeting.create", json!({"subject": "Glaze test"}));

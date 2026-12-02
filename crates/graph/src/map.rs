@@ -182,9 +182,7 @@ fn call_event_message(conversation: &ConversationId, m: &wire::ChatMessage, root
     let call_id = detail.call_id.clone().filter(|s| !s.trim().is_empty());
     let call_type = detail.call_event_type.clone().filter(|s| !s.trim().is_empty());
     let call_event = match odata {
-        "#microsoft.graph.callStartedEventMessageDetail" => {
-            CallEvent::Started { call_id, call_type, initiator: initiator.map(|p| p.id) }
-        }
+        "#microsoft.graph.callStartedEventMessageDetail" => CallEvent::Started { call_id, call_type, initiator: initiator.map(|p| p.id) },
         "#microsoft.graph.callEndedEventMessageDetail" => {
             let mut participants = Vec::new();
             for entry in &detail.call_participants {
@@ -215,10 +213,9 @@ fn call_event_message(conversation: &ConversationId, m: &wire::ChatMessage, root
                 url: detail.call_recording_url.clone().filter(|u| u.starts_with("https://")),
             }
         }
-        "#microsoft.graph.callTranscriptEventMessageDetail" => CallEvent::Transcript {
-            call_id,
-            url: detail.call_transcript_url.clone().filter(|u| u.starts_with("https://")),
-        },
+        "#microsoft.graph.callTranscriptEventMessageDetail" => {
+            CallEvent::Transcript { call_id, url: detail.call_transcript_url.clone().filter(|u| u.starts_with("https://")) }
+        }
         _ => return None,
     };
     let message = Message {

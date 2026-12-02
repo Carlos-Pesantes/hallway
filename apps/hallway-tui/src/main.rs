@@ -532,36 +532,9 @@ fn draw_once(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>, host: &
 }
 
 /// Hand an `https://` or `msteams://` link to the system's opener (the browser, or the installed
-/// Teams app). If `msteams://` fails to spawn, falls back to `https://`. No shell is involved.
+/// Teams app), falling back from `msteams://` to `https://` on failure.
 fn open_link(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let try_open = |target: &str| -> Result<(), String> {
-        let mut child = std::process::Command::new(opener)
-            .arg(target)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("{opener}: {e}"))?;
-        std::thread::spawn(move || child.wait());
-        Ok(())
-    };
-    match try_open(url) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            if let Some(rest) = url.strip_prefix("msteams://") {
-                try_open(&format!("https://{rest}")).map_err(|e| format!("{err}; browser fallback failed: {e}"))
-            } else {
-                Err(err)
-            }
-        }
-    }
+    hallway_net::open_url(url)
 }
 
 /// Copy `text` to the terminal's clipboard via OSC 52 (works locally and over SSH without

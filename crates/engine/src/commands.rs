@@ -3314,12 +3314,8 @@ fn run_meeting_join(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
 
 fn run_meeting_create(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let conv = conversation_arg(s, p)?;
-    let default_subject = s
-        .state()
-        .data
-        .conversation(&conv)
-        .map(|c| crate::calls::default_meeting_subject(s.state(), c))
-        .unwrap_or_else(|| "Meeting".into());
+    let default_subject =
+        s.state().data.conversation(&conv).map(|c| crate::calls::default_meeting_subject(s.state(), c)).unwrap_or_else(|| "Meeting".into());
     let subject = opt_str(p, "subject")?.map(str::trim).filter(|x| !x.is_empty()).map(str::to_string).unwrap_or(default_subject);
     let subject: String = subject.chars().take(200).collect();
     let reply_to = match opt_str(p, "replyTo")? {
@@ -3379,12 +3375,7 @@ fn run_call(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
             None if s.state().ui.focus == Focus::Thread => s.state().ui.thread.clone(),
             None => None,
         };
-        s.state_mut().queue.push_back(ProviderRequest::CreateMeeting {
-            conversation: conv,
-            subject,
-            reply_to,
-            auto_join: true,
-        });
+        s.state_mut().queue.push_back(ProviderRequest::CreateMeeting { conversation: conv, subject, reply_to, auto_join: true });
         return Ok(json!({"mode": "channelMeeting"}));
     }
 
@@ -3480,8 +3471,7 @@ fn run_call_answer(_: &mut Session, _: &Value) -> Result<Value, CommandError> {
 fn run_calls_set(s: &mut Session, p: &Value) -> Result<Value, CommandError> {
     let mut prefs = s.state().ui.calls.prefs.clone();
     if let Some(raw) = opt_str(p, "launcher")? {
-        prefs.launcher = crate::calls::CallLauncher::parse(raw)
-            .ok_or_else(|| CommandError("launcher must be auto, app, or web".into()))?;
+        prefs.launcher = crate::calls::CallLauncher::parse(raw).ok_or_else(|| CommandError("launcher must be auto, app, or web".into()))?;
     }
     if let Some(v) = opt_bool(p, "video")? {
         prefs.video = v;

@@ -107,14 +107,8 @@ fn call_with_missing_email_resolves_profile_then_rings() {
 #[test]
 fn call_events_track_active_call_without_false_unreads_and_clear_on_end() {
     let mut h = Harness::new("busy-org");
-    let dm = h
-        .provider
-        .scenario()
-        .conversations
-        .iter()
-        .find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting)
-        .unwrap()
-        .clone();
+    let dm =
+        h.provider.scenario().conversations.iter().find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting).unwrap().clone();
     let other = dm.members.iter().find(|m| *m != &h.provider.scenario().me).unwrap().clone();
     h.open(dm.id.as_str());
     let now = h.provider.scenario().now;
@@ -134,11 +128,7 @@ fn call_events_track_active_call_without_false_unreads_and_clear_on_end() {
         edited: false,
         deleted: false,
         web_url: Some("https://teams.microsoft.com/l/meetup-join/19%3alive/0".into()),
-        call_event: Some(CallEvent::Started {
-            call_id: Some("call-1".into()),
-            call_type: Some("call".into()),
-            initiator: Some(other.clone()),
-        }),
+        call_event: Some(CallEvent::Started { call_id: Some("call-1".into()), call_type: Some("call".into()), initiator: Some(other.clone()) }),
     };
     h.session.apply(ProviderEvent::MessagePosted { message: started, client_ref: None });
     let v = h.view();
@@ -174,12 +164,9 @@ fn call_events_track_active_call_without_false_unreads_and_clear_on_end() {
     let v = h.view();
     assert!(v.timeline.as_ref().unwrap().active_call.is_none(), "active call clears on end");
     assert!(v.call_alerts.is_empty(), "CallStarted alert clears on end");
-    let has_end_row = v
-        .timeline
-        .unwrap()
-        .rows
-        .into_iter()
-        .any(|r| matches!(r, TimelineRow::Message(m) if m.call_event.as_ref().is_some_and(|e| e.detail.as_deref() == Some("3m 05s · 2 participants"))));
+    let has_end_row = v.timeline.unwrap().rows.into_iter().any(
+        |r| matches!(r, TimelineRow::Message(m) if m.call_event.as_ref().is_some_and(|e| e.detail.as_deref() == Some("3m 05s · 2 participants"))),
+    );
     assert!(has_end_row, "call ended row formats duration and participants");
 }
 

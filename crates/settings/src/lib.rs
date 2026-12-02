@@ -481,11 +481,7 @@ pub fn has_teams_app_handler() -> bool {
     }
     #[cfg(windows)]
     {
-        std::process::Command::new("reg")
-            .args(["query", r"HKEY_CLASSES_ROOT\msteams"])
-            .output()
-            .ok()
-            .is_some_and(|o| o.status.success())
+        std::process::Command::new("reg").args(["query", r"HKEY_CLASSES_ROOT\msteams"]).output().ok().is_some_and(|o| o.status.success())
     }
     #[cfg(not(any(unix, windows)))]
     {

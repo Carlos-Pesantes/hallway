@@ -185,6 +185,7 @@ fn run(args: Args) -> Result<(), String> {
     app.follow_system = !args.dark;
     app.macos_titlebar = cfg!(target_os = "macos");
     app.set_file_picker(pick_files);
+    app.set_url_opener(hallway_net::open_url);
     // The desktop's notifications, or why there are none (macOS and Windows need the installed app).
     app.set_notifier(hallway_notify::native());
     let viewport = egui::ViewportBuilder::default()

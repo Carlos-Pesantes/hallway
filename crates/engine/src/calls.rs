@@ -189,12 +189,7 @@ pub fn parse_meeting_card(body: &str) -> Option<(String, String)> {
     let url = crate::commands::meeting_link(body)?;
     // Strip the URL (and any markdown link wrapper `<url|text>`) to recover a clean subject.
     let mut subject = body.replace(&url, "");
-    subject = subject
-        .replace(['<', '>', '|', '*'], " ")
-        .trim()
-        .trim_end_matches([':', '-', '—', '·'])
-        .trim()
-        .to_string();
+    subject = subject.replace(['<', '>', '|', '*'], " ").trim().trim_end_matches([':', '-', '—', '·']).trim().to_string();
     // Keep only the first line as the card title.
     if let Some((first, _)) = subject.split_once('\n') {
         subject = first.trim().trim_end_matches([':', '-', '—', '·']).trim().to_string();
@@ -237,14 +232,7 @@ pub(crate) fn observe_messages(state: &mut State, messages: &[Message], live: bo
     prune(state, now);
 }
 
-fn observe_call_event(
-    state: &mut State,
-    m: &Message,
-    ev: &CallEvent,
-    live: bool,
-    since: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) {
+fn observe_call_event(state: &mut State, m: &Message, ev: &CallEvent, live: bool, since: Option<DateTime<Utc>>, now: DateTime<Utc>) {
     match ev {
         CallEvent::Started { call_id, initiator, .. } => {
             if now - m.sent > Duration::hours(ACTIVE_CALL_TTL_HOURS) {
@@ -261,12 +249,7 @@ fn observe_call_event(
             let join_url = join_url_for_conversation(state, &m.conversation, m.web_url.as_deref());
             state.ui.calls.active.insert(
                 m.conversation.clone(),
-                ActiveCall {
-                    call_id: call_id.clone(),
-                    initiator: initiator.clone(),
-                    started_at: m.sent,
-                    join_url: join_url.clone(),
-                },
+                ActiveCall { call_id: call_id.clone(), initiator: initiator.clone(), started_at: m.sent, join_url: join_url.clone() },
             );
             let is_mine = initiator.as_ref().is_some_and(|id| state.data.is_me(id));
             if live
@@ -300,9 +283,10 @@ fn observe_call_event(
             }
         }
         CallEvent::Ended { call_id, .. } => {
-            let remove = state.ui.calls.active.get(&m.conversation).is_some_and(|active| {
-                m.sent >= active.started_at && (call_id.is_none() || active.call_id.is_none() || active.call_id == *call_id)
-            });
+            let remove =
+                state.ui.calls.active.get(&m.conversation).is_some_and(|active| {
+                    m.sent >= active.started_at && (call_id.is_none() || active.call_id.is_none() || active.call_id == *call_id)
+                });
             if remove {
                 state.ui.calls.active.remove(&m.conversation);
                 state.ui.calls.alerts.retain(|a| !(a.conversation == m.conversation && a.kind == CallAlertKind::CallStarted));
@@ -423,16 +407,9 @@ fn push_alert(state: &mut State, alert: CallAlert) {
     // Emit an OS notification ONLY when Hallway is not in front (no double-alerting!),
     // respecting Do Not Disturb and global notifications toggle.
     let dnd = state.data.me.as_ref().and_then(|me| state.data.people.get(me)).is_some_and(|p| p.presence == Presence::DoNotDisturb);
-    if !state.ui.window.in_front()
-        && state.ui.notify.enabled
-        && !dnd
-        && !state.ui.calls.os_notified.contains(&alert.id)
-    {
+    if !state.ui.window.in_front() && state.ui.notify.enabled && !dnd && !state.ui.calls.os_notified.contains(&alert.id) {
         state.ui.calls.os_notified.insert(alert.id.clone());
-        let action_url = alert
-            .join_url
-            .as_deref()
-            .map(|u| launch_url(u, state.ui.calls.prefs.launcher, state.ui.calls.has_teams_app));
+        let action_url = alert.join_url.as_deref().map(|u| launch_url(u, state.ui.calls.prefs.launcher, state.ui.calls.has_teams_app));
         crate::notify::notify_call(state, &alert.conversation, &alert.id, &alert.title, &alert.detail, action_url);
     }
     state.ui.calls.alerts.push(alert);
@@ -463,13 +440,8 @@ fn join_url_for_conversation(state: &State, conv_id: &ConversationId, msg_web_ur
         return Some(u);
     }
     // Check recent messages in this conversation for a posted meeting link.
-    if let Some(u) = state
-        .data
-        .messages(conv_id)
-        .iter()
-        .rev()
-        .take(15)
-        .find_map(|m| (!m.deleted).then(|| crate::commands::meeting_link(&m.body)).flatten())
+    if let Some(u) =
+        state.data.messages(conv_id).iter().rev().take(15).find_map(|m| (!m.deleted).then(|| crate::commands::meeting_link(&m.body)).flatten())
     {
         return Some(u);
     }

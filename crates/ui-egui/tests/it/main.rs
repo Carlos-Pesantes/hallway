@@ -1150,3 +1150,32 @@ fn call_controls_and_floating_top_right_alert_render_accessibly_without_stealing
     h.run_steps(3);
     assert!(h.state().host.session.view().call_alerts.is_empty(), "Dismiss clears floating alert");
 }
+
+#[test]
+fn desktop_slash_call_invokes_native_url_opener() {
+    let s = hallway_fixtures::Scenario::load("busy-org").unwrap();
+    let dm = s.conversations.iter().find(|c| matches!(c.kind, hallway_model::ConversationKind::Direct) && !c.meeting).unwrap().id.clone();
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let opened_log = opened.clone();
+    let mut app = ChatApp::new(Host::from_scenario(s));
+    app.set_url_opener(move |url| {
+        opened_log.lock().unwrap().push(url.to_string());
+        Ok(())
+    });
+    let mut h = Harness::builder().with_size(egui::vec2(1260.0, 800.0)).build_ui_state(
+        |ui, app: &mut ChatApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    hallway_ui_egui::fonts::install(&h.ctx, hallway_ui_egui::fonts::Installed::Off);
+    h.state_mut().host.execute("nav.select", &serde_json::json!({"conversation": dm})).unwrap();
+    h.state_mut().host.execute("composer.setText", &serde_json::json!({"text": "/call"})).unwrap();
+    h.state_mut().host.execute("composer.send", &serde_json::json!({})).unwrap();
+    h.run_steps(3);
+    let urls = opened.lock().unwrap().clone();
+    assert_eq!(urls.len(), 1, "desktop URL opener receives the Teams call URL: {urls:?}");
+    assert!(urls[0].contains("teams.microsoft.com/l/call/0/0?users="), "{}", urls[0]);
+}

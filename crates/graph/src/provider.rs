@@ -1265,7 +1265,8 @@ impl GraphProvider {
             let pid = PersonId::new(uid.clone());
             let name = m.display_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let prev = self.people.get(&pid);
-            let email = m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
+            let email =
+                m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid.clone(),
                 display_name: name,
@@ -2173,7 +2174,8 @@ impl GraphProvider {
             let name = m.display_name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Unknown".into());
             let pid = PersonId::new(id.clone());
             let prev = self.people.get(&pid);
-            let email = m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
+            let email =
+                m.email.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).or_else(|| prev.and_then(|p| p.email.clone()));
             people.push(Person {
                 id: pid,
                 display_name: name,
@@ -2442,12 +2444,7 @@ impl Provider for GraphProvider {
                 });
                 let request = Request::post_json(self.url("/me/onlineMeetings"), &body);
                 self.start(
-                    Job::Meeting {
-                        conversation: conversation.clone(),
-                        subject: subject.clone(),
-                        reply_to: reply_to.clone(),
-                        auto_join: *auto_join,
-                    },
+                    Job::Meeting { conversation: conversation.clone(), subject: subject.clone(), reply_to: reply_to.clone(), auto_join: *auto_join },
                     request,
                 );
             }

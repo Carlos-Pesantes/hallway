@@ -184,20 +184,10 @@ fn parse_call_args(s: &Session, args: &str) -> Result<Value, CommandError> {
                 .filter(|p| !s.state().data.is_me(&p.id))
                 .find(|p| p.display_name.to_lowercase() == q)
                 .or_else(|| {
-                    s.state()
-                        .data
-                        .people
-                        .values()
-                        .filter(|p| !s.state().data.is_me(&p.id))
-                        .find(|p| p.display_name.to_lowercase().starts_with(&q))
+                    s.state().data.people.values().filter(|p| !s.state().data.is_me(&p.id)).find(|p| p.display_name.to_lowercase().starts_with(&q))
                 })
                 .or_else(|| {
-                    s.state()
-                        .data
-                        .people
-                        .values()
-                        .filter(|p| !s.state().data.is_me(&p.id))
-                        .find(|p| p.display_name.to_lowercase().contains(&q))
+                    s.state().data.people.values().filter(|p| !s.state().data.is_me(&p.id)).find(|p| p.display_name.to_lowercase().contains(&q))
                 })
                 .ok_or_else(|| CommandError(format!("no person matches \"@{query}\"")))?;
             if !people.iter().any(|id| id == found.id.as_str()) {

@@ -2534,9 +2534,8 @@ fn meeting_card_widget(
                     ui.label(RichText::new("Microsoft Teams meeting").size(SMALL).color(theme.muted));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let join = ui.add(
-                        egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4),
-                    );
+                    let join = ui
+                        .add(egui::Button::new(RichText::new("Join meeting").size(SMALL).color(theme.on_accent)).fill(theme.accent).corner_radius(4));
                     let join_label = format!("Join meeting {}", card.subject);
                     join.widget_info(|| WidgetInfo::labeled(Role::Button, true, &join_label));
                     if join.on_hover_text("Join in Teams or browser (j)").clicked() {
@@ -2994,7 +2993,10 @@ fn switcher(ui: &mut Ui, sw: &QuickSwitcherView, theme: &Theme, actions: &mut Ac
                         let row = row_button(ui, Some(&res.prefix), rt, res.detail.as_deref(), res.selected, egui::vec2(w, ROW_HEIGHT), theme);
                         if let Some(pid) = call_person.filter(|_| show_call) {
                             let call_btn = ui
-                                .add_sized(egui::vec2(38.0, 24.0), egui::Button::new(RichText::new("Call").size(SMALL).color(theme.accent)).frame(false))
+                                .add_sized(
+                                    egui::vec2(38.0, 24.0),
+                                    egui::Button::new(RichText::new("Call").size(SMALL).color(theme.accent)).frame(false),
+                                )
                                 .on_hover_text("Ring in Microsoft Teams");
                             let call_label = format!("Call {}", res.label);
                             call_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, &call_label));
